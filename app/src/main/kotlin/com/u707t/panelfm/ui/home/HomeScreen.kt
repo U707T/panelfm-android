@@ -27,7 +27,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -103,7 +102,6 @@ fun HomeScreen(
     // 观察 taskEvents（任务状态变化也会刷新），仅用于统计「进行中」数量
     val tasks by container.engine.snapshots.collectAsState(initial = emptyList())
 
-    var status by remember { mutableStateOf<String?>(null) }
     var connecting by remember { mutableStateOf<Long?>(null) }
     var menuFor by remember { mutableStateOf<ConnectionConfig?>(null) }
     // MT 0x7f1106fa「再按一次断开连接」的 2 秒窗口
@@ -367,7 +365,10 @@ fun HomeScreen(
                             onOpenBrowser()
                         } catch (e: Exception) {
                             connecting = null
-                            status = (e as? VfsException)?.userMessage ?: (e.message ?: "连接失败")
+                            // 统一走全局状态提示（唯一宿主 + 统一的自动消失时长），不再各页面自建 Snackbar
+                            container.browser.showStatus(
+                                (e as? VfsException)?.userMessage ?: (e.message ?: "连接失败"),
+                            )
                         }
                     }
                 }
@@ -416,19 +417,6 @@ fun HomeScreen(
         }
     }
 
-    status?.let { msg ->
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-            Snackbar(
-                modifier = Modifier.padding(16.dp),
-                action = { TextButton(onClick = { status = null }) { Text("知道了") } },
-            ) { Text(msg) }
-        }
-        LaunchedEffect(msg) {
-            kotlinx.coroutines.delay(4000)
-            status = null
-        }
-    }
-
     if (showAbout) {
         MessageDialog(
             title = "关于 PanelFM",
@@ -454,10 +442,10 @@ fun HomeScreen(
                             container.disconnectConnection(config)
                             disconnectArmed = null
                             menuFor = null
-                            status = "已断开会话"
+                            container.browser.showStatus("已断开会话")
                         } else {
                             disconnectArmed = config.id
-                            status = "再按一次断开连接"
+                            container.browser.showStatus("再按一次断开连接")
                         }
                     }) { Text(if (disconnectArmed == config.id) "再按一次断开连接" else "断开") }
                     TextButton(onClick = { deleteTarget = config; menuFor = null }) { Text("删除") }

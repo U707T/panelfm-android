@@ -28,21 +28,17 @@ class StatusDurationTest {
 
     @Test
     fun `队列语义：后到的消息排在后面，不会被顶掉`() {
-        // 纯模型：showStatus = 追加并只保留最后 8 条（防止长时间操作刷屏把内存撑大）
-        fun push(queue: List<String>, message: String) = (queue + message).takeLast(8)
-
-        var q = emptyList<String>()
-        q = push(q, "已删除 2 项")
-        q = push(q, "已复制 3 项")
-        assertEquals(listOf("已删除 2 项", "已复制 3 项"), q)
+        var q = statusQueuePush(emptyList(), StatusMessage(1, "已删除 2 项"))
+        q = statusQueuePush(q, StatusMessage(2, "已复制 3 项"))
+        assertEquals(listOf("已删除 2 项", "已复制 3 项"), q.map { it.text })
         // 消费一条（界面显示完 / 点「知道了」）
-        assertEquals(listOf("已复制 3 项"), q.drop(1))
+        assertEquals(listOf("已复制 3 项"), statusQueueConsume(q, 1).map { it.text })
 
         // 超过上限只丢最老的，最新的必须还在（否则错误提示会被后续噪音顶掉）
-        var big = emptyList<String>()
-        repeat(12) { big = push(big, "消息$it") }
-        assertEquals(8, big.size)
-        assertEquals("消息11", big.last())
-        assertEquals("消息4", big.first())
+        var big = emptyList<StatusMessage>()
+        repeat(12) { big = statusQueuePush(big, StatusMessage(it.toLong(), "消息$it")) }
+        assertEquals(STATUS_QUEUE_LIMIT, big.size)
+        assertEquals("消息11", big.last().text)
+        assertEquals("消息4", big.first().text)
     }
 }

@@ -311,12 +311,19 @@ class BrowserController(internal val container: AppContainer) {
     /**
      * 状态消息**队列**（审计 U9）：消息排队显示，不再互相顶掉；
      * 错误类消息多停一倍时间（[statusDurationMs]），UI 每条消费完才轮到下一条。
+     *
+     * 每条带唯一 [StatusMessage.id]：界面按 id 计时与消费 —— 文案相同的连续两条
+     * 也各自计时（旧实现拿文案当 key，重复消息会永远停在屏幕上）。
      */
-    private val _statusQueue = kotlinx.coroutines.flow.MutableStateFlow<List<String>>(emptyList())
-    val statusQueue: kotlinx.coroutines.flow.StateFlow<List<String>> get() = _statusQueue
+    private val _statusQueue = kotlinx.coroutines.flow.MutableStateFlow<List<StatusMessage>>(emptyList())
+    val statusQueue: kotlinx.coroutines.flow.StateFlow<List<StatusMessage>> get() = _statusQueue
 
-    fun consumeStatus() {
-        _statusQueue.update { it.drop(1) }
+    /** 消息 id 生成器：只用于「换没换一条」，不持久化，跨进程重启归零没有影响。 */
+    private val statusIdGen = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** 消费队首；[id] 不匹配时不动作（晚到的计时器 / 点击不会吃掉下一条）。 */
+    fun consumeStatus(id: Long) {
+        _statusQueue.update { statusQueueConsume(it, id) }
     }
 
     fun dismissPreviewRequest() { _previewRequest.value = null }
@@ -324,7 +331,8 @@ class BrowserController(internal val container: AppContainer) {
     fun consumeOpenMenuRequest() { _openMenuRequest.value = null }
 
     fun showStatus(message: String) {
-        _statusQueue.update { (it + message).takeLast(8) }
+        val item = StatusMessage(statusIdGen.incrementAndGet(), message)
+        _statusQueue.update { statusQueuePush(it, item) }
     }
 
     /** 一条状态提示显示多久（纯函数在 [statusDurationMs]，便于单测） */

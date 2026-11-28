@@ -136,7 +136,9 @@ class IncomingFileReceiver(
         synchronized(operationLock) {
             // Configuration Activity recreation must not duplicate an active copy. A process restart
             // has an empty active map and resumes the persisted URI below.
-            active.values.firstOrNull { it.uri == uri && it.job?.isActive == true }?.let {
+            // 已被取消、但还卡在 provider 调用里的同 URI 任务不算「正在跑」：否则用户重开同一个文件
+            // 会被这条僵尸条目挡住（返回 true 却什么都不做）。
+            active.values.firstOrNull { it.uri == uri && it.job?.isActive == true && !it.operation.cancelled }?.let {
                 return true
             }
             if (resumePersisted) {
@@ -149,16 +151,20 @@ class IncomingFileReceiver(
                     return true
                 }
             }
+            // 先按「真正在跑」的数量判上限，再决定要不要让新请求顶掉旧的。
+            // 旧实现先取消、再看 active.size：被取消但还卡在 provider 阻塞调用里的条目
+            // 会把新请求直接顶成「接收任务过多」—— 旧的停了、新的也没收下（两头空）。
+            val live = active.values.count { it.job?.isActive == true && !it.operation.cancelled }
+            if (live >= MAX_IN_FLIGHT) {
+                _state.value = IncomingState.Error("接收任务过多：请等待当前文件处理结束后重试")
+                return true
+            }
             val pending = active.values.filter { it.uri != uri }
             pending.forEach { old ->
                 cancelled += old to old.operation.markCancelled()
             }
             // Keep cancelled operations in this map until their blocking provider call actually exits.
             cancelOutsideLock(cancelled)
-            if (active.size >= MAX_IN_FLIGHT) {
-                _state.value = IncomingState.Error("接收任务过多：请等待当前文件处理结束后重试")
-                return true
-            }
             // A fresh request must not inherit the previous URI's target/name/Ready fields. A
             // recreation of the same request keeps these fields so it can resume idempotently.
             val samePending = prefs.getString(KEY_PENDING_URI, null) == uri.toString()
@@ -249,8 +255,11 @@ class IncomingFileReceiver(
         val batchKey = contentUris.joinToString("|") { it.toString() }
         synchronized(operationLock) {
             // 同一批文件已有任务在跑（Activity 重建 / 系统重复投递）：不重复复制。
-            if (active.values.any { it.uri.toString() == batchKey && it.job?.isActive == true }) return true
-            if (active.size >= MAX_IN_FLIGHT) {
+            // 已取消的僵尸条目不算（同 handle()：否则重新分享同一批会被挡掉）。
+            if (active.values.any { it.uri.toString() == batchKey && it.job?.isActive == true && !it.operation.cancelled }) return true
+            // 只数「真正在跑」的：被取消但还没退出阻塞调用的条目不算（否则会把新请求误顶成「任务过多」）。
+            val live = active.values.count { it.job?.isActive == true && !it.operation.cancelled }
+            if (live >= MAX_IN_FLIGHT) {
                 _state.value = IncomingState.Error("接收任务过多：请等待当前文件处理结束后重试")
                 return true
             }

@@ -684,6 +684,9 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
  *
  * 位置：栈最外层，覆盖所有页面；底距 = 底栏高度 + 手势安全区，不再写死 66dp
  * （全面屏手势条会压住 Snackbar 的下半截）。
+ *
+ * 计时用 [com.u707t.panelfm.ui.browser.StatusMessage.id] 而不是文案：两条一模一样的消息（例如连点两次复制）
+ * 文案没变，按文案当 key 时第二条不会重新计时 → 永远停在屏幕上。
  */
 @Composable
 private fun BoxScope.StatusHost(container: AppContainer) {
@@ -697,12 +700,12 @@ private fun BoxScope.StatusHost(container: AppContainer) {
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                 .padding(horizontal = 12.dp),
             action = {
-                TextButton(onClick = { controller.consumeStatus() }) { Text("知道了") }
+                TextButton(onClick = { controller.consumeStatus(message.id) }) { Text("知道了") }
             },
-        ) { Text(message) }
-        LaunchedEffect(message) {
-            kotlinx.coroutines.delay(controller.statusDurationMs(message))
-            controller.consumeStatus()
+        ) { Text(message.text) }
+        LaunchedEffect(message.id) {
+            kotlinx.coroutines.delay(controller.statusDurationMs(message.text))
+            controller.consumeStatus(message.id)
         }
     }
 }

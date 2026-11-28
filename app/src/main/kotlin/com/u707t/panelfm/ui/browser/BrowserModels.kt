@@ -553,6 +553,34 @@ internal fun statusDurationMs(message: String): Long =
     if (STATUS_ERROR_HINTS.any { message.contains(it) }) 6_000L else 2_600L
 
 /**
+ * 状态提示队列里的一条消息。
+ *
+ * [id] 是**唯一身份**，不是文案：界面按它判断「是不是换了一条」。
+ * 用文案当 key 会漏掉「连续两条一模一样的消息」——第一条消费掉之后第二条文案没变，
+ * 计时用的 effect 不会重启，于是永远停在屏幕上，只能手点「知道了」。
+ */
+data class StatusMessage(val id: Long, val text: String)
+
+/** 状态提示最多堆积多少条（长时间操作刷屏时丢最老的，保留最新的错误）。 */
+internal const val STATUS_QUEUE_LIMIT = 8
+
+/** 追加一条状态提示（纯函数，便于单测）。 */
+internal fun statusQueuePush(
+    queue: List<StatusMessage>,
+    message: StatusMessage,
+    capacity: Int = STATUS_QUEUE_LIMIT,
+): List<StatusMessage> = (queue + message).takeLast(capacity)
+
+/**
+ * 消费队首（纯函数，便于单测）。
+ *
+ * [id] 必须匹配当前队首：内置计时器与用户点击「知道了」几乎同时到达时，
+ * 晚到的那一次不能把**下一条**也一起吃掉（旧实现无条件 `drop(1)` 就会）。
+ */
+internal fun statusQueueConsume(queue: List<StatusMessage>, id: Long): List<StatusMessage> =
+    if (queue.firstOrNull()?.id == id) queue.drop(1) else queue
+
+/**
  * 目标空间不足时的待确认请求。
  *
  * [needBytes] 是**已知文件大小之和**（不含目录）；[freeBytes] 是 `Vfs.space()` 的可用空间。
