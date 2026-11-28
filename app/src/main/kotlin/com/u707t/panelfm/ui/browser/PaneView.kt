@@ -51,8 +51,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -227,6 +230,8 @@ fun PaneView(
 
     /** 单击：多选态 = 切换选中（开启「点击连选」= 区间选择）；否则 = 打开 / 预览 */
     fun handleRowTap(item: FileMetadata) {
+        // 用户已经动手 = 定位提示完成使命（不必等定时器淡出）
+        controller.clearLocated(side)
         if (pane.hasSelection) {
             if (!controller.tapSelect(side, item)) controller.toggleSelection(side, item.uri)
         } else {
@@ -243,6 +248,7 @@ fun PaneView(
      * 菜单里的「复制 / 移动 / 删除」等按该项处理；对选择集的操作在底栏 / 顶栏。
      */
     fun handleRowLongPress(item: FileMetadata) {
+        controller.clearLocated(side)
         controller.focus(side)
         onRowAction(item)
     }
@@ -252,6 +258,8 @@ fun PaneView(
      * 若之前滑动过另一项，两项之间的闭区间一并选中（语义在 [com.u707t.panelfm.core.common.MtSelection.swipe]）。
      */
     fun handleRowSwipeSelect(item: FileMetadata, towardRight: Boolean) {
+        // 进入多选 = 新意图，定位提示立刻收掉（否则两种高亮同时挂在列表里）
+        controller.clearLocated(side)
         controller.swipeSelect(side, item)
         // 动效：该行朝滑动方向轻推 [MtGesture.SwipeAnimDp] 再弹回（读它的只有这一行）
         val key = item.uri.toString()
@@ -319,6 +327,16 @@ fun PaneView(
         controller.consumeScrollTo(side)
     }
 
+    // 定位高亮是**一次性提示**：滚到目标后再亮 [MtGesture.LocateHighlightMs] 然后淡出。
+    // 还在滚动（scrollToUri 未消费）或新请求刚到时不开始计时 —— 长目录滚到目标要一两秒，
+    // 先计时会让用户还没看到就灭掉。用户点任意行 / 长按 / 滑动会提前清（见上面的处理器）。
+    LaunchedEffect(pane.locatedUri, pane.scrollToUri, pane.revealUri) {
+        val target = pane.locatedUri ?: return@LaunchedEffect
+        if (pane.scrollToUri != null || pane.revealUri != null) return@LaunchedEffect
+        kotlinx.coroutines.delay(MtGesture.LocateHighlightMs)
+        controller.clearLocated(side, target)
+    }
+
     // 窗格边缘阴影由外层 DualPaneScreen 负责（MT 的 shadow_left/right 在窗格外侧 5dp）
 
     Column(
@@ -377,6 +395,7 @@ fun PaneView(
                                 onClick = {
                                     // 返回上级前同样先存位置（这样「再进回这个子目录」也停在原地）
                                     saveScrollNow(loadedKey)
+                                    controller.clearLocated(side)
                                     controller.up(side)
                                 },
                             )
@@ -398,6 +417,9 @@ fun PaneView(
                             listDisplayMode = settings.listDisplayMode,
                             item = item,
                             selected = pane.selection.contains(item.uri.toString()),
+                            // 定位高亮只在**非多选**时显示：一旦进入多选，行底色必须只表达「选中」
+                            // （两种状态同屏会让人分不清哪一行会被批量动作命中）
+                            located = pane.locatedUri == item.uri.toString() && !pane.hasSelection,
                             // 行动效预览：只有被滑动的那一行读这个位移（其余行传 null，不参与重组）
                             preview = if (previewKey == item.uri.toString()) previewTarget else null,
                             onTap = { handleRowTap(item) },
@@ -600,6 +622,8 @@ private fun MtFileRow(
     listDisplayMode: Int,
     item: FileMetadata,
     selected: Boolean,
+    /** 「定位到文件」的临时高亮（不是选中）：淡色底 + 左缘强调条，没有勾选、不进多选 */
+    located: Boolean,
     /** 滑动选中的行动效：非 null = 这一行刚被滑动选中（值 = 目标横向位移 px），随后弹回 0 */
     preview: Float?,
     onTap: () -> Unit,
@@ -617,6 +641,17 @@ private fun MtFileRow(
     val previewSpec = remember { spring<Float>(dampingRatio = 1f, stiffness = 1400f) }
     val previewOffset by animateFloatAsState(targetValue = preview ?: 0f, animationSpec = previewSpec)
 
+    // 定位高亮的「亮起 / 淡出」只作用于**定位**这一层：
+    // 选中必须保持原有的瞬间反馈（MT 口径，点一下立刻变色），不能跟着做 280ms 渐入。
+    // 所以选中仍然走 .background(...)，定位改成 drawBehind 里按 alpha 叠一层。
+    val locatedAlpha by animateFloatAsState(
+        targetValue = if (located) 1f else 0f,
+        animationSpec = tween(durationMillis = if (located) 110 else 280),
+        label = "row-located",
+    )
+    val locatedTint = if (dark) MtSpec.RowLocatedDark else MtSpec.RowLocatedLight
+    val locatedBar = if (dark) MtSpec.AccentDark else MtSpec.AccentLight
+
     Row(
         Modifier
             .fillMaxWidth()
@@ -631,12 +666,26 @@ private fun MtFileRow(
                 scaleX = f
                 scaleY = f
             }
-            // 选中态：MT 用强调蓝的浅色底（浅色主题 #1976d2 @ 14%）
+            // 选中态：MT 用强调蓝的浅色底（浅色主题 #1976d2 @ 14%）—— 保持瞬时切换
             .background(
                 if (selected) {
                     if (dark) MtSpec.RowSelectedDark else MtSpec.RowSelectedLight
                 } else Color.Transparent
             )
+            // 定位态：同色系但更淡的一层 + 左缘 3dp 强调条（只是指路，不是「已选」）。
+            // 单独一层是为了「定位淡出、选中仍然瞬时」两件事互不牵连。
+            .drawBehind {
+                if (locatedAlpha > 0.001f) {
+                    drawRect(color = locatedTint, alpha = locatedAlpha)
+                    val w = MtSpec.RowLocatedBar.toPx()
+                    drawRoundRect(
+                        color = locatedBar,
+                        alpha = locatedAlpha,
+                        size = Size(w, size.height),
+                        cornerRadius = CornerRadius(w / 2f),
+                    )
+                }
+            }
             // 触摸手势（点击 / 长按弹菜单 / 左右滑动选中）全部挂在**列表**上，
             // 这里只保留无障碍语义（见 PaneView 里的 ListGestures）。
             .clearAndSetSemantics {
@@ -647,7 +696,7 @@ private fun MtFileRow(
                     val t = Fmt.time(item.lastModified)
                     if (t.isNotBlank()) append("，修改于 $t")
                 }
-                if (selected) stateDescription = "已选中"
+                if (selected) stateDescription = "已选中" else if (located) stateDescription = "已定位"
                 onClick(label = "打开") { onTap(); true }
                 onLongClick(label = "操作菜单") { onLongPress(); true }
             }

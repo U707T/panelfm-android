@@ -87,6 +87,8 @@ fun BrowserController.load(side: PaneSide) {
                     tapAnchor = null,
                     // 目录都没加载成功，定位请求不可能落成；留着会在下次加载时误选同名项
                     revealUri = null,
+                    // 高亮同理：列表已经空了，留着就是一条指向空气的提示
+                    locatedUri = null,
                     // 列表已经空了：选择集留着就是「已选 N 但一个都点不到」的假状态
                     selection = emptySet(),
                 ).withSelectionPruned(emptyList())
@@ -175,6 +177,7 @@ private fun BrowserController.openStamped(
         it.copy(tabs = it.tabs.toMutableList().also { list -> list[it.activeTab] = newTab }, hasNavigated = true)
             .clearedFilter()
             .withSelectionCleared()
+            .withLocatedCleared()
     }
     if (hadFilter) showStatus("已清除过滤")
     load(side)
@@ -185,7 +188,7 @@ private fun BrowserController.openStamped(
  *
  * 解析规则集中在 [PathInput]（纯函数，单测覆盖）；这里只负责：
  *  1. 记一条路径历史（记解析后的完整路径，换个目录再用历史不会跑偏）；
- *  2. 目标是目录 → 直接进入；是文件 → 打开所在目录并选中（见 [openResolvingFile]）；
+ *  2. 目标是目录 → 直接进入；是文件 → 打开所在目录并高亮（见 [openResolvingFile]）；
  *  3. 压缩包目标先确保挂载（复用「打开压缩包」的长操作通道），再进入指定内层目录。
  */
 fun BrowserController.jumpToPath(side: PaneSide, input: String) {
@@ -216,7 +219,7 @@ fun BrowserController.jumpToPath(side: PaneSide, input: String) {
 /**
  * 跳转目标可能是目录，也可能是文件：
  *  - 目录 → 直接打开；
- *  - 文件 → 打开所在目录并选中它（MT / NP 的「定位到文件」行为）。
+ *  - 文件 → 打开所在目录并**高亮它**（MT / NP 的「定位到文件」行为；高亮不进多选）。
  *
  * 只在显式路径跳转上做一次 `stat`（远端 = 一次往返），换来「把文件路径粘进来也能落到正确位置」。
  * `stat` 失败（不存在 / 无权限 / 会话未连）时仍按目录打开，让 `load` 给出原本的错误文案。
@@ -407,7 +410,7 @@ fun BrowserController.newTab(side: PaneSide) {
     val pane = pane(side)
     val tab = pane.tab
     val tabs = pane.tabs + PaneTab(uri = tab.uri, connectionId = tab.connectionId, label = tab.label)
-    updatePane(side) { it.copy(tabs = tabs, activeTab = tabs.lastIndex).withSelectionCleared() }
+    updatePane(side) { it.copy(tabs = tabs, activeTab = tabs.lastIndex).withSelectionCleared().withLocatedCleared() }
 }
 
 fun BrowserController.switchTab(side: PaneSide, index: Int) {
@@ -417,7 +420,7 @@ fun BrowserController.switchTab(side: PaneSide, index: Int) {
     val hadFilter = pane.filtered
     updatePane(side) {
         it.copy(activeTab = index, hasNavigated = it.hasNavigated || it.tabs.getOrNull(index)?.uri != it.uri)
-            .clearedFilter().withSelectionCleared()
+            .clearedFilter().withSelectionCleared().withLocatedCleared()
     }
     if (hadFilter) showStatus("已清除过滤")
     load(side)
@@ -432,13 +435,13 @@ fun BrowserController.closeTab(side: PaneSide, index: Int) {
     val hadFilter = pane.filtered
     updatePane(side) {
         it.copy(tabs = tabs, activeTab = newActive, hasNavigated = it.hasNavigated || tabs[newActive].uri != it.uri)
-            .clearedFilter().withSelectionCleared()
+            .clearedFilter().withSelectionCleared().withLocatedCleared()
     }
     if (hadFilter) showStatus("已清除过滤")
     load(side)
 }
 
-/** 跳到该项所在目录并选中它（MT：搜索结果点击 = 定位到文件） */
+/** 跳到该项所在目录并高亮它（MT：搜索结果点击 = 定位到文件；只提示、不进多选） */
 fun BrowserController.reveal(side: PaneSide, uri: VfsUri) {
     val parent = uri.parent ?: return
     val tab = pane(side).tab
@@ -446,11 +449,11 @@ fun BrowserController.reveal(side: PaneSide, uri: VfsUri) {
 }
 
 /**
- * 打开 [parent] 并在列表加载完成后选中 / 滚动到 [target]。
+ * 打开 [parent] 并在列表加载完成后**高亮** / 滚动到 [target]（不写选择集，见 [PaneState.locatedUri]）。
  *
  * 顺序不能反：`open()` 里的 `load()` 是异步的，旧实现先 open 再写 `selection/scrollToUri`，
  * PaneView 会拿着**旧目录的列表**去找目标 —— 找不到就把请求消费掉，新列表回来时已经没人要求定位了。
- * 现在先把目标写进 `revealUri`，[load] 成功后才落成选择与滚动请求（见 [PaneState.applyPendingReveal]）。
+ * 现在先把目标写进 `revealUri`，[load] 成功后才落成高亮与滚动请求（见 [PaneState.applyPendingReveal]）。
  */
 internal fun BrowserController.revealIn(
     side: PaneSide,
@@ -465,6 +468,20 @@ internal fun BrowserController.revealIn(
 
 /** PaneView 消费完滚动请求后清空（避免重复滚动） */
 fun BrowserController.consumeScrollTo(side: PaneSide) = updatePane(side) { if (it.scrollToUri == null) it else it.copy(scrollToUri = null) }
+
+/**
+ * 清掉「定位到文件」的临时高亮（PaneView 定时器 / 用户点了任一行都会调）。
+ *
+ * [uri] 非空时**只在还是同一个目标时**才清：定时器与用户操作可能几乎同时到达，
+ * 晚到的那一次不能把刚亮起来的新目标抹掉（例如定位 A 后立刻又从预览定位 B）。
+ */
+fun BrowserController.clearLocated(side: PaneSide, uri: String? = null) = updatePane(side) { pane ->
+    when {
+        pane.locatedUri == null -> pane
+        uri != null && pane.locatedUri != uri -> pane
+        else -> pane.copy(locatedUri = null)
+    }
+}
 
 /** PaneView 进入组合时注册（DisposableEffect 里注销） */
 fun BrowserController.registerScrollSaver(side: PaneSide, saver: () -> Unit) {

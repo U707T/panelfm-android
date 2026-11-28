@@ -244,7 +244,7 @@ fun AppsScreen(
             dismissButton = {
                 TextButton(onClick = {
                     saved = null
-                    // 定位 = 回到文件列表并选中刚导出的 APK（MT 的「定位」）
+                    // 定位 = 回到文件列表并高亮刚导出的 APK（MT 的「定位」；只提示，不进多选）
                     s.uri.parent?.let { parent ->
                         container.browser.revealIn(s.side, parent, s.uri, connectionId = null, label = null)
                     }

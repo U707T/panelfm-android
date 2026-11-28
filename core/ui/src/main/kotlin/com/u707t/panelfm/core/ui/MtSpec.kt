@@ -175,6 +175,19 @@ object MtSpec {
     val RowSelectedLight = Color(0x241976D2)
     val RowSelectedDark = Color(0x2E42A5F5)
 
+    /**
+     * 「定位到文件」的行高亮底色 —— 比选中**更淡**，且不带勾选。
+     *
+     * 定位是**提示**（文件在这儿），选中是**操作意图**（要拿它批量做事）：
+     * 同色系但强度不同 —— 选中 14% / 18%，定位 10% / 15%，再加一条左缘强调条，
+     * 扫一眼就能分清「只是告诉你位置」还是「已经进入多选」。
+     */
+    val RowLocatedLight = Color(0x1A1976D2)
+    val RowLocatedDark = Color(0x2742A5F5)
+
+    /** 定位高亮左侧强调条宽度（画在行左缘，满行高） */
+    val RowLocatedBar = 3.dp
+
     /** 文件夹剪影色（画在浅色方块内 → 深色；夜间反相） */
     val FolderGlyphLight = Color(0xFF3C3C3C)
     val FolderGlyphDark = Color(0xFFE0E0E0)
@@ -229,6 +242,7 @@ object MtSpec {
  * | 上滑书签热区 | dy < -32dp 且 \|dy\| > \|dx\| | `0x7f1100e0` |
  * | 「再按一次」窗口 | 2000ms | `0x7f11055c/588/587/6fa` |
  * | 滑动选中的「行动效」位移 | 12dp | 观感值（MT 无对应资源，见 MtGesture 内注释） |
+ * | 「定位到文件」高亮停留 | 2600ms | 观感值：一次性提示，不进多选（见 [MtGesture.LocateHighlightMs]） |
  */
 object MtGesture {
     /** 长按触发时间（ms）：MT 比系统默认（500ms）更灵敏 */
@@ -253,6 +267,17 @@ object MtGesture {
 
     /** 滑动选中时，被选中的那一行朝滑动方向轻推的距离（dp），随后弹回 */
     const val SwipeAnimDp = 12f
+
+    // ---- 定位高亮 -----------------------------------------------------------------
+
+    /**
+     * 「定位到文件」的行高亮停留时间（ms）：滚到目标之后开始计时，到点淡出。
+     *
+     * 定位是**一次性提示**，不是持久状态：留太久用户会以为这一行被选中了
+     * （点它却是「打开」，更困惑）。2.6s 足够看清「亮的是哪一行」，也不打扰后续操作；
+     * 用户点任意行 / 长按 / 滑动时会立刻清掉，不必等计时。
+     */
+    const val LocateHighlightMs = 2600L
 
     /** 横向滑动是否构成「进入多选」（MT 0x7f1106f3 的判定）。 */
     fun isSwipeSelect(dxDp: Float, dyDp: Float): Boolean =

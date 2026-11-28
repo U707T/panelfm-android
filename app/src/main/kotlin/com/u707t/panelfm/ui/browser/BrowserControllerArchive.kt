@@ -58,7 +58,7 @@ internal fun BrowserController.openArchiveAt(side: PaneSide, host: VfsUri, inner
         } ?: return@launchBusy
         val innerUri = com.u707t.panelfm.core.vfs.archive.ArchiveVfs.uriFor(host, archive.kind, inner)
         val label = "${host.name} · ${archive.kind.label}"
-        // 指定的是包内文件（a.zip!/dir/a.txt）→ 打开所在目录并选中它；
+        // 指定的是包内文件（a.zip!/dir/a.txt）→ 打开所在目录并高亮它（不进多选）；
         // 目录 / 找不到 → 照常打开（找不到时 load 会给明确错误）
         val meta = statOrNull(innerUri)
         val parent = innerUri.parent

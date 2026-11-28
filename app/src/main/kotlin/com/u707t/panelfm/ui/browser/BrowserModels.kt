@@ -115,10 +115,23 @@ data class PaneState(
      *
      * 为什么不能只设 [scrollToUri]：`open(parent)` 是异步的 —— 先改 URI，列表还是旧目录的。
      * 旧实现紧接着写 `scrollToUri`，PaneView 拿**旧列表**找不到目标就把请求消费掉了，
-     * 新列表回来时已经没有任何定位请求（表现为「跳过去没选中、也没滚动」）。
-     * 现在先把目标记在这里，[load] 成功后才落成 `selection + scrollToUri`。
+     * 新列表回来时已经没有任何定位请求（表现为「跳过去没高亮、也没滚动」）。
+     * 现在先把目标记在这里，[load] 成功后才落成 `locatedUri + scrollToUri`。
      */
     val revealUri: String? = null,
+    /**
+     * 「定位到文件」后的**临时高亮**（列表行淡底色 + 左缘强调条），**不进多选**。
+     *
+     * 为什么不是 `selection`：把定位目标写进选择集，等于「跳过去看一眼」变成了「已选 1」——
+     * 顶栏计数、退出多选悬浮钮、单击变切换、批量动作全部跟着变，与「告诉你文件在哪」
+     * 这件事不匹配。定位是**提示**，选中是**操作意图**，两者必须分开：
+     *  - 选中：行底色 + 右侧勾选 + 顶栏「已选: N」，可批量操作；
+     *  - 定位：更淡的行底色 + 左缘 3dp 强调条，单击仍是「打开」，不留任何操作状态。
+     *
+     * 生命周期：列表加载完写一次（[applyPendingReveal]）→ PaneView 定时淡出，
+     * 用户点任意行 / 长按 / 滑动 / 换目录时立刻清。
+     */
+    val locatedUri: String? = null,
     val space: com.u707t.panelfm.core.vfs.SpaceInfo? = null,
     /** 目录内搜索关键字（MT 的「搜索」） */
     val search: String = "",
@@ -156,7 +169,7 @@ data class PaneState(
             loadedUri = VfsUris.stripped(uri).toString(),
             selectionAnchor = null,
             tapAnchor = null,
-        ).withSelectionPruned(visible)
+        ).withSelectionPruned(visible).withLocatedPruned(visible)
     }
 
     /**
@@ -198,7 +211,11 @@ data class PaneState(
         copy(selection = emptySet(), selectionAnchor = null, tapAnchor = null)
 
     /**
-     * 列表加载完成后，把 [revealUri] 落成「选中 + 滚动到该项」。
+     * 列表加载完成后，把 [revealUri] 落成「高亮 + 滚动到该项」。
+     *
+     * **不写 `selection`**：定位只是给用户指路，不能顺手把他切进多选态
+     * （旧实现会，表现为「定位完顶栏显示已选 1、点谁都是加选」）。
+     * 已经存在的选择在定位成功时一并清掉：目标已经换了目录，留着旧选择只会挡住点击。
      *
      * 目标不在当前列表（被过滤 / 已被删除）时只清空请求，不动现有选择。
      * 纯函数，单测在 `RevealAfterLoadTest`。
@@ -208,9 +225,26 @@ data class PaneState(
         val hit = loaded.any { it.uri.toString() == pending }
         return copy(
             revealUri = null,
-            selection = if (hit) setOf(pending) else selection,
+            locatedUri = if (hit) pending else null,
             scrollToUri = if (hit) pending else scrollToUri,
+            selection = if (hit) emptySet() else selection,
+            selectionAnchor = if (hit) null else selectionAnchor,
+            tapAnchor = if (hit) null else tapAnchor,
         )
+    }
+
+    /** 清掉定位高亮（用户已经动手 / 定时淡出 / 换目录） */
+    fun withLocatedCleared(): PaneState = if (locatedUri == null) this else copy(locatedUri = null)
+
+    /**
+     * 定位高亮必须仍指向**当前列表里真实存在的项**。
+     *
+     * 过滤 / 刷新 / 目录内搜索都会整体换掉 `items`：目标被筛掉之后留着这条高亮，
+     * 下次列表凑巧出现同名项时会在没人要求的情况下亮一下（与「定位请求」同样的幽灵状态）。
+     */
+    fun withLocatedPruned(items: List<FileMetadata>): PaneState {
+        val target = locatedUri ?: return this
+        return if (items.any { it.uri.toString() == target }) this else copy(locatedUri = null)
     }
 
     /** 处于压缩包内时，压缩包自身的文件名（用于「解压到单独的文件夹」命名）；否则 null */

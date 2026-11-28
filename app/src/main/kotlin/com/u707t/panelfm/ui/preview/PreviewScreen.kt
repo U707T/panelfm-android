@@ -267,7 +267,7 @@ private fun PreviewRequestContent(container: AppContainer, request: PreviewReque
                             saveIncomingToCurrentPane(container, item)
                         }
                     }
-                    // 「定位此文件」：跳回列表并选中它。
+                    // 「定位此文件」：跳回列表并高亮它（不进多选，只是指路）。
                     // 必须 onBack()：只改 browser 状态而不离开预览页，用户看不到任何变化。
                     if (uri.scheme == "local") {
                         ClaudeMenuItem(label = "定位到文件", icon = MtIcon.FOLDER) {

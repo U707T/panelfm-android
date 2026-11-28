@@ -129,9 +129,9 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
     val pop: () -> Unit = { if (stack.size > 1) stack = stack.dropLast(1) }
 
     /**
-     * 「定位此文件」：打开所在目录并选中它。
+     * 「定位此文件」：打开所在目录并高亮它（只是指路，**不进多选**）。
      *
-     * 复用浏览器已有的定位链路（`revealIn` → `revealUri` → 列表加载完成后选中并滚动），
+     * 复用浏览器已有的定位链路（`revealIn` → `revealUri` → 列表加载完成后高亮并滚动），
      * 不在 AppRoot 里另写一套导航。根目录或拿不到父目录时只给提示，不硬跳。
      */
     val locateInBrowser: (VfsUri, String) -> Unit = { uri, name ->
