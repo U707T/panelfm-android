@@ -278,7 +278,10 @@ class TransferRegressionTest {
             )
         )
         taskRef.set(task)
-        withTimeout(10_000) { while (task.state.value != TaskState.Cancelled) delay(5) }
+        // 20s：这条用例要等「提交 → HASH 读 → 取消传递 → 删源闸门」四段串起来，
+        // CI 满载并行时 10s 会偶发超时（本地单跑 1s 内完成）。
+        // 同类漂移见 docs/AUDIT-2026-11-28-FULL-v2.6.0.md 第 5 条（时序敏感测试）。
+        withTimeout(20_000) { while (task.state.value != TaskState.Cancelled) delay(5) }
         assertTrue("HASH 取消后源必须保留，删源前必须最终确认取消", source.nodes.containsKey("/src/hash.bin"))
         assertTrue("已提交目标可留待用户确认", destination.nodes.containsKey("/dst/hash.bin"))
         scope.cancel()
