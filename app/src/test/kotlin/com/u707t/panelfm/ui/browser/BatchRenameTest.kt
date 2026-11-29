@@ -54,6 +54,21 @@ class BatchRenameTest {
     }
 
     @Test
+    fun `序号占位符畸形括号保持原文且不抛异常`() {
+        assertEquals("x{1}y", BatchRename.newName("x{1}y", item("a.txt"), 0))
+        assertEquals("x{z8}y", BatchRename.newName("x{z8}y", item("a.txt"), 0))
+        assertEquals("x{1y", BatchRename.newName("x{1y", item("a.txt"), 0))
+        assertEquals("x}1{y", BatchRename.newName("x}1{y", item("a.txt"), 0))
+        assertEquals("x{z}y", BatchRename.newName("x{z}y", item("a.txt"), 0))
+    }
+
+    @Test
+    fun `序号占位符可与普通文本混合扫描`() {
+        assertEquals("pre08-mid3-post", BatchRename.newName("pre{z8}-mid{3}-post", item("a.txt"), 0))
+        assertEquals("pre09-mid4-post", BatchRename.newName("pre{z8}-mid{3}-post", item("a.txt"), 1))
+    }
+
+    @Test
     fun `查找替换 纯文本`() {
         // 表达式保持原名，再替换 IMG -> PIC
         val out = BatchRename.newName("{P}{S}", item("IMG_001.jpg"), 0, find = "IMG", replace = "PIC")

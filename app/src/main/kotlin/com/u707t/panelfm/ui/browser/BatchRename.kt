@@ -41,8 +41,6 @@ object BatchRename {
 
     private val timeFmt = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")
 
-    /** `{N}` / `{zN}`：对象级常量，别在每个文件名上现编译一次正则。 */
-    private val sequenceFmt = Regex("""\{(z?)(\d+)}""")
 
     /** 临时名前缀：与「交换文件名」同一口径（`.panelfm-*` = 内部临时文件，不参与普通命名）。 */
     private const val TEMP_PREFIX = ".panelfm-rename-"
@@ -128,17 +126,41 @@ object BatchRename {
 
         // {N} / {zN}
         // MT 文档（0x7f1105bc）：「{zN}：与 {N} 类似，区别是会进行补 0 对齐，
-        // 例如 {z8} 重命名会得到 08、09、10、11…」——即补零宽度**至少 2 位**，
-        // 不是「起始数字的位数」（旧实现 {z8} 会得到 8，与 MT 不符）。
-        result = sequenceFmt.replace(result) { m ->
-            val zeroPad = m.groupValues[1] == "z"
-            val digits = m.groupValues[2]
-            val start = digits.toIntOrNull() ?: 0
-            // 溢出夹到 Int.MAX_VALUE：`{2147483647}` + 序号会绕成负数，补零后是个天文数字的名字
-            val value = (start.toLong() + index).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            if (zeroPad) value.toString().padStart(maxOf(2, digits.length), '0') else value.toString()
-        }
+        // 例如 {z8} 重命名会得到 08、09、10、11…」——即补零宽度**至少 2 位**。
+        // 这里故意不用 Regex：Android ICU 会拒绝未转义的 `}`，而 JVM 正则可能放行，
+        // 让 object 初始化在真机上以 ExceptionInInitializerError 失败。
+        result = replaceSequenceTokens(result, index)
         return result
+    }
+
+    /** Scans only complete `{N}` / `{zN}` tokens; malformed braces remain literal text. */
+    private fun replaceSequenceTokens(input: String, index: Int): String {
+        val out = StringBuilder(input.length)
+        var cursor = 0
+        while (cursor < input.length) {
+            if (input[cursor] != '{') {
+                out.append(input[cursor++])
+                continue
+            }
+
+            var digitStart = cursor + 1
+            val zeroPad = digitStart < input.length && input[digitStart] == 'z'
+            if (zeroPad) digitStart++
+            var end = digitStart
+            while (end < input.length && input[end] in '0'..'9') end++
+            if (end == digitStart || end >= input.length || input[end] != '}') {
+                out.append(input[cursor++])
+                continue
+            }
+
+            val digits = input.substring(digitStart, end)
+            val start = digits.toIntOrNull() ?: 0
+            val value = (start.toLong() + index).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val text = value.toString()
+            out.append(if (zeroPad) text.padStart(maxOf(2, digits.length), '0') else text)
+            cursor = end + 1
+        }
+        return out.toString()
     }
 
     /**
