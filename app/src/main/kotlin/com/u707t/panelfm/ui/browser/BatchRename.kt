@@ -225,6 +225,26 @@ object BatchRename {
         plan.groupingBy { it.target }.eachCount().filterValues { it > 1 }.keys
 
     /**
+     * 只算前 [limit] 行的预览（**不做全量替换**）。
+     *
+     * 对话框每敲一个字都会调它：选中几百个文件时，全量 `plan()` 是 O(n) 次字符串替换
+     * （用正则时还要 n 次匹配），主线程被占满就是 ANR —— 用户看到的是「闪退」。
+     * 预览只需要几行，全量校验交给后台的 [plan]。
+     */
+    internal fun previewRows(
+        items: List<FileMetadata>,
+        expression: String,
+        find: String,
+        replace: String,
+        useRegex: Boolean,
+        limit: Int = PREVIEW_LIMIT,
+    ): List<PreviewRow> = items.take(limit).mapIndexed { index, item ->
+        val name = newName(expression, item, index, find, replace, useRegex)
+        val same = name == item.name
+        PreviewRow(item.name, name, if (same) "未改变" else invalidNameReason(name))
+    }
+
+    /**
      * 目标占用预检：返回真正被**别的**文件占着的目标名（空 = 可以整批执行）。
      *
      * 本批自己的源不算占用 —— 两步法会先把它们挪到临时名，`1.txt → 2.txt`、`2.txt → 3.txt`
@@ -268,12 +288,17 @@ object BatchRename {
 }
 
 @Composable
-fun BatchRenameDialog(
+internal fun BatchRenameDialog(
     items: List<FileMetadata>,
     patternHistory: List<String> = emptyList(),
     findHistory: List<String> = emptyList(),
     replaceHistory: List<String> = emptyList(),
-    onConfirm: (expression: String, find: String, replace: String, useRegex: Boolean) -> Unit,
+    /**
+     * 确认回调。直接带上**已经算好的计划**：
+     * 上一版只传 4 个字符串，调用方又重算一遍全量 plan —— 大选择集时这是第二次
+     * O(n) 主线程计算（每次按键算一次、点执行再算一次）。
+     */
+    onConfirm: (expression: String, find: String, replace: String, useRegex: Boolean, plan: BatchRename.Plan) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var expression by remember { mutableStateOf("{P}{S}") }
@@ -291,15 +316,27 @@ fun BatchRenameDialog(
     }
     val regexError = useRegex && find.isNotEmpty() &&
         runCatching { Regex(find) }.isFailure
-    // 一次算完：预览 / 重名 / 非法名都从同一份计划来（旧实现预览和冲突各算一遍，
-    // 而且计划是在**组合期**跑的 —— 这里全部包在 remember 里，输入变化才重算）。
-    val plan = remember(items, expression, find, replace, useRegex) {
-        BatchRename.plan(items, expression, find, replace, useRegex)
+    // 全量计划**不在组合期算**：选中几十上百个文件时，每敲一个字都要对每个文件跑
+    // 一次表达式替换（含正则），主线程被占满 → 界面无响应 → 被系统杀掉，
+    // 用户看到的就是「闪退」。这里改成异步：先给廉价预览，全量校验在后台完成。
+    var plan by remember { mutableStateOf(BatchRename.Plan()) }
+    var checking by remember { mutableStateOf(true) }
+    LaunchedEffect(items, expression, find, replace, useRegex) {
+        checking = true
+        // 预览先用只取前 8 项的轻量结果，保证输入立刻有反馈
+        plan = BatchRename.Plan(preview = BatchRename.previewRows(items, expression, find, replace, useRegex))
+        plan = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            // 组合作用域里的异常会直接崩掉界面：这里一律兜住，失败降级为「空计划」
+            runCatching { BatchRename.plan(items, expression, find, replace, useRegex) }
+                .getOrElse { BatchRename.Plan(preview = plan.preview) }
+        }
+        checking = false
     }
     val duplicates = remember(plan) { BatchRename.duplicateTargets(plan.entries) }
     val badNames = plan.invalid
     val nothingToDo = plan.entries.isEmpty()
-    val blocked = regexError || duplicates.isNotEmpty() || badNames.isNotEmpty() || nothingToDo
+    // 计算中不拦人（否则打字时按钮一直闪），只在「算完了且确实有问题」时禁用
+    val blocked = regexError || (!checking && (duplicates.isNotEmpty() || badNames.isNotEmpty() || nothingToDo))
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -411,7 +448,7 @@ fun BatchRenameDialog(
         confirmButton = {
             TextButton(
                 enabled = !blocked,
-                onClick = { onConfirm(expression, find, replace, useRegex); onDismiss() },
+                onClick = { onConfirm(expression, find, replace, useRegex, plan); onDismiss() },
             ) { Text("执行") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },

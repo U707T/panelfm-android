@@ -322,7 +322,13 @@ fun PaneView(
         val index = pane.items.indexOfFirst { it.uri.toString() == target }
         if (index >= 0) {
             val listIndex = com.u707t.panelfm.core.common.ScrollMemory.toListIndex(index, canGoUp)
-            listState.animateScrollToItem(listIndex.coerceAtLeast(0))
+            // 夹到有效范围：`animateScrollToItem` 对越界下标抛 IllegalArgumentException
+            // （列表在 effect 与这一行之间被过滤 / 刷新变短时就会走到），
+            // 这个异常出在组合作用域里 = 直接闪退。旧实现只 coerceAtLeast(0)，没有上界。
+            val upper = com.u707t.panelfm.core.common.ScrollMemory.toListIndex(pane.items.lastIndex, canGoUp)
+            if (upper >= 0) {
+                runCatching { listState.animateScrollToItem(listIndex.coerceIn(0, upper)) }
+            }
         }
         controller.consumeScrollTo(side)
     }

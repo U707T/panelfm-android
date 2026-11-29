@@ -334,7 +334,7 @@ internal fun BrowserActionSheets(
                         }
                         "properties" -> controller.showProperties(picked)
                         "share" -> shareItems(container, context, picked) { msg -> controller.showStatus(msg) }
-                        "open_with" -> openWithFor = picked.first()
+                        "open_with" -> picked.firstOrNull()?.let { openWithFor = it }
                         "clipboard" -> controller.copySelectionToClipboard(focusSide, overrideSources = pickedUris)
     
                         "bookmark" -> {

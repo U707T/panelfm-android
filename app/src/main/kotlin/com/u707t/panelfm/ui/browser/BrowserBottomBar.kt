@@ -131,9 +131,12 @@ internal fun BrowserBottomBar(
     val focusSide = ui.focused
     with(ds) {
         // ---------------- 底部：MT「选择当前目录」模式 / 多选工具栏 / 命令栏
-        if (ui.pickDirFor != null) {
+        val pickDir = ui.pickDirFor
+        if (pickDir != null) {
             // MT 0x7f0c0025：底栏上方浮出一个全宽按钮「选择当前目录」（090084）+ 取消
-            val purpose = ui.pickDirFor!!
+            // 用局部 val 而不是 `!!`：确认按钮会先把 pickDirFor 置空再读它，
+            // 旧写法的 `!!` 在这一帧就是 NullPointerException（组合期 = 闪退）。
+            val purpose = pickDir
             Row(
                 Modifier
                     .fillMaxWidth()

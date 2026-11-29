@@ -151,7 +151,13 @@ fun ConfirmDialog(title: String, message: String, confirmText: String = "确定"
 
 /** 只读信息弹窗（校验值 / 工具结果） */
 @Composable
-fun MessageDialog(title: String, message: String, onDismiss: () -> Unit) {
+fun MessageDialog(
+    title: String,
+    message: String,
+    /** 额外的「次要动作」（标签 to 回调）：例如崩溃日志的「清空全部」。 */
+    extraAction: Pair<String, () -> Unit>? = null,
+    onDismiss: () -> Unit,
+) {
     val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
     AlertDialog(
@@ -164,12 +170,17 @@ fun MessageDialog(title: String, message: String, onDismiss: () -> Unit) {
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
         dismissButton = {
-            // 校验值 / 路径类结果给「复制」入口（此前只能手选，部分内容无法选中）
-            if (message.isNotBlank()) {
-                TextButton(onClick = {
-                    clipboard.setText(androidx.compose.ui.text.AnnotatedString(message))
-                    copied = true
-                }) { Text(if (copied) "已复制" else "复制") }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                extraAction?.let { (label, action) ->
+                    TextButton(onClick = action) { Text(label) }
+                }
+                // 校验值 / 路径 / 崩溃日志：给「复制」入口（此前只能手选，部分内容无法选中）
+                if (message.isNotBlank()) {
+                    TextButton(onClick = {
+                        clipboard.setText(androidx.compose.ui.text.AnnotatedString(message))
+                        copied = true
+                    }) { Text(if (copied) "已复制" else "复制") }
+                }
             }
         },
     )

@@ -316,8 +316,8 @@ internal fun BrowserDialogHost(
                 },
             )
         }
-        if (singleWindowOp != null) {
-            val op = singleWindowOp!!
+        val op = singleWindowOp
+        if (op != null) {
             TextInputDialog(
                 title = if (op == TransferOp.COPY) "复制到（本窗格内）" else "移动到（本窗格内）",
                 initial = focused.uri.displayPath,
@@ -559,7 +559,7 @@ internal fun BrowserDialogHost(
                 patternHistory = settings.inputHistory[PrefsStore.RecordKeys.RENAME_PATTERN].orEmpty(),
                 findHistory = settings.inputHistory[PrefsStore.RecordKeys.RENAME_SEARCH].orEmpty(),
                 replaceHistory = settings.inputHistory[PrefsStore.RecordKeys.RENAME_REPLACE].orEmpty(),
-                onConfirm = { expression, find, replace, useRegex ->
+                onConfirm = { expression, find, replace, useRegex, plan ->
                     // 最后一道兜底：这一步在**点击回调**里跑，任何未捕获异常都会直接结束进程
                     // （界面协程 / 主线程没有应用级 handler）。失败也要变成一句可读的提示。
                     runCatching {
@@ -573,20 +573,9 @@ internal fun BrowserDialogHost(
                                 runCatching { container.prefs.addInputHistory(PrefsStore.RecordKeys.RENAME_REPLACE, replace) }
                             }
                         }
-                        // 真正的改名交给控制器：长操作（进度 / 取消 / 异常兜底）+ 两步法，
-                        // 界面这边只留「算计划」这一件纯计算。
-                        val plan = BatchRename.plan(items, expression, find, replace, useRegex)
-                        if (plan.entries.isEmpty()) {
-                            controller.showStatus(
-                                when {
-                                    plan.invalid.isNotEmpty() ->
-                                        "批量重命名：${plan.invalid.size} 项名字不合法（${plan.invalid.first().reason}）"
-                                    else -> "批量重命名：没有需要改名的项"
-                                }
-                            )
-                        } else {
-                            controller.renameBatch(focusSide, plan)
-                        }
+                        // 计划已由对话框算好（异步、非组合期）：这里不再重算第二遍。
+                        // 真正落盘交给控制器：长操作（进度 / 取消 / 异常兜底）+ 两步法。
+                        controller.renameBatch(focusSide, plan)
                     }.onFailure {
                         controller.showStatus("批量重命名失败：${it.message ?: it::class.simpleName}")
                     }

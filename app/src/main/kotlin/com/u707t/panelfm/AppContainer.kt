@@ -67,6 +67,9 @@ class AppContainer(val app: Application) {
      */
     private val crashGuard = CoroutineExceptionHandler { _, t ->
         runCatching { Logx.e("Scope", "未捕获的协程异常（已兜住，未崩溃）", t) }
+        // 兜住 ≠ 修好：这条异常大概率说明某条链路的失败路径没处理。
+        // release 看不到 logcat，落一份文件，用户能在「设置 → 崩溃日志」里贴回来。
+        runCatching { com.u707t.panelfm.core.common.CrashLog.record("coroutine", t, thread = Thread.currentThread().name) }
     }
 
     val scope = CoroutineScope(SupervisorJob() + crashGuard + dispatchers.io)

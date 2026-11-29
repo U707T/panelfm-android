@@ -59,6 +59,7 @@ import com.u707t.panelfm.core.ui.MtVectorIcon
 import com.u707t.panelfm.core.ui.ThemePreset
 import com.u707t.panelfm.core.ui.safeAreaPadding
 import com.u707t.panelfm.ui.browser.BrowseMode
+import com.u707t.panelfm.ui.browser.MessageDialog
 import kotlinx.coroutines.launch
 
 /**
@@ -80,6 +81,7 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
 
     var sheet by remember { mutableStateOf<SettingsSheet?>(null) }
     var showAbout by remember { mutableStateOf(false) }
+    var showCrashLog by remember { mutableStateOf(false) }
     var editUserAgent by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
@@ -255,6 +257,14 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
                     title = "版本",
                     value = BuildConfig.VERSION_NAME,
                     onClick = { showAbout = true },
+                )
+                // 崩溃日志：release 没有 logcat，用户报「闪退」时这是唯一能拿到堆栈的入口。
+                // 没有日志时显示「无」，不占额外空间，也不打扰。
+                val crashCount = remember(showCrashLog, showAbout) { com.u707t.panelfm.core.common.CrashLog.list().size }
+                SettingsRow(
+                    title = "崩溃日志",
+                    value = if (crashCount == 0) "无" else "$crashCount 条",
+                    onClick = { showCrashLog = true },
                     divider = false,
                 )
             }
@@ -409,6 +419,26 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
         )
 
         null -> Unit
+    }
+
+    if (showCrashLog) {
+        // 只读展示最新一条 + 「复制 / 清空」：用户把内容贴回来我们才有得查。
+        val files = remember(showCrashLog) { com.u707t.panelfm.core.common.CrashLog.list() }
+        val text = remember(showCrashLog) {
+            val latest = files.firstOrNull()
+            if (latest == null) "暂无崩溃记录" else com.u707t.panelfm.core.common.CrashLog.read(latest)
+        }
+        MessageDialog(
+            title = if (files.isEmpty()) "崩溃日志" else "崩溃日志（最新 ${files.size} 条中的 1 条）",
+            message = text,
+            extraAction = if (files.isEmpty()) null else (
+                "清空全部" to {
+                    com.u707t.panelfm.core.common.CrashLog.clear()
+                    showCrashLog = false
+                }
+            ),
+            onDismiss = { showCrashLog = false },
+        )
     }
 
     if (showAbout) {

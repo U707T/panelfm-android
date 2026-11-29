@@ -293,6 +293,24 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
         )
         return
     }
+    // 执行入口也检查非法名与重名 —— 不能只依赖对话框的按钮状态（v2.6.0 之前的教训：
+    // 按钮禁用了但别的入口仍能走到这里；两项改成同一个名字时后一项会覆盖前一项的文件）。
+    if (plan.invalid.isNotEmpty()) {
+        showStatus("未执行：${plan.invalid.size} 项名字不合法（${plan.invalid.first().source.name}：${plan.invalid.first().reason}）")
+        return
+    }
+    val duplicates = BatchRename.duplicateTargets(plan.entries)
+    if (duplicates.isNotEmpty()) {
+        showStatus(
+            buildString {
+                append("未执行：${duplicates.size} 个重复目标（")
+                append(duplicates.take(3).joinToString("、") { it.name })
+                if (duplicates.size > 3) append(" 等")
+                append("）")
+            }
+        )
+        return
+    }
     // 压缩包内：整包一次重写（ArchiveVfs 每次 rename 都要重写整个包，逐个改名等于重写 N 次）
     if (pane(side).uri.scheme == "archive") {
         renameBatchInsideArchive(side, plan.entries)
@@ -373,8 +391,10 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
                     append(skippedNote)
                 }
             )
-        } catch (e: Throwable) {
-            // 中途失败 / 用户取消：把还停在临时名上的项尽力还原（取消也要能跑完这段）
+        } catch (e: Exception) {
+            // 中途失败 / 用户取消：把还停在临时名上的项尽力还原（取消也要能跑完这段）。
+            // ⚠️ 只接 Exception：OutOfMemoryError / StackOverflowError 这类 Error 继续上抛，
+            // 交回应用级 crashGuard 记日志 —— 把它们包成业务异常再继续跑只会引出二次崩溃。
             val pending = parked.size
             if (pending > 0) {
                 withContext(NonCancellable + container.dispatchers.vfs) {
@@ -384,6 +404,7 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
                 }
             }
             if (e is CancellationException) throw e
+            // 回滚也失败时如实说明：用户至少知道哪些项还挂在临时名上
             throw if (pending > 0) {
                 VfsException.ProtocolError("${e.message ?: "改名失败"}；$pending 项已还原原名")
             } else {

@@ -107,6 +107,15 @@ class BatchRenameTest {
     }
 
     @Test
+    fun `previewRows 只算前 limit 项（对话框每敲一个字的成本必须是常量）`() {
+        val items = (1..5000).map { item("f$it.txt") }
+        val rows = BatchRename.previewRows(items, "x{z3}{S}", "", "", false)
+        assertEquals(BatchRename.PREVIEW_LIMIT, rows.size)
+        // 序号按原始下标算（第 3 行 index=2 → {z3} 从 3 起 → 05），说明取的是前 N 项而不是随机抽样
+        assertEquals("x05.txt", rows[2].new)
+    }
+
+    @Test
     fun `plan exposes internal duplicates but allows identical names in different parents`() {
         val a = item("a.txt")
         val b = item("b.txt")
