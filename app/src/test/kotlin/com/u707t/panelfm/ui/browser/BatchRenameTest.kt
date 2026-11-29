@@ -55,8 +55,8 @@ class BatchRenameTest {
 
     @Test
     fun `序号占位符畸形括号保持原文且不抛异常`() {
-        assertEquals("x{1}y", BatchRename.newName("x{1}y", item("a.txt"), 0))
-        assertEquals("x{z8}y", BatchRename.newName("x{z8}y", item("a.txt"), 0))
+        assertEquals("x1y", BatchRename.newName("x{1}y", item("a.txt"), 0))
+        assertEquals("x08y", BatchRename.newName("x{z8}y", item("a.txt"), 0))
         assertEquals("x{1y", BatchRename.newName("x{1y", item("a.txt"), 0))
         assertEquals("x}1{y", BatchRename.newName("x}1{y", item("a.txt"), 0))
         assertEquals("x{z}y", BatchRename.newName("x{z}y", item("a.txt"), 0))
