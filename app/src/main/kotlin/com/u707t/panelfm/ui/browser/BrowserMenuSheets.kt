@@ -267,7 +267,7 @@ internal fun BrowserActionSheets(
                     add(MtAction("copy_to", crossPaneLabel("复制", focusSide), MtIcon.COPY, singleWindow = true))
                     add(MtAction("move_to", crossPaneLabel("移动", focusSide), MtIcon.CUT, singleWindow = true))
                     add(MtAction("delete", "删除", MtIcon.DELETE))
-                    add(MtAction("rename", "重命名", MtIcon.EDIT))
+                    add(MtAction("rename", if (picked.size > 1) "批量重命名" else "重命名", MtIcon.EDIT))
                     add(MtAction("tools", "工具", MtIcon.BUILD))
                     add(MtAction("compress", "压缩", MtIcon.ARCHIVE))
                     if (twoFiles) add(MtAction("diff", "文件对比", MtIcon.COMPARE))
@@ -325,13 +325,7 @@ internal fun BrowserActionSheets(
                                 deleting = picked
                             }
                         }
-                        "rename" -> {
-                            when {
-                                focused.uri.scheme == "archive" -> archiveRename = item
-                                picked.size > 1 -> batchRenameFor = picked
-                                else -> renaming = picked.first()
-                            }
-                        }
+                        "rename" -> startRename(picked, focused.uri.scheme == "archive")
                         "diff" -> controller.startFileDiff(focusSide)
                         "tools" -> toolsFor = item
                         "compress" -> {

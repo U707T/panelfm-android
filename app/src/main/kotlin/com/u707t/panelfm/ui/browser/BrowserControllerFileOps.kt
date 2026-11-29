@@ -34,6 +34,7 @@ import com.u707t.panelfm.core.vfs.VirtualFileSystem
 import com.u707t.panelfm.core.vfs.sameFileIdentity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.StateFlow
@@ -269,6 +270,139 @@ fun BrowserController.resolveRenameConflict(action: String) {
 }
 
 fun BrowserController.dismissRenameConflict() = update { it.copy(renameConflict = null) }
+
+/**
+ * 批量重命名（执行段）：**两步法** + 长操作（进度 / 取消 / 异常兜底）。
+ *
+ * 为什么不复用单条 [rename]：
+ *  - 单条遇到同名目标要弹「交换 / 删除 / 备份」；批量没有交互空间，只能整批预检；
+ *  - 「A→B、B→C」这种**轮转**是批量命名最常见的用法（序号重排、给两首歌换顺序）。
+ *    旧实现逐个直接改、且要求「目标不存在」—— 只要目标撞上本批里的另一个源就整批拒绝，
+ *    用户看到的就是「无法批量重命名」。这里先把本批所有源挪到唯一临时名、再落到目标名；
+ *  - 多步写操作必须跑在长操作里：任何异常都变成一句状态提示，而不是把整个 App 带走
+ *    （旧实现跑在界面协程 `rememberCoroutineScope().launch` 里，抛出来就是闪退）。
+ */
+internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Plan) {
+    if (plan.entries.isEmpty()) {
+        showStatus(
+            when {
+                plan.invalid.isNotEmpty() ->
+                    "批量重命名：${plan.invalid.size} 项名字不合法（${plan.invalid.first().reason}）"
+                else -> "批量重命名：没有需要改名的项"
+            }
+        )
+        return
+    }
+    // 压缩包内：整包一次重写（ArchiveVfs 每次 rename 都要重写整个包，逐个改名等于重写 N 次）
+    if (pane(side).uri.scheme == "archive") {
+        renameBatchInsideArchive(side, plan.entries)
+        return
+    }
+    val total = plan.entries.size
+    launchBusy("批量重命名 $total 项") { report ->
+        // 1) 找会话 + 目标占用预检（本批自己的源不算占用：两步法会先把它们挪到临时名）
+        val vfsOf = LinkedHashMap<BatchRename.Entry, VirtualFileSystem>(total * 2)
+        plan.entries.forEach { entry ->
+            vfsOf[entry] = container.locator.find(entry.source.uri)
+                ?: throw VfsException.Unsupported("会话不可用：${entry.source.uri.authority}")
+        }
+        val conflicts = withContext(container.dispatchers.vfs) {
+            BatchRename.occupiedTargets(plan.entries) { entry ->
+                runCatching { vfsOf.getValue(entry).stat(entry.target) }.getOrNull() != null
+            }
+        }
+        val located = plan.entries.map { vfsOf.getValue(it) to it }
+        if (conflicts.isNotEmpty()) {
+            showStatus(
+                buildString {
+                    append("未执行：${conflicts.size} 个目标已存在（")
+                    append(conflicts.take(3).joinToString("、"))
+                    if (conflicts.size > 3) append(" 等")
+                    append("）")
+                }
+            )
+            return@launchBusy
+        }
+        val stamp = System.currentTimeMillis()
+        val temps = located.mapIndexed { index, (_, entry) ->
+            entry.source.uri.parent?.child(BatchRename.tempName(index, stamp))
+                ?: throw VfsException.ProtocolError("无法确定「${entry.source.name}」所在目录")
+        }
+        // 临时名 → (会话, 临时 URI, 原名)：中途失败 / 取消时按它回滚
+        val parked = LinkedHashMap<String, ParkedTemp>(total * 2)
+        try {
+            // 2) 源 → 临时名
+            located.forEachIndexed { index, (vfs, entry) ->
+                report.report(index.toLong(), total.toLong() * 2, "准备中 ${index + 1}/$total（${entry.source.name}）")
+                val temp = temps[index]
+                val ok = withContext(container.dispatchers.vfs) {
+                    runCatching { vfs.rename(entry.source.uri, temp) }.getOrDefault(false)
+                }
+                if (!ok) {
+                    throw VfsException.ProtocolError("「${entry.source.name}」无法改名（可能已被移动 / 无权限）")
+                }
+                parked[temp.toString()] = ParkedTemp(vfs, temp, entry.source.uri)
+            }
+            // 3) 临时名 → 目标名
+            var ok = 0
+            val failed = ArrayList<String>(0)
+            located.forEachIndexed { index, (vfs, entry) ->
+                val temp = temps[index]
+                val done = withContext(container.dispatchers.vfs) {
+                    runCatching { vfs.rename(temp, entry.target) }.getOrDefault(false)
+                }
+                if (done) {
+                    ok++
+                } else {
+                    // 落不下目标名就把这一项还原成原名，别在列表里留下 `.panelfm-rename-*` 幽灵
+                    withContext(container.dispatchers.vfs) { runCatching { vfs.rename(temp, entry.source.uri) } }
+                    failed += entry.newName
+                }
+                parked.remove(temp.toString())
+                report.report((total + index + 1).toLong(), total.toLong() * 2, "改名中 ${index + 1}/$total")
+            }
+            val skippedNote = if (plan.skipped > 0) "；另有 ${plan.skipped} 项未改变" else ""
+            showStatus(
+                buildString {
+                    append("批量重命名完成：$ok / $total")
+                    if (failed.isNotEmpty()) {
+                        append("；失败：")
+                        append(failed.take(3).joinToString("、"))
+                        if (failed.size > 3) append(" 等")
+                    }
+                    append(skippedNote)
+                }
+            )
+        } catch (e: Throwable) {
+            // 中途失败 / 用户取消：把还停在临时名上的项尽力还原（取消也要能跑完这段）
+            val pending = parked.size
+            if (pending > 0) {
+                withContext(NonCancellable + container.dispatchers.vfs) {
+                    parked.values.toList().asReversed().forEach { p ->
+                        runCatching { p.vfs.rename(p.temp, p.original) }
+                    }
+                }
+            }
+            if (e is CancellationException) throw e
+            throw if (pending > 0) {
+                VfsException.ProtocolError("${e.message ?: "改名失败"}；$pending 项已还原原名")
+            } else {
+                e
+            }
+        }
+        clearSelection(side)
+        load(side)
+    }
+}
+
+/**
+ * 一步「源 → 临时名」的记录：中途失败 / 取消时用它把临时名还原成原名。
+ *
+ * 存临时 URI 而不是「按前缀去列目录找」：列目录既慢又可能撞上上一批残留的同前缀文件，
+ * 直接拿 URI 改回去是唯一确定的做法。
+ */
+private data class ParkedTemp(val vfs: VirtualFileSystem, val temp: VfsUri, val original: VfsUri)
+
 
 fun BrowserController.createFolder(side: PaneSide, name: String) {
     val dir = pane(side).uri

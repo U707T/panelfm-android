@@ -560,55 +560,35 @@ internal fun BrowserDialogHost(
                 findHistory = settings.inputHistory[PrefsStore.RecordKeys.RENAME_SEARCH].orEmpty(),
                 replaceHistory = settings.inputHistory[PrefsStore.RecordKeys.RENAME_REPLACE].orEmpty(),
                 onConfirm = { expression, find, replace, useRegex ->
-                    scope.launch {
-                        container.prefs.addInputHistory(PrefsStore.RecordKeys.RENAME_PATTERN, expression)
-                        if (find.isNotBlank()) container.prefs.addInputHistory(PrefsStore.RecordKeys.RENAME_SEARCH, find)
-                        if (replace.isNotBlank()) container.prefs.addInputHistory(PrefsStore.RecordKeys.RENAME_REPLACE, replace)
-                        // 执行入口也检查计划内重名，不能只依靠对话框的按钮状态。
+                    // 最后一道兜底：这一步在**点击回调**里跑，任何未捕获异常都会直接结束进程
+                    // （界面协程 / 主线程没有应用级 handler）。失败也要变成一句可读的提示。
+                    runCatching {
+                        // 历史是「顺手记一下」，DataStore 写失败不能连累改名（与搜索历史的处置一致）。
+                        scope.launch {
+                            runCatching { container.prefs.addInputHistory(PrefsStore.RecordKeys.RENAME_PATTERN, expression) }
+                            if (find.isNotBlank()) {
+                                runCatching { container.prefs.addInputHistory(PrefsStore.RecordKeys.RENAME_SEARCH, find) }
+                            }
+                            if (replace.isNotBlank()) {
+                                runCatching { container.prefs.addInputHistory(PrefsStore.RecordKeys.RENAME_REPLACE, replace) }
+                            }
+                        }
+                        // 真正的改名交给控制器：长操作（进度 / 取消 / 异常兜底）+ 两步法，
+                        // 界面这边只留「算计划」这一件纯计算。
                         val plan = BatchRename.plan(items, expression, find, replace, useRegex)
-                        if (plan.isEmpty()) {
-                            controller.showStatus("批量重命名：没有需要改名的项")
-                            return@launch
+                        if (plan.entries.isEmpty()) {
+                            controller.showStatus(
+                                when {
+                                    plan.invalid.isNotEmpty() ->
+                                        "批量重命名：${plan.invalid.size} 项名字不合法（${plan.invalid.first().reason}）"
+                                    else -> "批量重命名：没有需要改名的项"
+                                }
+                            )
+                        } else {
+                            controller.renameBatch(focusSide, plan)
                         }
-                        val duplicates = BatchRename.duplicateTargets(plan)
-                        if (duplicates.isNotEmpty()) {
-                            val shown = duplicates.take(3).joinToString("、") { it.name }
-                            controller.showStatus("未执行：${duplicates.size} 个重复目标（$shown）")
-                            return@launch
-                        }
-                        val vfs = container.locator.find(plan.first().source.uri)
-                        if (vfs == null) {
-                            controller.showStatus("批量重命名失败：会话不可用")
-                            return@launch
-                        }
-                        // 预检「目录里是否已有同名目标」。单条重命名会弹「交换 / 删除 / 备份」，
-                        // 批量没有交互空间 —— 宁可整批不动，也不能做了半套再报一个分数。
-                        val conflicts = kotlinx.coroutines.withContext(container.dispatchers.vfs) {
-                            plan.mapNotNull { (_, newName, target) ->
-                                if (runCatching { vfs.stat(target) }.getOrNull() != null) newName else null
-                            }
-                        }
-                        if (conflicts.isNotEmpty()) {
-                            val shown = conflicts.take(3).joinToString("、") + if (conflicts.size > 3) " 等" else ""
-                            controller.showStatus("未执行：${conflicts.size} 个目标已存在（$shown）")
-                            return@launch
-                        }
-                        var ok = 0
-                        val failed = mutableListOf<String>()
-                        plan.forEach { (fm, newName, target) ->
-                            // 走 VFS 调度器（旧实现直接在 UI 协程里同步调用网络重命名 → 主线程卡顿）
-                            val done = kotlinx.coroutines.withContext(container.dispatchers.vfs) {
-                                runCatching { vfs.rename(fm.uri, target) }.getOrDefault(false)
-                            }
-                            if (done) ok++ else failed += newName
-                        }
-                        controller.showStatus(
-                            if (failed.isEmpty()) "批量重命名完成：$ok / ${plan.size}"
-                            else "批量重命名完成：$ok / ${plan.size}；失败：" +
-                                failed.take(3).joinToString("、") + if (failed.size > 3) " 等" else "",
-                        )
-                        controller.clearSelection(focusSide)
-                        controller.refreshAll()
+                    }.onFailure {
+                        controller.showStatus("批量重命名失败：${it.message ?: it::class.simpleName}")
                     }
                 },
                 onDismiss = { batchRenameFor = null },

@@ -2,8 +2,10 @@ package com.u707t.panelfm.ui.browser
 
 import com.u707t.panelfm.core.vfs.FileMetadata
 import com.u707t.panelfm.core.vfs.VfsUri
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -45,6 +47,13 @@ class BatchRenameTest {
     }
 
     @Test
+    fun `序号溢出不会绕成负数`() {
+        // {2147483647} + 序号 5 旧实现会 Int 溢出成负数，名字变 "-2147483642"
+        val name = BatchRename.newName("{2147483647}", item("x.txt"), 5)
+        assertFalse(name.startsWith("-"))
+    }
+
+    @Test
     fun `查找替换 纯文本`() {
         // 表达式保持原名，再替换 IMG -> PIC
         val out = BatchRename.newName("{P}{S}", item("IMG_001.jpg"), 0, find = "IMG", replace = "PIC")
@@ -73,6 +82,16 @@ class BatchRenameTest {
     }
 
     @Test
+    fun `离谱的修改时间不会把预览炸掉`() {
+        // SMB / FTP / S3 可能给出荒谬的时间戳；格式化在**组合期**跑过，旧实现没有兜底
+        val nasty = listOf(Long.MAX_VALUE, 253402300800000L /* 公元 10000 年 */, -1L, 0L)
+        nasty.forEach { ts ->
+            val name = BatchRename.newName("{P}_{T}{S}", item("a.txt", modified = ts), 0)
+            assertTrue("时间戳 $ts 生成了空名字", name.isNotBlank())
+        }
+    }
+
+    @Test
     fun `重名检测`() {
         val items = listOf(item("a.txt"), item("b.txt"))
         assertFalse(BatchRename.hasConflict(items, "{P}{S}"))
@@ -84,17 +103,88 @@ class BatchRenameTest {
     fun `预览只取前 N 项`() {
         val items = (1..20).map { item("f$it.txt") }
         assertEquals(8, BatchRename.preview(items, "{P}").size)
+        assertEquals(BatchRename.PREVIEW_LIMIT, BatchRename.plan(items, "{P}", "", "", false).preview.size)
     }
 
     @Test
     fun `plan exposes internal duplicates but allows identical names in different parents`() {
         val a = item("a.txt")
         val b = item("b.txt")
-        val colliding = BatchRename.plan(listOf(a, b), "same", "", "", false)
+        val colliding = BatchRename.plan(listOf(a, b), "same", "", "", false).entries
         assertEquals(2, colliding.size)
         assertEquals(setOf(VfsUri.parse("local://emulated/tmp/same")), BatchRename.duplicateTargets(colliding))
         val elsewhere = b.copy(uri = VfsUri.parse("local://emulated/other/b.txt"))
         assertFalse(BatchRename.hasConflict(listOf(a, elsewhere), "same"))
     }
 
+    @Test
+    fun `默认表达式等于原名时明确标成未改变`() {
+        val items = listOf(item("a.txt"), item("b.txt"), item("c.txt"))
+        val plan = BatchRename.plan(items, "{P}{S}", "", "", false)
+        assertTrue(plan.isEmpty)
+        assertEquals(3, plan.unchanged)
+        assertEquals(0, plan.invalid.size)
+        assertTrue(plan.preview.all { it.note == "未改变" })
+    }
+
+    @Test
+    fun `非法名字不进计划并给出原因`() {
+        // 批量入口原本完全不校验：表达式写 ../ 就能把文件挪出当前目录
+        listOf("../{P}{S}", "{P}/{S}", "..", "a\\b").forEach { expr ->
+            val plan = BatchRename.plan(listOf(item("a.txt")), expr, "", "", false)
+            assertTrue("表达式 $expr 不该产生条目", plan.isEmpty)
+            assertEquals(1, plan.invalid.size)
+            assertTrue(plan.invalid.first().reason.isNotBlank())
+        }
+        // 查找替换把名字整个清空 → 名字为空，同样拦下（不是静默跳过）
+        val emptied = BatchRename.plan(listOf(item("a.txt")), "{P}{S}", find = "a.txt", replace = "")
+        assertTrue(emptied.isEmpty)
+        assertEquals("名字为空", emptied.invalid.single().reason)
+    }
+
+    @Test
+    fun `正常名字不报错`() {
+        assertNull(BatchRename.invalidNameReason("a b.txt"))
+        assertNull(BatchRename.invalidNameReason("中文 名称（1）.jpg"))
+        assertEquals("名字为空", BatchRename.invalidNameReason(""))
+        assertEquals("名字不能是 . 或 ..", BatchRename.invalidNameReason(".."))
+        assertEquals("名字不能包含 /", BatchRename.invalidNameReason("a/b"))
+        assertEquals("名字不能包含 \\", BatchRename.invalidNameReason("a\\b"))
+    }
+
+    @Test
+    fun `压缩包内条目的目标仍在同一层包内路径`() {
+        val host = VfsUri.of("local", "emulated", "/tmp/a.zip")
+        val inner = FileMetadata(
+            uri = VfsUri.parse("archive://zip/${VfsUri.encodeHost(host.toString())}!/dir/x.txt"),
+            name = "x.txt",
+            isDirectory = false,
+            lastModified = 1_700_000_000_000L,
+        )
+        val plan = BatchRename.plan(listOf(inner), "{P}_n{S}", "", "", false)
+        val target = plan.entries.single().target
+        assertEquals("archive", target.scheme)
+        assertTrue(target.path, target.path.endsWith("!/dir/x_n.txt"))
+    }
+
+    @Test
+    fun `轮转改名不被误判成目标占用`() = runBlocking {
+        // 1 / 2 / 3 → 2 / 3 / 4：目标 2、3 正是本批的源，两步法会先把它们挪走
+        val items = listOf(item("1"), item("2"), item("3"))
+        val plan = BatchRename.plan(items, "{2}", "", "", false)
+        assertEquals(listOf("2", "3", "4"), plan.entries.map { it.newName })
+        // 目录里 2、3 都真实存在，但它们是本批的源 → 不算占用
+        assertEquals(emptyList<String>(), BatchRename.occupiedTargets(plan.entries) { it.target.name != "4" })
+        // 真正的外部占用要拦下
+        assertEquals(listOf("4"), BatchRename.occupiedTargets(plan.entries) { it.target.name == "4" })
+    }
+
+    @Test
+    fun `两步法的临时名唯一且带内部前缀`() {
+        val names = (0 until 8).map { BatchRename.tempName(it, 1_700_000_000_000L) }
+        assertEquals(names.size, names.toSet().size)
+        assertTrue(names.all { it.startsWith(".panelfm-rename-") })
+        // 不与普通文件名撞车（隐藏文件不会被列表展示，也就不会闪一下）
+        assertTrue(names.all { it.startsWith(".") })
+    }
 }

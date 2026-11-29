@@ -112,3 +112,18 @@ internal class BrowserDialogsState {
     /** 上次停在哪个标签页：关掉再拉起来还停在原页（MT 的 TabLayout 同样记忆选中项） */
     var bookmarkTab by mutableStateOf(BookmarkTab.BOOKMARK)
 }
+
+/**
+ * 「重命名」入口：顶栏动作条 / 长按菜单 / 多选底栏**共用同一套分流**
+ * （多选 → 批量；压缩包内单选 → 包内改名；普通单选 → 单项改名）。
+ *
+ * 分流规则本身是纯函数 [renameDispatchFor]，单测在 `RenameDispatchTest`。
+ */
+internal fun BrowserDialogsState.startRename(items: List<FileMetadata>, inArchive: Boolean) {
+    when (val dispatch = renameDispatchFor(items, inArchive)) {
+        is RenameDispatch.Batch -> batchRenameFor = dispatch.items
+        is RenameDispatch.InsideArchive -> archiveRename = dispatch.item
+        is RenameDispatch.Single -> renaming = dispatch.item
+        RenameDispatch.None -> Unit
+    }
+}

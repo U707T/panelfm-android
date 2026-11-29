@@ -220,11 +220,10 @@ internal fun BrowserTopBar(
                             controller = controller,
                             onDelete = { picked -> deleting = picked },
                             onRename = { item: FileMetadata ->
-                                when {
-                                    focused.uri.scheme == "archive" -> archiveRename = item
-                                    focused.selection.size > 1 -> batchRenameFor = focused.selectedItems
-                                    else -> renaming = item
-                                }
+                                // 三个入口共用同一套分流（多选 → 批量；压缩包内多选同样走批量）。
+                                // 选择集与列表取交集后可能为空 —— 退回「按下的这一项」，绝不 first() 崩掉。
+                                val picked = focused.selectedItems.ifEmpty { listOf(item) }
+                                startRename(picked, focused.uri.scheme == "archive")
                             },
                             onCompress = {
                                 compressTargets = focused.selectedItems

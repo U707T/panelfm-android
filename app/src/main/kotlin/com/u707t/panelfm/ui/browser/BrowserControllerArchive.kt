@@ -359,7 +359,7 @@ private suspend fun BrowserController.archiveEditor(side: PaneSide): com.u707t.p
     return com.u707t.panelfm.core.vfs.archive.ZipEditor(vfs, container.locator)
 }
 
-private suspend fun BrowserController.refreshArchive(side: PaneSide) {
+internal suspend fun BrowserController.refreshArchive(side: PaneSide) {
     val pane = pane(side)
     val encoded = com.u707t.panelfm.core.vfs.archive.ArchiveVfs.parseEncodedHost(pane.uri.path)
     if (encoded != null) {
@@ -402,6 +402,37 @@ fun BrowserController.renameInsideArchive(side: PaneSide, item: FileMetadata, ne
             report.report(done, total, "重写中 " + Fmt.transferred(done, total))
         }
         showStatus("已更新压缩包")
+        refreshArchive(side)
+    }
+}
+
+/**
+ * 压缩包内批量重命名：整包**一次重写**（[com.u707t.panelfm.core.vfs.archive.ZipEditor.rewrite] 的 rename 表）。
+ *
+ * 为什么不走普通 VFS 的两步法：[com.u707t.panelfm.core.vfs.archive.ArchiveVfs] 的每次 rename
+ * 都要重写整个压缩包 —— N 项 = N 次整包重写（大包等于把手机烤热），中途失败还会留下半套。
+ * 这里一次 rewrite 完成全部改名，进度与取消沿用长操作。
+ */
+internal fun BrowserController.renameBatchInsideArchive(side: PaneSide, entries: List<BatchRename.Entry>) {
+    if (entries.isEmpty()) {
+        showStatus("批量重命名：没有需要改名的项")
+        return
+    }
+    launchBusy("修改压缩包（重命名 ${entries.size} 项）") { report ->
+        val editor = archiveEditor(side) ?: return@launchBusy
+        val base = com.u707t.panelfm.core.vfs.archive.ArchiveVfs.parseInner(pane(side).uri.path)
+        val prefix = if (base.isEmpty()) "" else base.trimEnd('/') + "/"
+        val renames = LinkedHashMap<String, String>(entries.size * 2)
+        entries.forEach { entry ->
+            // 条目名是「包内相对路径」：rename 表用完整条目名，才能连目录带子项一起移动
+            renames["$prefix${entry.source.name}".trimStart('/')] = "$prefix${entry.newName}".trimStart('/')
+        }
+        report.note("正在重写压缩包（重命名 ${renames.size} 项）…")
+        editor.rewrite(rename = renames) { done, total ->
+            report.report(done, total, "重写中 " + Fmt.transferred(done, total))
+        }
+        showStatus("已更新压缩包（重命名 ${renames.size} 项）")
+        clearSelection(side)
         refreshArchive(side)
     }
 }

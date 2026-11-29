@@ -3,7 +3,6 @@ package com.u707t.panelfm.ui.browser
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -42,6 +41,39 @@ object BatchRename {
 
     private val timeFmt = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")
 
+    /** `{N}` / `{zN}`：对象级常量，别在每个文件名上现编译一次正则。 */
+    private val sequenceFmt = Regex("""\{(z?)(\d+)}""")
+
+    /** 临时名前缀：与「交换文件名」同一口径（`.panelfm-*` = 内部临时文件，不参与普通命名）。 */
+    private const val TEMP_PREFIX = ".panelfm-rename-"
+
+    /** 真正会执行的一项：源 → 新名字 → 目标 URI。 */
+    internal data class Entry(val source: FileMetadata, val newName: String, val target: VfsUri)
+
+    /** 被跳过的非法项：[reason] 直接展示给用户，不再「静默丢掉」。 */
+    internal data class Invalid(val source: FileMetadata, val name: String, val reason: String)
+
+    /** 预览行（对话框里最多显示 [PREVIEW_LIMIT] 行）。 */
+    internal data class PreviewRow(val old: String, val new: String, val note: String? = null)
+
+    /**
+     * 一次批量重命名的完整计划。
+     *
+     * 为什么要把「没改 / 不合法」单独列出来：旧实现只返回要改的项，用户看到对话框里
+     * 8 行预览、按「执行」却只得到一句「没有需要改名的项」—— 分不清是表达式没写对、
+     * 还是名字非法被静默跳过。对话框据此直接说清原因，执行入口也在开跑前拦下非法名。
+     */
+    internal data class Plan(
+        val entries: List<Entry> = emptyList(),
+        val unchanged: Int = 0,
+        val invalid: List<Invalid> = emptyList(),
+        val preview: List<PreviewRow> = emptyList(),
+    ) {
+        val isEmpty: Boolean get() = entries.isEmpty()
+        /** 被跳过的项数（名字没变 + 名字不合法）。 */
+        val skipped: Int get() = unchanged + invalid.size
+    }
+
     /**
      * MT 0x7f0c0099 的完整语义：先按表达式改名，再做「查找内容 → 替换内容」。
      * 「不使用替换功能请将查找内容留空」（MT 原文）。
@@ -53,11 +85,35 @@ object BatchRename {
         find: String = "",
         replace: String = "",
         useRegex: Boolean = false,
+    ): String = newName(
+        expression = expression,
+        item = item,
+        index = index,
+        find = find,
+        replace = replace,
+        useRegex = useRegex,
+        // 一次性编译（批量里每个文件名都现编译一次正则是纯浪费；非法正则交给下面 runCatching）
+        compiledFind = if (useRegex && find.isNotEmpty()) runCatching { Regex(find) }.getOrNull() else null,
+    )
+
+    private fun newName(
+        expression: String,
+        item: FileMetadata,
+        index: Int,
+        find: String,
+        replace: String,
+        useRegex: Boolean,
+        compiledFind: Regex?,
     ): String {
         val base = newNameByExpression(expression, item, index)
         if (find.isEmpty()) return base
         return runCatching {
-            if (useRegex) Regex(find).replace(base, replace) else base.replace(find, replace)
+            when {
+                !useRegex -> base.replace(find, replace)
+                compiledFind != null -> compiledFind.replace(base, replace)
+                // 正则写错了：保持表达式结果（对话框里已标红，不会让用户以为替换生效了）
+                else -> base
+            }
         }.getOrDefault(base)
     }
 
@@ -65,29 +121,55 @@ object BatchRename {
         val dot = item.name.lastIndexOf('.')
         val prefix = if (dot > 0) item.name.substring(0, dot) else item.name
         val suffix = if (dot > 0) item.name.substring(dot) else ""
-        val time = if (item.lastModified > 0) {
-            Instant.ofEpochMilli(item.lastModified).atZone(ZoneId.systemDefault()).format(timeFmt)
-        } else {
-            Instant.now().atZone(ZoneId.systemDefault()).format(timeFmt)
-        }
         var result = expression.ifBlank { "{P}{S}" }
             .replace("{P}", prefix)
             .replace("{S}", suffix)
-            .replace("{T}", time)
+            .replace("{T}", timeText(item.lastModified))
 
         // {N} / {zN}
         // MT 文档（0x7f1105bc）：「{zN}：与 {N} 类似，区别是会进行补 0 对齐，
         // 例如 {z8} 重命名会得到 08、09、10、11…」——即补零宽度**至少 2 位**，
         // 不是「起始数字的位数」（旧实现 {z8} 会得到 8，与 MT 不符）。
-        val regex = Regex("""\{(z?)(\d+)}""")
-        result = regex.replace(result) { m ->
+        result = sequenceFmt.replace(result) { m ->
             val zeroPad = m.groupValues[1] == "z"
             val digits = m.groupValues[2]
             val start = digits.toIntOrNull() ?: 0
-            val value = start + index
+            // 溢出夹到 Int.MAX_VALUE：`{2147483647}` + 序号会绕成负数，补零后是个天文数字的名字
+            val value = (start.toLong() + index).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             if (zeroPad) value.toString().padStart(maxOf(2, digits.length), '0') else value.toString()
         }
         return result
+    }
+
+    /**
+     * `{T}` 的文本。
+     *
+     * 为什么包一层 runCatching：`lastModified` 来自 VFS（SMB / FTP / S3 都可能给出
+     * 离谱的时间戳），格式化在**组合期**（对话框预览）也会跑 —— 旧实现没有兜底，
+     * 一次 `DateTimeException` 就是整个界面崩掉。这里失败只退回原始毫秒数。
+     */
+    private fun timeText(lastModified: Long): String {
+        val instant = if (lastModified > 0) Instant.ofEpochMilli(lastModified) else Instant.now()
+        return runCatching { instant.atZone(ZoneId.systemDefault()).format(timeFmt) }
+            .getOrDefault(if (lastModified > 0) lastModified.toString() else "")
+    }
+
+    /**
+     * 目标文件名能不能安全落盘（null = 可以）。
+     *
+     * 为什么必须有：单条重命名走 `isValidChildName`，批量入口（表达式 + 查找替换）
+     * **原本完全不校验** —— 表达式里写 `../x` 会把文件挪到父目录之外，写 `a/b`
+     * 会顺手建出中间目录。批量是「一次动很多个」，更不能让非法名进到写操作里。
+     */
+    internal fun invalidNameReason(name: String): String? {
+        if (name.isEmpty()) return "名字为空"
+        if (name.isBlank()) return "名字只有空白字符"
+        if (name == "." || name == "..") return "名字不能是 . 或 .."
+        if ('/' in name) return "名字不能包含 /"
+        if ('\\' in name) return "名字不能包含 \\"
+        if (name.any { it == '\u0000' }) return "名字不能包含空字符"
+        if (name.length > 255) return "名字超过 255 个字符"
+        return null
     }
 
     fun preview(
@@ -101,22 +183,67 @@ object BatchRename {
         item.name to newName(expression, item, i, find, replace, useRegex)
     }
 
-    internal data class Entry(val source: FileMetadata, val newName: String, val target: VfsUri)
-
+    /**
+     * 算出一整批的改名计划（同时产出前 [previewLimit] 行的预览，避免重复计算）。
+     *
+     * 纯函数：不碰 VFS、不写状态，JVM 单测可直接覆盖（含压缩包 URI 与非法名）。
+     */
     internal fun plan(
         items: List<FileMetadata>,
         expression: String,
-        find: String,
-        replace: String,
-        useRegex: Boolean,
-    ): List<Entry> = items.mapIndexedNotNull { index, item ->
-        val name = newName(expression, item, index, find, replace, useRegex)
-        val parent = item.uri.parent ?: return@mapIndexedNotNull null
-        if (name == item.name || name.isBlank()) null else Entry(item, name, parent.child(name))
+        find: String = "",
+        replace: String = "",
+        useRegex: Boolean = false,
+        previewLimit: Int = PREVIEW_LIMIT,
+    ): Plan {
+        val compiledFind = if (useRegex && find.isNotEmpty()) runCatching { Regex(find) }.getOrNull() else null
+        val entries = ArrayList<Entry>(items.size)
+        val invalid = ArrayList<Invalid>()
+        val preview = ArrayList<PreviewRow>(minOf(items.size, previewLimit))
+        var unchanged = 0
+
+        items.forEachIndexed { index, item ->
+            val name = newName(expression, item, index, find, replace, useRegex, compiledFind)
+            val same = name == item.name
+            if (same) unchanged++
+            val reason = if (same) null else invalidNameReason(name)
+            if (preview.size < previewLimit) {
+                preview += PreviewRow(item.name, name, reason ?: if (same) "未改变" else null)
+            }
+            if (same) return@forEachIndexed
+            val parent = item.uri.parent
+            when {
+                parent == null -> invalid += Invalid(item, name, "无法确定所在目录")
+                reason != null -> invalid += Invalid(item, name, reason)
+                else -> entries += Entry(item, name, parent.child(name))
+            }
+        }
+        return Plan(entries = entries, unchanged = unchanged, invalid = invalid, preview = preview)
     }
 
     internal fun duplicateTargets(plan: List<Entry>): Set<VfsUri> =
         plan.groupingBy { it.target }.eachCount().filterValues { it > 1 }.keys
+
+    /**
+     * 目标占用预检：返回真正被**别的**文件占着的目标名（空 = 可以整批执行）。
+     *
+     * 本批自己的源不算占用 —— 两步法会先把它们挪到临时名，`1.txt → 2.txt`、`2.txt → 3.txt`
+     * 这类轮转才成立（旧实现把这种合法轮转整批拒掉，`{N}` 序号重排经常撞上）。
+     */
+    internal suspend fun occupiedTargets(
+        entries: List<Entry>,
+        exists: suspend (Entry) -> Boolean,
+    ): List<String> {
+        if (entries.isEmpty()) return emptyList()
+        val sources = entries.mapTo(HashSet(entries.size)) { it.source.uri.toString() }
+        return entries.mapNotNull { entry ->
+            when {
+                entry.target.toString() in sources -> null
+                exists(entry) -> entry.newName
+                else -> null
+            }
+        }
+    }
 
     fun hasConflict(
         items: List<FileMetadata>,
@@ -124,8 +251,20 @@ object BatchRename {
         find: String = "",
         replace: String = "",
         useRegex: Boolean = false,
-    ): Boolean = duplicateTargets(plan(items, expression, find, replace, useRegex)).isNotEmpty()
+    ): Boolean = duplicateTargets(plan(items, expression, find, replace, useRegex).entries).isNotEmpty()
 
+    /**
+     * 两阶段重命名的临时名（同一目录内）。
+     *
+     * 为什么需要两阶段：一批里「A→B、B→C」这种**轮转**是批量命名最常见的用法
+     * （序号重排、给两首歌换顺序）。旧实现逐个直接改，执行前还要求「目标不存在」——
+     * 只要目标撞上本批里的另一个源就整批拒绝，用户看到的就是「无法批量重命名」。
+     * 先把所有源改成互不冲突的临时名、再改成目标名，轮转就成立了。
+     */
+    internal fun tempName(index: Int, stamp: Long): String = "$TEMP_PREFIX$stamp-$index"
+
+    /** 对话框预览行数（MT 的预览也是固定几行）。 */
+    const val PREVIEW_LIMIT = 8
 }
 
 @Composable
@@ -152,9 +291,15 @@ fun BatchRenameDialog(
     }
     val regexError = useRegex && find.isNotEmpty() &&
         runCatching { Regex(find) }.isFailure
-    val duplicateTargets = remember(items, expression, find, replace, useRegex) {
-        BatchRename.hasConflict(items, expression, find, replace, useRegex)
+    // 一次算完：预览 / 重名 / 非法名都从同一份计划来（旧实现预览和冲突各算一遍，
+    // 而且计划是在**组合期**跑的 —— 这里全部包在 remember 里，输入变化才重算）。
+    val plan = remember(items, expression, find, replace, useRegex) {
+        BatchRename.plan(items, expression, find, replace, useRegex)
     }
+    val duplicates = remember(plan) { BatchRename.duplicateTargets(plan.entries) }
+    val badNames = plan.invalid
+    val nothingToDo = plan.entries.isEmpty()
+    val blocked = regexError || duplicates.isNotEmpty() || badNames.isNotEmpty() || nothingToDo
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -214,24 +359,50 @@ fun BatchRenameDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = if (regexError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                // 实时预览
-                BatchRename.preview(items, expression, find = find, replace = replace, useRegex = useRegex).forEach { (old, new) ->
+                // 实时预览（含「未改变 / 名字不合法」的原因）
+                plan.preview.forEach { row ->
                     Text(
-                        "$old  →  $new",
+                        "${row.old}  →  ${row.new}" + (row.note?.let { "　（$it）" } ?: ""),
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
+                        color = if (row.note != null && row.note != "未改变") MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         modifier = Modifier.padding(vertical = 1.dp),
                     )
                 }
-                if (items.size > 8) {
-                    Text("… 共 ${items.size} 项", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (duplicateTargets) {
+                if (items.size > BatchRename.PREVIEW_LIMIT) {
                     Text(
-                        "表达式会产生重复目标，请调整后再执行",
+                        "… 共 ${items.size} 项" + if (plan.skipped > 0) "（其中 ${plan.skipped} 项不变 / 跳过）" else "",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                // ---- 阻断原因：说清「为什么点了没反应」，而不是让用户对着禁用的按钮猜
+                val problem = when {
+                    regexError -> "正则表达式不合法"
+                    duplicates.isNotEmpty() -> buildString {
+                        append("表达式会产生重复目标（")
+                        append(duplicates.take(3).joinToString("、") { it.name })
+                        if (duplicates.size > 3) append(" 等")
+                        append("）")
+                    }
+                    badNames.isNotEmpty() -> buildString {
+                        append(badNames.take(2).joinToString("；") { "「${it.source.name}」→ ${it.reason}" })
+                        if (badNames.size > 2) append("；另有 ${badNames.size - 2} 项")
+                    }
+                    nothingToDo && plan.unchanged > 0 ->
+                        "这次的表达式 / 查找替换不改变任何文件名（默认 {P}{S} = 原名）"
+                    nothingToDo -> "这批里没有可以改名的项"
+                    else -> null
+                }
+                if (problem != null) {
+                    Text(
+                        problem,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (nothingToDo && badNames.isEmpty() && duplicates.isEmpty() && !regexError) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else MaterialTheme.colorScheme.error,
                         modifier = Modifier.padding(top = 6.dp),
                     )
                 }
@@ -239,7 +410,7 @@ fun BatchRenameDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = !regexError && !duplicateTargets,
+                enabled = !blocked,
                 onClick = { onConfirm(expression, find, replace, useRegex); onDismiss() },
             ) { Text("执行") }
         },

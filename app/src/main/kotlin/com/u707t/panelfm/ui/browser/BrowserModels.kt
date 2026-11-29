@@ -452,6 +452,37 @@ internal fun menuTargets(selection: List<FileMetadata>, pressed: FileMetadata): 
     if (selection.any { it.uri == pressed.uri }) selection else listOf(pressed)
 
 /**
+ * 「重命名」入口的分流结果。
+ *
+ * 三个入口（顶栏动作条 / 长按菜单 / 多选底栏）必须走同一套判定，否则很快就会出现
+ * 「顶栏能批量、长按只改一个」「压缩包内多选只改第一项」这类行为漂移。
+ */
+internal sealed interface RenameDispatch {
+    /** 多选 → 批量重命名（表达式对话框） */
+    data class Batch(val items: List<FileMetadata>) : RenameDispatch
+    /** 压缩包内单选 → 包内重命名（改完整路径 = 可移动） */
+    data class InsideArchive(val item: FileMetadata) : RenameDispatch
+    /** 普通单选 → 单项重命名 */
+    data class Single(val item: FileMetadata) : RenameDispatch
+    /** 没有任何目标（选择集与列表脱节的极端情况）→ 什么都不做，绝不 `first()` */
+    data object None : RenameDispatch
+}
+
+/**
+ * 重命名入口分流（纯函数）。
+ *
+ * 顺序有意为之：**多选优先于压缩包判断**。旧实现先判 `scheme == "archive"`，
+ * 于是在压缩包里多选后点「重命名」只改了长按的那一项，其余静默不动 —— 用户观感就是
+ * 「批量重命名用不了」。多选时压缩包走整包一次重写（见 `renameBatchInsideArchive`）。
+ */
+internal fun renameDispatchFor(items: List<FileMetadata>, inArchive: Boolean): RenameDispatch = when {
+    items.size > 1 -> RenameDispatch.Batch(items)
+    items.isEmpty() -> RenameDispatch.None
+    inArchive -> RenameDispatch.InsideArchive(items.first())
+    else -> RenameDispatch.Single(items.first())
+}
+
+/**
  * 「显式目标优先」的取源（F7/F8 的口径固化）。
  *
  * 长按菜单等入口传入的显式目标**必须端到端生效**：[override] 非 null（即使是空列表）一律以它为准，
