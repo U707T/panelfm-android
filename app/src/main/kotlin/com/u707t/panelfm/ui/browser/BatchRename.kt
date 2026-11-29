@@ -324,19 +324,23 @@ internal fun BatchRenameDialog(
     LaunchedEffect(items, expression, find, replace, useRegex) {
         checking = true
         // 预览先用只取前 8 项的轻量结果，保证输入立刻有反馈
-        plan = BatchRename.Plan(preview = BatchRename.previewRows(items, expression, find, replace, useRegex))
+        val preview = BatchRename.previewRows(items, expression, find, replace, useRegex)
+        plan = BatchRename.Plan(preview = preview)
         plan = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-            // 组合作用域里的异常会直接崩掉界面：这里一律兜住，失败降级为「空计划」
+            // 组合作用域里的异常会直接崩掉界面：这里一律兜住，失败降级为「只有预览」
             runCatching { BatchRename.plan(items, expression, find, replace, useRegex) }
-                .getOrElse { BatchRename.Plan(preview = plan.preview) }
+                .getOrElse { BatchRename.Plan(preview = preview) }
         }
         checking = false
     }
     val duplicates = remember(plan) { BatchRename.duplicateTargets(plan.entries) }
     val badNames = plan.invalid
     val nothingToDo = plan.entries.isEmpty()
-    // 计算中不拦人（否则打字时按钮一直闪），只在「算完了且确实有问题」时禁用
-    val blocked = regexError || (!checking && (duplicates.isNotEmpty() || badNames.isNotEmpty() || nothingToDo))
+    // 计算中也禁用：否则用户能在 plan 还没算完时点「执行」，
+    // 那时 entries 还是空的 → 只得到一句「没有需要改名的项」，像功能坏了。
+    // 全量校验通常几十毫秒，禁用不会造成可感知的闪烁。
+    val blocked = regexError || checking ||
+        duplicates.isNotEmpty() || badNames.isNotEmpty() || nothingToDo
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -418,6 +422,7 @@ internal fun BatchRenameDialog(
                 // ---- 阻断原因：说清「为什么点了没反应」，而不是让用户对着禁用的按钮猜
                 val problem = when {
                     regexError -> "正则表达式不合法"
+                    checking -> "正在检查这批名字…"
                     duplicates.isNotEmpty() -> buildString {
                         append("表达式会产生重复目标（")
                         append(duplicates.take(3).joinToString("、") { it.name })

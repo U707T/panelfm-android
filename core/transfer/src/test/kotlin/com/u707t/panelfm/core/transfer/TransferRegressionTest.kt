@@ -266,7 +266,15 @@ class TransferRegressionTest {
         val hashReadGate = CompletableDeferred<Unit>()
         destination.afterCommit = {
             source.readGate = hashReadGate
-            source.onRead = { taskRef.get()?.cancel() }
+            source.onRead = {
+                taskRef.get()?.cancel()
+                // ⚠️ 取消后必须把闸门放开：`readGate` 是在 `openRead` 时被捕获的，
+                // 若 HASH 校验的读恰好发生在 afterCommit 之后，这道闸门会把这个读
+                // **永远挂住** —— 任务停在 Cancelling 而永远到不了 Cancelled，
+                // 与产品行为无关，纯是测试自身的竞态（CI 2 核机器上稳定复现，
+                // 本地多核机器上顺序不同所以常过）。
+                hashReadGate.complete(Unit)
+            }
         }
         val task = engine.enqueue(
             TransferRequest(
