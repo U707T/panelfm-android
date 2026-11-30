@@ -1,6 +1,9 @@
 package com.u707t.panelfm.ui.tools
 
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -83,15 +86,32 @@ internal object AppListCache {
     fun read(file: File): List<InstalledApp>? =
         runCatching { if (file.isFile) decode(file.readText()) else null }.getOrNull()
 
-    /** 先写 `.tmp` 再 rename：中途被杀不会留下半截 JSON（下次会被当成损坏丢弃） */
-    fun write(file: File, apps: List<InstalledApp>): Boolean = runCatching {
-        file.parentFile?.mkdirs()
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeText(encode(apps))
-        if (!tmp.renameTo(file)) {
-            tmp.copyTo(file, overwrite = true)
-            tmp.delete()
+    /** Publish only after a complete same-directory atomic replacement; never overwrite the old cache in place. */
+    fun write(file: File, apps: List<InstalledApp>): Boolean = write(file, apps, ::moveAtomically)
+
+    private fun moveAtomically(source: java.nio.file.Path, target: java.nio.file.Path) {
+        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    }
+
+    internal fun write(
+        file: File,
+        apps: List<InstalledApp>,
+        publish: (java.nio.file.Path, java.nio.file.Path) -> Unit,
+    ): Boolean {
+        val parent = file.parentFile ?: return false
+        val tmp = runCatching {
+            if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) return false
+            File.createTempFile("${file.name.take(32)}-", ".tmp", parent).also {
+                it.writeText(encode(apps))
+            }
+        }.getOrNull() ?: return false
+        return try {
+            publish(tmp.toPath(), file.toPath())
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            runCatching { Files.deleteIfExists(tmp.toPath()) }
         }
-        true
-    }.getOrDefault(false)
+    }
 }

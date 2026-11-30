@@ -2,6 +2,7 @@ package com.u707t.panelfm.ui.tools
 
 import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -57,6 +58,20 @@ class AppListCacheTest {
         val file = File(tmp.newFolder("cache"), AppListCache.FILE_NAME)
         assertTrue(AppListCache.write(file, sample()))
         assertEquals(sample(), AppListCache.read(file))
+    }
+
+    @Test
+    fun `发布失败时保留旧缓存并清理临时文件`() {
+        val file = File(tmp.newFolder("cache-failure"), AppListCache.FILE_NAME)
+        assertTrue(AppListCache.write(file, sample()))
+
+        val published = AppListCache.write(file, emptyList()) { _, _ ->
+            throw java.io.IOException("atomic rename unavailable")
+        }
+
+        assertFalse(published)
+        assertEquals(sample(), AppListCache.read(file))
+        assertEquals(listOf(AppListCache.FILE_NAME), file.parentFile!!.list()?.toList())
     }
 
     @Test
