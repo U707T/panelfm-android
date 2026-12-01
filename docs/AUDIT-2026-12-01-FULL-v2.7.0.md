@@ -4,6 +4,19 @@
 > 本版主题：**把已经躺在代码里的半成品接上线** + 两个阅读器的纵深。
 > 生命周期：长期演进项目（版本号驱动 CI 发版，有回归测试与审计档案）。
 
+## 发版结果（已上线）
+
+| 项 | 值 |
+|---|---|
+| Tag / Release | [`v2.7.0`](https://github.com/U707T/panelfm-android/releases/tag/v2.7.0)（非 prerelease） |
+| CI 运行 | [run 493ba93](https://github.com/U707T/panelfm-android/actions/runs/) —— `preview` / `test` / `android` / `release` 四个 job **全绿** |
+| 制品 | `PanelFM-release-{arm64-v8a, armeabi-v7a, x86_64}.apk`，各约 23.5 MB |
+| 16 KB 页大小校验 | **通过**（6 个 APK 的 `.so` 均 STORED + 16 KB 对齐 + ELF LOAD ≥ 16 KB） |
+| 包体增量 | arm64: 23,470,242 → **23,535,778**（**+65 KB**，印证「零新增依赖」） |
+
+发版过程中 CI 抓到 2 个本机隔离测试覆盖不到的问题（PDF 护栏回归、EpubScreen 缺 import），
+均已在发布前修复 —— 详见下方「第三轮审计」。
+
 ## 为什么是这八项
 
 上一轮（v2.6.4）的结论是：`docs/ROADMAP.md` §7 的 17 项留档项里**没有一项变成「已做」**，
