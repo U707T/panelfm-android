@@ -246,6 +246,14 @@ class AppContainer(val app: Application) {
             }
         }
         engine.onTaskRemoved = { task -> taskRecords.onRemoved(task) }
+        // 「仅 Wi-Fi 下传输」（v2.7.0）：门禁下沉到引擎，覆盖全部 6 条入队路径
+        // （跨窗格 / 解压 / 目录对比 / 预览保存 / 失败重试 / 批量），
+        // 挂在调用点必然漏掉裸 enqueue。
+        engine.enqueueGate = { _ ->
+            if (transferWifiOnly && !LocalNetwork.isOnWifi(app)) {
+                "已开启「仅 Wi-Fi 传输」：当前是移动数据，已取消（可在设置里关闭）"
+            } else null
+        }
         // 「清空任务列表」才真删记录（自动收场不删，见 onRemoved 的 KDoc）
         engine.onTaskCleared = { task -> taskRecords.onCleared(task) }
         engine.startStateObserver()

@@ -6,6 +6,7 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -307,11 +309,15 @@ private fun PdfPager(
         error != null -> ErrorState("PDF 解析失败：$error")
         pages == 0 -> LoadingState("正在解析 PDF…")
         else -> Column(Modifier.fillMaxSize()) {
+            // 放大后页面比屏幕宽：外层横向滚动承载「看右半边」的需求，
+            // 纵向仍由 LazyColumn 翻页。zoom = 1 时横向滚动不会有可滚内容，无副作用。
+            val hScroll = rememberScrollState()
             LazyColumn(
                 state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .horizontalScroll(hScroll)
                     .background(if (nightMode) Color(0xFF101010) else Color(0xFF303030)),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -443,21 +449,25 @@ private fun PdfPage(
                 contentAlignment = Alignment.Center,
             ) { Text("正在渲染第 ${index + 1} 页…", color = Color.White.copy(alpha = 0.7f)) }
 
-            else -> Image(
-                bitmap = bitmap!!.asImageBitmap(),
-                contentDescription = "PDF 第 ${index + 1} 页",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            else -> {
+                // 缩放必须体现在**布局宽度**上，不能只改位图分辨率：
+                // 旧写法 `fillMaxWidth()` + `ContentScale.Fit` 会把任何分辨率的位图
+                // 一律缩到屏宽 —— 放大档渲染得更清晰了，但视觉上「一点没变」。
+                // 现在按 zoom 加宽，超出屏宽的部分由外层横向滚动承载。
+                Image(
+                    bitmap = bitmap!!.asImageBitmap(),
+                    contentDescription = "PDF 第 ${index + 1} 页",
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier.fillMaxWidth(zoom.coerceIn(1f, 4f)),
+                )
+            }
         }
-        if (zoom <= 1.01f) {
-            Text(
-                "第 ${index + 1} / $total 页",
-                style = MaterialTheme.typography.labelSmall,
-                color = Color.White.copy(alpha = 0.7f),
-                modifier = Modifier.padding(vertical = 2.dp),
-            )
-        }
+        Text(
+            "第 ${index + 1} / $total 页",
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = 0.7f),
+            modifier = Modifier.padding(vertical = 2.dp),
+        )
     }
 }
 

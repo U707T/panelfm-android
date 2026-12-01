@@ -241,6 +241,43 @@ UI 结构、回调时序）。**抓到 4 个真实缺陷，全部已修**，其�
 - **接口默认方法**：`ResumeStore.list()` / `clear()` 的默认实现与 `ResumeDao` / `InMemoryResumeStore`
   的覆盖语义一致，既有测试桩不受影响。
 
+## 审计（2026-12-01，第三轮）：CI 回归 + 独立复核
+
+### 🔴 CI 抓到的回归（本机隔离测试没覆盖）
+
+`PreviewSafetyTest > pdfExtremeDimensionsStayWithinPixelAndEdgeBudgets` 失败：
+我把 `zoom` 乘进了宽度上限（`1600 * z / width`），于是 zoom>1 时窄页面宽度突破 1600。
+
+**这是真回归，不是测试过时**：`PreviewSafetyTest` 的护栏（宽 ≤ 1600 / 高 ≤ 4096 / ≤ 4M 像素）
+是既有的内存红线，不能被「缩放」这个新功能放宽。
+
+修法：拆成两个函数 —— 2 参数的 [pdfRenderSize] **一字未改**（既有护栏），
+3 参数版在 `z <= 1` 时直接委托给它（逐字节等价），`z > 1` 时才放宽宽度上限
+（`1600*z`），**高度上限与 4M 像素预算保持绝对**。
+
+教训：我的 `PdfRenderSizeTest` 第一版只测了「单调性」，没测「不突破既有护栏」，
+所以本地全绿、CI 才红。现在两条不变量都在本地钉住了。
+
+### 独立复核发现的其余缺陷（已修）
+
+| # | 位置 | 问题 | 修法 |
+|---|---|---|---|
+| 1 | `TaskRecordDao.updateStatus` | `error` 无条件 `putNull`，非终态任务被移除写 CANCELLED 时会**清掉终态错误信息** | `error` 改三态：null = 不改动该列；另加 `clearError()` |
+| 2 | `TaskRecordDao.insert` | 先 `idOf()` 查再 insert/update，两步非原子且扫两遍表 | `task_id` 建 UNIQUE 索引 + `insertWithOnConflict(CONFLICT_REPLACE)` 原子 upsert |
+| 3 | `PdfScreen` 的 `Image` | `fillMaxWidth()` + `ContentScale.Fit` 把任何分辨率都缩到屏宽 → **放大档视觉上毫无变化** | `fillMaxWidth(zoom)` + `ContentScale.FillWidth` + 外层 `horizontalScroll` |
+| 4 | `EpubScreen` 重建 WebView | 改字号/行距/主题后 `key(index, style)` 重建，**章内位置丢失**，一律跳回章首 | 新增 `initialProgress` 参数，`onPageFinished` 后按比例 `scrollTo` |
+| 5 | `EpubScreen` 进度轮询 | 加载完成前 `contentHeight` 极小，会把 `chapterProgress` 写成 0 覆盖记忆 | 加 `pageLoaded` + `restoreApplied` 双门闩 |
+| 6 | `RateLimiter` | 超预算时清零窗口 → 每窗口睡一次却能传两倍，**实际速率约 2 倍** | 按毫秒线性还账（`elapsed * bps / 1000`），超预算只扣一个窗口预算、保留欠账 |
+| 7 | `ResumeScreen.reload` | 出错后 `error` 永不清除，删记录成功仍停在错误页 | `reload()` 开头 `error = null` |
+| 8 | 裸 `engine.enqueue` | 「仅 Wi-Fi」拦在 `enqueueChecked`，但预览保存 / 解压 / 失败重试走裸 enqueue **绕过开关** | 门禁下沉到 `TransferEngine.enqueueGate`（唯一收口），6 条入路全覆盖 |
+| 9 | `unfinished()` | `all(limit).filter{}` 的 `LIMIT` 作用在排序后，历史超 100 条时可能漏掉真正未完成的 | 改 SQL `status IN (...)` 直查 |
+| 10 | `purgeFinishedBefore` | 按 `started_at` 清理，跑了很久刚完成的任务会被**立刻删掉** | 改按 `ended_at`（为 0 时回退 `started_at`） |
+| 11 | `TransferDoneNotifier` | `setOnlyAlertOnce(true)` + 固定 id → 连续两批完成时第二条不响 | 去掉 `setOnlyAlertOnce` |
+| 12 | `tab_session.scroll_index` | 只写不读，死数据 | 记录在案：见「已知限制」 |
+
+**验证**：v2.7.0 纯 JVM 回归从 28 例扩到 **32 例**（限速器新增「匀速不触发 / 突发被限速且封顶 /
+时间流逝会还账」三例）；HTTP 15 例、UI 6 例、PSI 语法 0 错误全部保持通过。
+
 ## 已知限制（记录在案，不修）
 
 1. **PDF 整页高倍受内存预算约束**（见上）：A4 页面放大空间很小。修法要按视口裁剪渲染。
@@ -250,6 +287,14 @@ UI 结构、回调时序）。**抓到 4 个真实缺陷，全部已修**，其�
    （与现有「切标签即清过滤」的语义一致，刻意不存）。
 5. **限速是每任务各自限速**，不是全局共享带宽：全局共享需要跨任务共享令牌桶，
    并发复杂度远高于收益。
+6. **限速器单次等待封顶 1000ms**：单个超大 chunk（远超一个窗口预算）时实际速率会高于设定值。
+   这是刻意取舍 —— 不封顶的话「暂停很久后恢复」会算出几十秒睡眠，表现为卡死。
+   真实 chunk 是 256 KB，与常见档位（≥256 KB/s）同量级，不会触发这种极端。
+7. **PDF 整页放大仍受既有护栏限制**（宽 ≤ 1600 / 高 ≤ 4096 / 4M 像素）：
+   A4 页面放大空间很小，小页面（截图 / 单栏文档）才看得出明显变化。
+   要真正放大整页必须改成按视口裁剪渲染。
+8. **`tab_session.scroll_index` 只写不读**：恢复标签时没有消费它（滚动位置由控制器内存里的
+   `ScrollMemory` 在会话内维护）。留着是为后续「冷启动还原滚动位置」预留，当前是死数据。
 
 ## 覆盖缺口（下批建议）
 

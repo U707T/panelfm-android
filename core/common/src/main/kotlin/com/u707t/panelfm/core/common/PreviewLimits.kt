@@ -74,37 +74,51 @@ class PreviewLimitedInputStream(
     override fun reset() { throw IOException("不支持重置有界输入") }
 }
 
-/** ARGB target: at most 4M pixels (~16 MiB), with no edge above 4096. */
-fun pdfRenderSize(width: Int, height: Int): Pair<Int, Int> = pdfRenderSize(width, height, zoom = 1f)
+/**
+ * ARGB target: at most 4M pixels (~16 MiB), with no edge above 4096.
+ *
+ * 这是**既有护栏**（`PreviewSafetyTest` 钉住），本版一字未改。
+ * 缩放版见 [pdfRenderSize] 的 3 参数重载。
+ */
+fun pdfRenderSize(width: Int, height: Int): Pair<Int, Int> {
+    require(width > 0 && height > 0) { "PDF 页面尺寸无效" }
+    val area = width.toDouble() * height
+    val scale = minOf(3.0, 1600.0 / width, 4096.0 / height, sqrt(4_000_000.0 / area))
+    return (width * scale).toInt().coerceAtLeast(1) to (height * scale).toInt().coerceAtLeast(1)
+}
 
 /**
- * 按缩放档渲染：目标线性尺寸乘 [zoom]，再套用同一套「像素 / 边长上限」。
+ * 按缩放档渲染（v2.7.0）。
  *
- * 为什么不是「渲染完再放大位图」：那是插值拉伸，放大 3 倍就是糊的。
- * 这里改的是 `PdfRenderer.Page.render()` 的目标位图尺寸 —— 系统按新尺寸**重新光栅化**，
- * 文字边缘仍然清晰（代价是换档要重渲染当前页，见 `PdfScreen` 的缓存策略）。
+ * ## 为什么是两个函数而不是一个
+ *
+ * 无参的 [pdfRenderSize] 是**既有护栏**：宽 ≤ 1600、高 ≤ 4096、像素 ≤ 4M、放大 ≤ 3 倍，
+ * 由 `PreviewSafetyTest` 钉住，**本版一字未改**。
+ *
+ * 缩放版在它之上**只放宽宽度上限**（1600 → 1600×zoom），因为「放大看细节」本来就意味着
+ * 更多横向像素；高度上限与 4M 像素预算**保持绝对**（那是内存红线，不随缩放放宽）。
  *
  * ## 缩放的实际上限（如实说明）
  *
- * 整页渲染受**内存**约束：4M 像素 × 4 字节 = 16 MiB 是单张位图的预算
- * （`largeHeap` 下再多就得跟播放器 / 缩略图抢内存）。一张 A4 页面在 1 倍时
- * 已经占掉 3.6M 像素，所以：
- *  - **小页面**（截图、单栏文档）能真正放大到 4 倍；
- *  - **A4 / Letter 整页**只能再涨约 5%（1600 → 1681 px 宽），之后被像素预算卡住。
+ * 4M 像素 ≈ 16 MiB 是单张位图预算。A4 在 zoom=1 时已被「宽 1600」卡住（1600×2070 ≈ 3.3M 像素），
+ * 所以放大空间很小；**小页面**（截图 / 单栏文档）离护栏远，能真正放大到 4 倍。
+ * 想要「整页 A4 3 倍清晰」必须改成按视口裁剪渲染（只画可见区域），那是另一套滚动容器实现。
  *
- * 想要「整页 3 倍清晰」必须改成**按视口裁剪渲染**（只画当前可见区域），
- * 那是另一套滚动容器 + 每页偏移量的实现，不在本版范围内。
- * 这里的公式保证：**放大只会让尺寸变大或持平，永远不会变小** ——
- * 旧写法把 zoom 也算进面积上限，结果 2 倍反而比 1 倍更小（越放大越糊）。
+ * ## 关键不变量
+ *
+ * **放大只会变大或持平，永不缩小**（第一版把 zoom 乘进面积上限，2 倍反而比 1 倍小 —— 越放大越糊）。
  */
 fun pdfRenderSize(width: Int, height: Int, zoom: Float): Pair<Int, Int> {
     require(width > 0 && height > 0) { "PDF 页面尺寸无效" }
     val z = zoom.coerceIn(1f, 4f)
-    // 目标线性倍率：想放大到 z 倍，同时单边不超过 1600*z（小页面用得上）
-    val desired = minOf(3.0 * z, 1600.0 * z / width, 4096.0 / height)
-    // 内存上限：整页像素数不超过 4M（与 1 倍档同一个预算）
-    val memoryCap = sqrt(4_000_000.0 / (width.toDouble() * height))
-    val scale = minOf(desired, memoryCap).coerceAtLeast(0.01)
+    // zoom = 1 时严格走旧公式（逐字节等价，不能有 base * 1f 的浮点漂移）
+    if (z <= 1f) return pdfRenderSize(width, height)
+    val scale = minOf(
+        3.0 * z,                              // 放大上限随档位走
+        1600.0 * z / width,                   // 宽度上限随档位走
+        4096.0 / height,                      // 高度上限保持绝对
+        sqrt(4_000_000.0 / (width.toDouble() * height)),   // 像素预算保持绝对
+    )
     return (width * scale).toInt().coerceAtLeast(1) to (height * scale).toInt().coerceAtLeast(1)
 }
 

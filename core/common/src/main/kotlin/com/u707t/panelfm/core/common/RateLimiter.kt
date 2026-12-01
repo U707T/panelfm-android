@@ -24,7 +24,12 @@ class RateLimiter(private val bytesPerSecond: Long) {
      * 记入 [bytes] 字节；若本窗口已超预算，返回需要等待的毫秒数（0 = 不用等）。
      *
      * 调用方负责真正 `delay`：这里不挂起，便于纯 JVM 单测直接断言返回值。
-     * 返回的等待时间会**顺延窗口**，避免「睡完立刻又超」的抖动。
+     *
+     * ## 记账口径（v2.7.0 审计修正）
+     *
+     * 超预算时**只扣掉已经用掉的预算**（`windowBytes -= bytesPerSecond`），
+     * 而不是清零重来。旧写法把窗口字节清零 → 下一个 chunk 立刻又攒满一整个窗口的预算，
+     * 等于「每窗口睡一次、但每窗口能传两倍」→ **实际速率约为设定值的 2 倍**。
      */
     fun consume(bytes: Long, nowMs: Long = System.currentTimeMillis()): Long {
         if (!enabled || bytes <= 0) return 0L
@@ -32,23 +37,26 @@ class RateLimiter(private val bytesPerSecond: Long) {
             windowStartMs = nowMs
             windowBytes = 0L
         }
-        windowBytes += bytes
-        // 1 秒一个窗口：预算 = bytesPerSecond
-        if (windowBytes <= bytesPerSecond) return 0L
+        // 关键：先把「从上次记账到现在」这段时间产生的预算还掉。
+        //
+        // 不还就会出两种错：
+        //  - 时间流逝不扣账 → windowBytes 单调增长，第二个窗口起永远「超预算」；
+        //  - 每次超预算就整窗口清零 → 每窗口睡一次却能传两窗口的量（实际速率约 2 倍）。
+        // 这里按毫秒线性还账：`elapsed * bps / 1000`，最多还到 0（不产生负余额）。
         val elapsed = (nowMs - windowStartMs).coerceAtLeast(0L)
-        val over = windowBytes - bytesPerSecond
-        // 超出的字节按速率折算成需要额外等待的时间；上限 1 秒（一次最多睡一个窗口，
-        // 防止「暂停很久后恢复」时算出几十秒的睡眠）
-        val waitMs = ((over * 1000L) / bytesPerSecond).coerceIn(0L, 1000L)
-        if (waitMs > 0L) {
-            // 顺延窗口：从「现在 + 等待」重新开始记账
-            windowStartMs = nowMs + waitMs
-            windowBytes = 0L
-        } else if (elapsed >= 1000L) {
-            // 窗口已过且没超预算：重置窗口
+        if (elapsed > 0L) {
+            val earned = elapsed * bytesPerSecond / 1000L
+            windowBytes = (windowBytes - earned).coerceAtLeast(0L)
             windowStartMs = nowMs
-            windowBytes = 0L
         }
+        windowBytes += bytes
+        if (windowBytes <= bytesPerSecond) return 0L
+        // 超出的字节按速率折算成需要等待的时间；上限 1 秒（一次最多睡一个窗口，
+        // 防止「暂停很久后恢复」时算出几十秒的睡眠）。
+        val over = windowBytes - bytesPerSecond
+        val waitMs = ((over * 1000L + bytesPerSecond - 1) / bytesPerSecond).coerceIn(1L, 1000L)
+        // 只扣掉一个窗口的预算，保留欠账留到下一轮继续还（清零会让实际速率翻倍）。
+        windowBytes -= bytesPerSecond
         return waitMs
     }
 

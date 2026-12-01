@@ -56,13 +56,6 @@ import java.util.concurrent.atomic.AtomicLong
  * 整段串行在一个 Mutex 里：空间检查是异步的，不串行化会让连续两次操作倒序入队。
  */
 internal fun BrowserController.enqueueChecked(request: TransferRequest, clipboardRevision: Long? = null) {
-    // 「仅 Wi-Fi 下传输」（v2.7.0）：在**最前面**拦，连空间预检都不做 ——
-    // 移动数据下用户根本没打算传，做一次 stat / space 都是白费。
-    if (container.transferWifiOnly && !com.u707t.panelfm.LocalNetwork.isOnWifi(container.app)) {
-        clipboardRevision?.let(fileClipboard::releaseMove)
-        showStatus("已开启「仅 Wi-Fi 传输」：当前是移动数据，已取消（可在设置里关闭）")
-        return
-    }
     container.scope.launch {
         var accepted = false
         try {
@@ -133,7 +126,15 @@ fun BrowserController.confirmSpaceWarning() {
 }
 
 private fun BrowserController.enqueueConfirmedTransfer(request: TransferRequest, clipboardRevision: Long?) {
+    // 引擎门禁可能拒绝（「仅 Wi-Fi」）：被拒时 lastRejection 有值，任务不会真的入队。
+    container.engine.lastRejection = null
     val task = container.engine.enqueue(request)
+    container.engine.lastRejection?.let { reason ->
+        container.engine.lastRejection = null
+        clipboardRevision?.let(fileClipboard::releaseMove)
+        showStatus(reason)
+        return
+    }
     if (clipboardRevision == null) return
     container.scope.launch {
         try {
@@ -161,11 +162,16 @@ fun BrowserController.dismissSpaceWarning() {
 }
 
 /**
- * 统一构造传输请求：把设置里的「校验档位 / 保留文件时间」注入。
+ * 统一构造传输请求：把设置里的「校验档位 / 保留文件时间 / 限速」注入。
  *
  * 过去所有调用点都直接用 `TransferRequest(...)` 的默认值 —— 引擎实现了
  * `VerifyMode.SIZE/HASH` 却永远收到 `NONE`，设置里的「保留文件时间」也没生效。
  * 以后新增调用点一律走这里，别再各写一遍。
+ *
+ * ⚠️ 「仅 Wi-Fi 下传输」的拦截**不在这里**：这个函数是纯构造、无副作用，
+ * 而被它服务的调用点有 6 处（跨窗格 / 解压 / 目录对比 / 预览保存 / 失败重试）。
+ * 真正的拦截在 [com.u707t.panelfm.core.transfer.TransferEngine.enqueue] ——
+ * 那是所有入队路径的**唯一收口**，改在那一处才不会有漏网的裸 `enqueue`。
  */
 internal fun BrowserController.transferRequest(
     sources: List<VfsUri>,

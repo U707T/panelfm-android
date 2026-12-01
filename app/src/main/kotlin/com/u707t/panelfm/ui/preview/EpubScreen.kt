@@ -251,6 +251,7 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
                         host = item.uri,
                         chapter = current,
                         style = style,
+                        initialProgress = chapterProgress,
                         onPageError = { pageError = it },
                         onProgress = { chapterProgress = it },
                     )
@@ -344,15 +345,22 @@ private fun EpubWebView(
     host: VfsUri,
     chapter: EpubChapter,
     style: PrefsStore.EpubStyle,
+    /** 进入时要恢复的章内比例（0..1）；改排版重建 WebView 后用它回到原处。 */
+    initialProgress: Float,
     onPageError: (String) -> Unit,
     onProgress: (Float) -> Unit,
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    // 页面是否已加载完成。加载前 contentHeight 还是 0/很小，
+    // 此时上报会把 chapterProgress 写成 0，覆盖掉刚恢复的位置。
+    var pageLoaded by remember { mutableStateOf(false) }
+    var restoreApplied by remember { mutableStateOf(false) }
 
     // 章内进度：JS 关闭时拿不到 scroll 事件，只能轮询 scrollY / 可滚动高度。
-    // 500ms 一次、只在 WebView 活着时跑；离屏（切章 / 返回）由 key 重建自动停掉。
-    LaunchedEffect(webViewRef) {
+    // 只在「加载完成 + 位置已恢复」之后才开始上报，否则会用初始的 0 覆盖记忆。
+    LaunchedEffect(webViewRef, pageLoaded, restoreApplied) {
         val wv = webViewRef ?: return@LaunchedEffect
+        if (!pageLoaded || !restoreApplied) return@LaunchedEffect
         while (true) {
             delay(500)
             val range = (wv.contentHeight * wv.scale - wv.height).coerceAtLeast(1f)
@@ -373,7 +381,24 @@ private fun EpubWebView(
                 settings.displayZoomControls = false
                 settings.useWideViewPort = true
                 settings.loadWithOverviewMode = true
-                webViewClient = EpubWebViewClient(archive, host, style, onPageError)
+                webViewClient = EpubWebViewClient(
+                    archive = archive,
+                    host = host,
+                    style = style,
+                    onPageError = onPageError,
+                    onPageFinished = {
+                        pageLoaded = true
+                        // 加载完成后恢复章内位置：改字号/行距/主题会重建 WebView，
+                        // 不恢复就会一律跳回章首（审计发现的缺陷）。
+                        if (!restoreApplied) {
+                            restoreApplied = true
+                            if (initialProgress > 0.01f) {
+                                val range = (contentHeight * scale - height).coerceAtLeast(1f)
+                                scrollTo(0, (range * initialProgress).toInt())
+                            }
+                        }
+                    },
+                )
                 loadUrl(EPUB_BASE_URL + android.net.Uri.encode(chapter.path, "/"))
                 webViewRef = this
             }
@@ -397,7 +422,14 @@ private class EpubWebViewClient(
     private val host: VfsUri,
     private val style: PrefsStore.EpubStyle,
     private val onPageError: (String) -> Unit,
+    private val onPageFinished: () -> Unit,
 ) : WebViewClient() {
+
+    override fun onPageFinished(view: WebView, url: String?) {
+        super.onPageFinished(view, url)
+        // 主框架加载完成：此时 contentHeight 才有意义，位置恢复与进度上报都从这里开始。
+        onPageFinished()
+    }
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         val url = request.url ?: return null

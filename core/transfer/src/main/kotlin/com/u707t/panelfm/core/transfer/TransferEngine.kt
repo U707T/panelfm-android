@@ -137,7 +137,34 @@ class TransferEngine(
         while (workers.get() < target) startWorker()
     }
 
+    /**
+     * 入队前的门禁（v2.7.0「仅 Wi-Fi」）：返回非 null 表示拒绝，字符串是给用户的原因。
+     *
+     * 放在**引擎**而不是某个调用点：入队路径有 6 处（跨窗格 / 解压 / 目录对比 /
+     * 预览保存 / 失败重试 / 批量），改在调用点必然漏掉裸 `enqueue`。
+     * 由 app 层注入（`core:transfer` 不认识 Android 的网络 API）。
+     */
+    @Volatile
+    var enqueueGate: ((TransferRequest) -> String?)? = null
+
+    /** 被门禁拒绝时的最近一次原因（调用方取走并清空；null = 没有被拒）。 */
+    @Volatile
+    var lastRejection: String? = null
+
     fun enqueue(request: TransferRequest): TransferTask {
+        // 门禁在**最前面**：被拒时立刻返回一个「已取消」的占位任务 ——
+        // 保持返回类型不变（30+ 处调用与测试都依赖非空），但任务不进队列、不落库。
+        enqueueGate?.invoke(request)?.let { reason ->
+            Logx.w("TransferEngine", "enqueue rejected: $reason")
+            lastRejection = reason
+            return TransferTask(
+                request = request,
+                planner = planner,
+                locator = locator,
+                resumeStore = resumeStore,
+                destinationLocks = destinationLocks,
+            ).also { it.cancel() }
+        }
         val task = TransferTask(
             request = request
                 .let { if (it.preserveModifiedTime == preserveModifiedTime) it else it.copy(preserveModifiedTime = preserveModifiedTime) }

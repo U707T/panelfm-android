@@ -82,6 +82,11 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS idx_resume_source_dest ON resume_entry(source, dest)"
         )
+        // 任务记录按 task_id 查找 / 更新（v2.7.0）：每次状态推进都 UPDATE ... WHERE task_id = ?，
+        // 没有索引就是全表扫描。UNIQUE 同时把「同一任务只有一行」变成数据库级约束。
+        db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_task_record_task_id ON task_record(task_id)"
+        )
         db.execSQL(
             """
             CREATE TABLE task_record(
@@ -188,6 +193,12 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
             ).forEach { column ->
                 // ALTER TABLE 不支持 IF NOT EXISTS；重复列（半途升级）用 runCatching 吞掉。
                 runCatching { db.execSQL("ALTER TABLE task_record ADD COLUMN $column") }
+            }
+            // ⚠️ UNIQUE 索引建在**补列之后**：老库升级时 task_id 全是 ''（重复），
+            // 直接建 UNIQUE 会失败。先把空 task_id 的老行清掉（它们本来就没有归属），再建索引。
+            runCatching { db.execSQL("DELETE FROM task_record WHERE task_id = ''") }
+            runCatching {
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_task_record_task_id ON task_record(task_id)")
             }
         }
     }

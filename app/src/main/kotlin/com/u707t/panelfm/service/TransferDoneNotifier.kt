@@ -55,7 +55,9 @@ object TransferDoneNotifier {
                 )
                 .setContentIntent(contentIntent(context))
                 .setAutoCancel(true)
-                .setOnlyAlertOnce(true)
+                // 不设 setOnlyAlertOnce：连续两批任务完成时第二条也要能提醒，
+                // 否则用户以为「传完了没通知」。（固定 id 会覆盖上一条，这是期望行为：
+                // 通知栏只留最新的传输结果，而不是堆一屏。）
                 .setShowWhen(true)
                 .build()
             manager.notify(NOTIFICATION_ID, notification)

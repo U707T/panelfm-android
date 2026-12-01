@@ -71,7 +71,13 @@ object TaskRecordStatus {
  */
 class TaskRecordDao(private val db: PanelDb) {
 
-    /** 入队时落一行（status = QUEUED）；已存在同 task_id 则覆盖。 */
+    /**
+     * 入队时落一行（status = QUEUED）。
+     *
+     * 用 `insertWithOnConflict(CONFLICT_REPLACE)` 而不是「先查 id 再 insert/update」：
+     * 后者是两步非原子操作（中间可能被并发的状态更新插入），且每次要扫两遍表。
+     * `task_id` 上有 UNIQUE 索引（PanelDb 的 v5 迁移建立），冲突时整行替换即为幂等 upsert。
+     */
     fun insert(record: TaskRecord) {
         val values = ContentValues().apply {
             put("task_id", record.taskId)
@@ -91,23 +97,40 @@ class TaskRecordDao(private val db: PanelDb) {
             put("skipped_count", record.skippedCount)
             put("failed_count", record.failedCount)
         }
-        val existing = idOf(record.taskId)
-        if (existing == null) {
-            db.writableDatabase.insert("task_record", null, values)
-        } else {
-            db.writableDatabase.update("task_record", values, "id = ?", arrayOf(existing.toString()))
+        runCatching {
+            db.writableDatabase.insertWithOnConflict(
+                "task_record", null, values, android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE,
+            )
         }
     }
 
-    /** 状态推进（不改其它列）。找不到 task_id 时静默忽略 —— 记录被清理过不算错误。 */
+    /**
+     * 状态推进（不改其它列）。
+     *
+     * ⚠️ [error] 是三态：`null` = **不改动** error 列（只推进 status），
+     * 非 null = 写入该错误文案。旧实现无条件 `putNull("error")`，
+     * 于是「非终态任务被移除 → 写 CANCELLED」会把已有的终态错误信息清掉。
+     */
     fun updateStatus(taskId: String, status: String, error: String? = null, endedAt: Long = 0L) {
         val values = ContentValues().apply {
             put("status", status)
-            if (error == null) putNull("error") else put("error", error)
+            if (error != null) put("error", error)
             if (endedAt > 0L) put("ended_at", endedAt)
         }
         runCatching {
             db.writableDatabase.update("task_record", values, "task_id = ?", arrayOf(taskId))
+        }
+    }
+
+    /** 显式清空 error（需要「把错误抹掉」的调用方用它，而不是靠 updateStatus 的默认参数）。 */
+    fun clearError(taskId: String) {
+        runCatching {
+            db.writableDatabase.update(
+                "task_record",
+                ContentValues().apply { putNull("error") },
+                "task_id = ?",
+                arrayOf(taskId),
+            )
         }
     }
 
@@ -139,23 +162,46 @@ class TaskRecordDao(private val db: PanelDb) {
         return out
     }
 
-    /** 冷启动提示用：进程被杀时还没跑完的任务。 */
-    fun unfinished(): List<TaskRecord> = all().filter { it.resumable }
+    /**
+     * 冷启动提示用：进程被杀时还没跑完的任务。
+     *
+     * ⚠️ 用 SQL 直查 `status IN (...)`，**不能** `all(limit).filter{...}`：
+     * `LIMIT` 作用在排序之后，任务历史超过 limit 条时，真正未完成的那条可能被截掉 ——
+     * 「冷启动提示」正好在这种长期使用的场景里失效。
+     */
+    fun unfinished(): List<TaskRecord> {
+        val statuses = TaskRecordStatus.UNFINISHED.toList()
+        val placeholders = statuses.joinToString(",") { "?" }
+        val out = ArrayList<TaskRecord>()
+        db.readableDatabase.query(
+            "task_record", null,
+            "task_id != '' AND status IN ($placeholders)",
+            statuses.toTypedArray(), null, null, "started_at DESC",
+        ).use { c ->
+            while (c.moveToNext()) c.toRecord()?.let { out.add(it) }
+        }
+        return out
+    }
 
-    /** 清理早于 [before] 的终态记录（非终态一律保留，它们是「可继续」的依据）。 */
+    /**
+     * 清理早于 [before] 的终态记录（非终态一律保留，它们是「可继续」的依据）。
+     *
+     * ⚠️ 按 `ended_at` 而不是 `started_at`：一个跑了很久的任务刚完成时，
+     * `started_at` 可能已经超过保留期，按它清理会**立刻删掉刚结束的记录**。
+     * `ended_at` 为 0（老数据 / 异常终止）时回退看 `started_at`。
+     */
     fun purgeFinishedBefore(before: Long) {
         runCatching {
             db.writableDatabase.delete(
                 "task_record",
-                "started_at < ? AND status IN (?, ?, ?)",
-                arrayOf(before.toString(), TaskRecordStatus.DONE, TaskRecordStatus.FAILED, TaskRecordStatus.CANCELLED),
+                "status IN (?, ?, ?) AND (CASE WHEN ended_at > 0 THEN ended_at ELSE started_at END) < ?",
+                arrayOf(
+                    TaskRecordStatus.DONE, TaskRecordStatus.FAILED, TaskRecordStatus.CANCELLED,
+                    before.toString(),
+                ),
             )
         }
     }
-
-    private fun idOf(taskId: String): Long? = db.readableDatabase.query(
-        "task_record", arrayOf("id"), "task_id = ?", arrayOf(taskId), null, null, null, "1",
-    ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
 
     private fun Cursor.toRecord(): TaskRecord? {
         val taskId = getStringOrNull("task_id") ?: return null

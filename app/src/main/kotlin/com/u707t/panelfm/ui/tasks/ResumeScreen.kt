@@ -68,6 +68,8 @@ fun ResumeScreen(container: AppContainer, onBack: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
 
     suspend fun reload() {
+        // 先清错误：旧实现只在失败时置位、成功后不清，用户删完记录仍停在错误页。
+        error = null
         try {
             entries = withContext(Dispatchers.IO) { container.resumeDao.list() }
         } catch (e: Exception) {
