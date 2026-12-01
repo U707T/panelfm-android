@@ -44,6 +44,7 @@ import com.u707t.panelfm.core.ui.MtSpec
 import com.u707t.panelfm.core.ui.safeAreaPadding
 import com.u707t.panelfm.core.ui.ThinProgressBar
 import com.u707t.panelfm.core.vfs.VfsUri
+import com.u707t.panelfm.ui.browser.enqueueGuarded
 import com.u707t.panelfm.ui.browser.transferRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch

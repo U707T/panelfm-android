@@ -18,6 +18,8 @@ import com.u707t.panelfm.core.ui.MtViewConfiguration
 import com.u707t.panelfm.core.ui.PanelTheme
 import com.u707t.panelfm.core.ui.fontScaleFactor
 import com.u707t.panelfm.ui.AppRoot
+import com.u707t.panelfm.ui.browser.PaneSide
+import com.u707t.panelfm.ui.browser.persistTabsNow
 import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
@@ -43,8 +45,8 @@ class MainActivity : ComponentActivity() {
         // 标签页**同步**落库（v2.7.0）：onStop 之后进程随时可能被杀，
         // persistPaths 里的两层 launch 在后台回收前几乎跑不完，
         // 「恢复上次的标签页」会在最常见的「切后台被回收」路径上丢最后一次改动。
-        runCatching { container.browser.persistTabsNow(com.u707t.panelfm.ui.browser.PaneSide.LEFT) }
-        runCatching { container.browser.persistTabsNow(com.u707t.panelfm.ui.browser.PaneSide.RIGHT) }
+        runCatching { container.browser.persistTabsNow(PaneSide.LEFT) }
+        runCatching { container.browser.persistTabsNow(PaneSide.RIGHT) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

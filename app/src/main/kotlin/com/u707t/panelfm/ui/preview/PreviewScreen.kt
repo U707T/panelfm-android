@@ -56,6 +56,7 @@ import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.local.LocalVolumes
 import com.u707t.panelfm.open.selfExclusion
 import com.u707t.panelfm.ui.browser.PaneSide
+import com.u707t.panelfm.ui.browser.enqueueGuarded
 import com.u707t.panelfm.ui.browser.revealIn
 import com.u707t.panelfm.ui.browser.transferRequest
 import kotlinx.coroutines.CancellationException
