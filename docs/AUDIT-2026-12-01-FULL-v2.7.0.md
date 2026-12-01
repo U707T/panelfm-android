@@ -30,10 +30,35 @@ v2.7.0 已发布后，第二轮独立复核发现 **4 个必修缺陷**，其中
 
 ## 发版结果
 
-| 版本 | 状态 |
+| 版本 | 状态 | 说明 |
+|---|---|---|
+| v2.7.0 | 已发布（2026-12-01 09:28 UTC） | `PanelFM-release-*` 各约 23.5 MB，16 KB 校验通过。**含上述 4 个缺陷，请升级** |
+| **v2.7.1** | **已发布（2026-12-01 10:35 UTC）** | 修复版。CI 四个 job（`preview` / `test` / `android` / `release`）**全绿** |
+
+包体：arm64 从 v2.6.4 的 23,470,242 → **23,535,778**（+65 KB），v2.7.1 与 v2.7.0 同尺寸
+（本轮全是修复，未新增依赖）。
+
+### 发版过程中 CI 又抓到 2 次编译错误
+
+1. `EpubScreen` 缺 `kotlinx.coroutines.launch` import；
+2. `PreviewScreen` / `TasksScreen` / `MainActivity` 调用 `enqueueGuarded` / `persistTabsNow`
+   这两个 **top-level 扩展函数**却漏写 import（`internal` 可见性够，但跨包仍需 import）。
+
+两次都是「PSI 语法检查查不出、本地无 Android SDK 编译不了」的盲区。第二个盲区已用
+`.panelfm-tools/check-browser-ext-imports.ps1` 补上：它提取 `ui/browser/` 里全部
+`fun BrowserController.xxx(` 扩展名，扫描外部文件里的 `container.browser.xxx(` /
+`browser.xxx(` 调用，缺 import 即失败（已验证「移除 import 后脚本报错」）。
+
+### 教训（写下来避免重犯）
+
+| 盲区 | 补法 |
 |---|---|
-| v2.7.0 | 已发布（`PanelFM-release-*`，各约 23.5 MB，16 KB 校验通过）—— **存在上述 4 个缺陷，建议升级** |
-| v2.7.1 | 修复版，见下 |
+| SQLite 语句顺序（新装路径） | `PanelDbStatementOrderTest` 纯文本分析 |
+| 限速只测「返回值形状」不测「实际速率」 | 真实链路模拟测试（256 KB chunk + IO 耗时） |
+| Compose 测量（weight / 0 高） | 只能真机；已写进真机清单 |
+| 跨包扩展函数 import | `check-browser-ext-imports.ps1` |
+| 依赖 SQLite/DataStore 的 DAO | 只能 CI；`ResumeDao` 的去重已用接口契约测试覆盖 |
+
 
 ## 为什么是这八项
 
