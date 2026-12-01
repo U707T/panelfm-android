@@ -45,6 +45,32 @@ internal fun BrowserController.persistTabs(side: PaneSide) {
 }
 
 /**
+ * 同步版本：立刻把某个窗格的标签页写库（v2.7.0）。
+ *
+ * 为什么需要它：`onStop` 之后进程随时可能被杀，而 [persistTabs] 是
+ * `scope.launch { launch { … } }` 两层异步 —— 那两次调度在后台回收前几乎肯定跑不完，
+ * 「恢复上次的标签页」在「切后台再被回收」这条最常见路径上会丢最后一次改动。
+ *
+ * 只写一个窗格一次小事务（几行），主线程开销可接受；其它调用点仍用异步版。
+ */
+internal fun BrowserController.persistTabsNow(side: PaneSide) {
+    if (!container.settings.value.restoreTabs) return
+    val pane = pane(side)
+    val sessions = pane.tabs.mapIndexed { index, tab ->
+        TabSession(
+            pane = side.persistName(),
+            tabIndex = index,
+            uri = tab.uri,
+            connectionId = tab.connectionId,
+            scrollIndex = recallScroll(side, tab.uri)?.index ?: 0,
+            updatedAt = System.currentTimeMillis(),
+        )
+    }
+    runCatching { container.tabSessionDao.replacePane(side.persistName(), sessions) }
+        .onFailure { Logx.w("Browser", "persist tabs (sync) failed: ${it.message}") }
+}
+
+/**
  * 冷启动读回某个窗格的标签页。
  *
  * 返回 null = 没有可恢复的（首次安装 / 用户关掉了「恢复上次的标签页」/ 数据被清），

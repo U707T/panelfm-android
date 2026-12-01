@@ -601,8 +601,10 @@ private fun saveIncomingToCurrentPane(container: AppContainer, item: FileMetadat
     // 空间不足 / 冲突的确认对话框挂在 BrowserDialogHost，预览页在它上面时不会被组合，
     // 用户会看到「已加入」却永远不开始。这里用 KEEP_BOTH 把冲突变成自动改名，
     // 空间不足则让任务正常失败并在任务页给出原因。
+    // 走 enqueueGuarded 而不是裸 enqueue：引擎的「仅 Wi-Fi」门禁拒绝时不抛异常，
+    // 裸调会走到 onSuccess 弹「已提交传输任务」，但任务列表里什么都没有。
     runCatching {
-        container.engine.enqueue(
+        container.browser.enqueueGuarded(
             container.browser.transferRequest(
                 sources = listOf(item.uri),
                 destDir = dest,
@@ -610,8 +612,11 @@ private fun saveIncomingToCurrentPane(container: AppContainer, item: FileMetadat
                 conflict = ConflictPolicy.KEEP_BOTH,
             ),
         )
-    }.onSuccess {
-        container.browser.showStatus("已提交传输任务：保存到 ${dest.displayPath}")
+    }.onSuccess { task ->
+        // null = 被门禁拒绝，原因已由 enqueueGuarded 提示，不要再报一次「已提交」
+        if (task != null) {
+            container.browser.showStatus("已提交传输任务：保存到 ${dest.displayPath}")
+        }
     }.onFailure {
         container.browser.showStatus("保存失败：${it.message ?: "无法创建传输任务"}")
     }

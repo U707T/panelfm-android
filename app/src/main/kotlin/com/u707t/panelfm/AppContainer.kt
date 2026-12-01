@@ -135,6 +135,26 @@ class AppContainer(val app: Application) {
     @Volatile
     var notifyOnTransferDone: Boolean = true
 
+    /**
+     * 「点传输结果通知 → 打开任务页」（v2.7.0）。
+     *
+     * `TransferDoneNotifier` 的 contentIntent 带 `EXTRA_OPEN_TASKS`，但 MainActivity 只有一个
+     * Activity、导航栈在 Compose 里（`AppRoot`），没法从 Intent 直接改。
+     * 这里用一次性标记：MainActivity 读 intent 置位，`AppRoot` 组合时消费一次。
+     */
+    @Volatile
+    var pendingOpenTasks: Boolean = false
+
+    /**
+     * 冷启动时发现的「未完成任务」（v2.7.0）。
+     *
+     * 进程被杀时还在跑的任务会停在 RUNNING/QUEUED 等非终态，冷启动读出来放在这里，
+     * 由任务页渲染一条**持久、可关闭**的横幅 —— 不能走 snackbar（会自动消失、会被挤掉），
+     * 这是用户唯一的现场线索。用户关掉横幅后清空。
+     */
+    @Volatile
+    var unfinishedTasksAtStartup: List<com.u707t.panelfm.core.data.TaskRecord> = emptyList()
+
     private val _connections = MutableStateFlow<List<ConnectionConfig>>(emptyList())
     val connections: StateFlow<List<ConnectionConfig>> = _connections
 
@@ -241,7 +261,12 @@ class AppContainer(val app: Application) {
             // 终态发系统通知（v2.7.0）：后台传完 / 失败时用户可能已经切走，
             // 通知栏是唯一能看到结果的地方。前台服务那条通知会被一并移除，
             // 所以这里必须另发一条（见 TransferDoneNotifier 的 KDoc）。
-            if (state.isFinished && notifyOnTransferDone) {
+            //
+            // ⚠️ 排除 Cancelled：用户主动点了取消，再弹一条「已取消」通知纯属噪音，
+            // 而且固定通知 id 会覆盖掉上一条真正的完成结果。
+            if (state.isFinished && state !is com.u707t.panelfm.core.transfer.TaskState.Cancelled &&
+                notifyOnTransferDone
+            ) {
                 com.u707t.panelfm.service.TransferDoneNotifier.notify(app, task.title, state)
             }
         }
@@ -332,16 +357,17 @@ class AppContainer(val app: Application) {
                 taskRecordDao.purgeFinishedBefore(System.currentTimeMillis() - 30L * 24 * 3600 * 1000)
             }
         }
-        // 冷启动恢复提示：进程被杀时还在跑的任务，回来时告诉用户「有哪些没跑完、断点还在」。
+        // 冷启动恢复提示：进程被杀时还在跑的任务（v2.7.0）。
+        //
+        // ⚠️ 不用 browser.showStatus：那是 snackbar 队列（自动消失、上限 8 条），
+        // 这条提示在 init 的协程里发出，时机可能早于浏览器 UI 首次组合，
+        // 也可能被同时刻的连接加载 / 路径恢复挤掉。而它是「进程被杀后用户唯一的现场线索」，
+        // 丢了等于这个功能没做。改为存进 [unfinishedTasksAtStartup]，由任务页渲染持久横幅。
         scope.launch {
             runCatching {
                 val unfinished = taskRecordDao.unfinished()
+                unfinishedTasksAtStartup = unfinished
                 if (unfinished.isNotEmpty()) {
-                    val first = unfinished.first()
-                    val more = if (unfinished.size > 1) " 等 ${unfinished.size} 项" else ""
-                    browser.showStatus(
-                        "上次有未完成的任务：${first.summary()}$more（断点已保留，可重新发起）",
-                    )
                     Logx.i("TaskRecord", "unfinished tasks at startup: ${unfinished.size}")
                 }
             }

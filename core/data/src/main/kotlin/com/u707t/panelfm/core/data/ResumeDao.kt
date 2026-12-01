@@ -49,15 +49,33 @@ class ResumeDao(private val db: PanelDb) : ResumeStore {
      *
      * 坏行（URI 解析失败 / 半截记录）直接跳过 —— 与 [findFor] 同口径，
      * 一条坏记录不能让整个「断点」页面打不开。
+     *
+     * ## 必须按 (source, dest) 去重
+     *
+     * 表主键是 `PRIMARY KEY(task_id, item_index)`，同一对 (source, dest) **可以有多行**：
+     * 重试失败项会产生新 task_id，同一个文件往同一目录复制两次也是。
+     * 而接口契约（[ResumeStore.list] 的 KDoc）与 `InMemoryResumeStore` 都是「一对只返回一条」。
+     *
+     * 不去重有两个后果，都会炸在 UI 上：
+     *  - `ResumeScreen` 用 `"$source→$dest"` 当 LazyColumn 的 key，重复直接抛
+     *    `IllegalArgumentException: Key ... was already used`，整个页面崩溃；
+     *  - 用户点「删除记录」时 [clear] 会删掉该 pair 的所有行，删一条等于删两条。
+     *
+     * 保留 `updatedAt` 最大的那条（与 [InMemoryResumeStore] 口径一致）。
      */
     override suspend fun list(): List<ResumeEntry> {
-        val out = ArrayList<ResumeEntry>()
+        val best = LinkedHashMap<String, ResumeEntry>()
         db.readableDatabase.query(
             "resume_entry", null, null, null, null, null, "updated_at DESC",
         ).use { c ->
-            while (c.moveToNext()) c.toEntry()?.let { out.add(it) }
+            while (c.moveToNext()) {
+                val entry = c.toEntry() ?: continue
+                val key = "${entry.source}\u0000${entry.dest}"
+                // 查询已按 updated_at DESC，先到的那条就是最新的
+                best.putIfAbsent(key, entry)
+            }
         }
-        return out
+        return best.values.toList()
     }
 
     override suspend fun clear(entry: ResumeEntry) = clearFor(entry.source, entry.dest)

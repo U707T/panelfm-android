@@ -40,6 +40,11 @@ class MainActivity : ComponentActivity() {
         // 默认退出方式是 moveTaskToBack（Activity 不销毁、composition 不 dispose），
         // 没有这个钩子就只能靠「导航后的防抖保存」——加上它双保险。
         runCatching { container.browser.persistPaths() }
+        // 标签页**同步**落库（v2.7.0）：onStop 之后进程随时可能被杀，
+        // persistPaths 里的两层 launch 在后台回收前几乎跑不完，
+        // 「恢复上次的标签页」会在最常见的「切后台被回收」路径上丢最后一次改动。
+        runCatching { container.browser.persistTabsNow(com.u707t.panelfm.ui.browser.PaneSide.LEFT) }
+        runCatching { container.browser.persistTabsNow(com.u707t.panelfm.ui.browser.PaneSide.RIGHT) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -53,6 +58,10 @@ class MainActivity : ComponentActivity() {
         val incomingView = intent?.action == Intent.ACTION_VIEW
         val incomingSend = intent?.action == Intent.ACTION_SEND ||
             intent?.action == Intent.ACTION_SEND_MULTIPLE
+        // 「点传输结果通知」：置一次性标记，由 AppRoot 组合时消费并推到任务页。
+        if (intent?.getBooleanExtra(EXTRA_OPEN_TASKS, false) == true) {
+            container.pendingOpenTasks = true
+        }
         if (incomingView || incomingSend) {
             // 设置（含「定位原文件」开关）是异步首读。冷启动直接处理会用到保守初值，
             // 用户关掉的开关会被忽略一次。这里等它就绪（最多 1.5 s，超时按当前值处理，
@@ -116,6 +125,10 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        // 应用已运行时点「传输结果」通知：同样置一次性标记
+        if (intent.getBooleanExtra(EXTRA_OPEN_TASKS, false)) {
+            container.pendingOpenTasks = true
+        }
         container.incoming.handle(intent)
     }
 }

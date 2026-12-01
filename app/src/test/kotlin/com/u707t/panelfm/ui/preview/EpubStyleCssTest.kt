@@ -25,6 +25,20 @@ class EpubStyleCssTest {
     }
 
     @Test
+    fun `字号只在 html 上设一次，不在嵌套元素上复利`() {
+        // `font-size: 120%` 是相对**父元素**的百分比：若同时作用在 body/p/div/span 上，
+        // <div><p><span> 三层嵌套就是 1.2³ ≈ 1.73 倍，表现为「有的章节字大得离谱」。
+        // 正确做法：只在根上设一次，其余靠继承（body 用 1rem 锚定）。
+        val css = epubStyleCss(PrefsStore.EpubStyle(fontScale = 2))
+        // 字号声明只应出现一次（html），另有一处 body 的 1rem 锚定
+        val fontDecls = Regex("""font-size:\s*([^;!]+)""").findAll(css).map { it.groupValues[1].trim() }.toList()
+        assertEquals("字号声明应只有 html 的 120% 与 body 的 1rem", listOf("120%", "1rem"), fontDecls)
+        // 嵌套元素不得再带 font-size
+        val nested = Regex("""(?:p|div|span|li|td|th)\s*\{[^}]*font-size""", RegexOption.IGNORE_CASE)
+        assertFalse("嵌套元素不应再设 font-size（会复利）", nested.containsMatchIn(css))
+    }
+
+    @Test
     fun `纸白与护眼各有自己的配色`() {
         val paper = epubStyleCss(PrefsStore.EpubStyle(theme = "paper"))
         val sepia = epubStyleCss(PrefsStore.EpubStyle(theme = "sepia"))

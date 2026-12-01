@@ -389,7 +389,10 @@ fun BrowserController.toggleHidden(side: PaneSide) {
     // 另一窗格跟着走：MT 的「显示隐藏文件」是全局观感，不是每窗格独立开关
     updatePane(side.other) { it.copy(showHidden = next) }
     container.scope.launch { container.prefs.setShowHidden(next) }
+    // 两个窗格都要重载：只改标志不重载，另一窗格会「标志已变、列表还是旧的」，
+    // 直到下次导航才对齐（审计发现的不一致）。
     load(side)
+    load(side.other)
 }
 
 /**

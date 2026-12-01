@@ -8,6 +8,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -94,14 +95,20 @@ internal fun epubStyleCss(style: PrefsStore.EpubStyle): String {
     val font = EPUB_FONT_SCALE[style.fontScale.coerceIn(0, EPUB_FONT_SCALE.lastIndex)]
     val line = EPUB_LINE_HEIGHT[style.lineHeight.coerceIn(0, EPUB_LINE_HEIGHT.lastIndex)]
     return """
-        html, body {
+        html {
           background: $bg !important;
           color: $fg !important;
+          font-size: $font !important;
+        }
+        body {
+          background: $bg !important;
+          color: $fg !important;
+          font-size: 1rem !important;
+          line-height: $line !important;
         }
         body, p, div, span, li, td, th {
-          font-size: $font !important;
-          line-height: $line !important;
           color: $fg !important;
+          line-height: $line !important;
         }
         a { color: ${if (style.theme == "night") "#7FB2E5" else "#1A5FB4"} !important; }
         img, svg { max-width: 100% !important; height: auto !important; }
@@ -204,6 +211,12 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
         container.prefs.saveReadingPosition(item.uri.toString(), index, chapterProgress)
     }
 
+    // 换章 / 换排版时清掉页面错误。
+    // 旧实现 pageError 一旦置位永不复位，而 `pageError != null` 的分支排在 `current != null` 之前 ——
+    // 任意一章加载失败（XHTML 损坏 / 编码异常 / 大图 OOM）之后，翻页、点目录、改字号全部无效，
+    // 阅读器永久停在 ErrorState，只能退出重进。
+    LaunchedEffect(index, style) { pageError = null }
+
     val current = book?.chapters?.getOrNull(index)
 
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
@@ -244,18 +257,23 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
             book == null || archive == null -> LoadingState("正在解析 EPUB…")
             pageError != null -> ErrorState(pageError!!)
             current != null -> {
-                // key 带上 style：改排版 = 重建 WebView 并重新注入 CSS。
-                // 不用 reload()：reload 会复用同一个 client，注入的 CSS 还是旧的。
+                // ⚠️ WebView 必须包在 weight(1f) 的 Box 里。
+                // 它的 AndroidView 是 fillMaxSize()，直接放进 Column 会吃掉整屏高度，
+                // 紧随其后的 EpubBottomBar 只能分到 maxHeight = 0 ——
+                // 字号 / 行距 / 主题三个按钮完全不可见、不可点（本版主打的排版功能整条不可达）。
+                // 对照：PdfScreen 的滚动区就用了 weight(1f)。
                 key(index, style) {
-                    EpubWebView(
-                        archive = archive!!,
-                        host = item.uri,
-                        chapter = current,
-                        style = style,
-                        initialProgress = chapterProgress,
-                        onPageError = { pageError = it },
-                        onProgress = { chapterProgress = it },
-                    )
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        EpubWebView(
+                            archive = archive!!,
+                            host = item.uri,
+                            chapter = current,
+                            style = style,
+                            initialProgress = chapterProgress,
+                            onPageError = { pageError = it },
+                            onProgress = { chapterProgress = it },
+                        )
+                    }
                 }
                 EpubBottomBar(
                     style = style,

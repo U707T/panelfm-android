@@ -125,14 +125,31 @@ fun BrowserController.confirmSpaceWarning() {
     }
 }
 
-private fun BrowserController.enqueueConfirmedTransfer(request: TransferRequest, clipboardRevision: Long?) {
-    // 引擎门禁可能拒绝（「仅 Wi-Fi」）：被拒时 lastRejection 有值，任务不会真的入队。
+/**
+ * 统一入队入口（v2.7.0）：所有 `engine.enqueue` 调用点都应当走这里。
+ *
+ * 引擎的 `enqueueGate`（「仅 Wi-Fi」）拒绝时**不抛异常**，只返回一个已取消的占位任务并置
+ * `lastRejection`。裸调 `engine.enqueue` 的调用点会以为入队成功，照样弹「已开始复制」——
+ * 用户看到提示、任务列表里却什么都没有。
+ *
+ * 返回 `null` 表示被拒绝（原因已通过 [showStatus] 提示），调用方应直接 return。
+ */
+internal fun BrowserController.enqueueGuarded(request: TransferRequest): TransferTask? {
     container.engine.lastRejection = null
     val task = container.engine.enqueue(request)
-    container.engine.lastRejection?.let { reason ->
+    val rejection = container.engine.lastRejection
+    if (rejection != null) {
         container.engine.lastRejection = null
+        showStatus(rejection)
+        return null
+    }
+    return task
+}
+
+private fun BrowserController.enqueueConfirmedTransfer(request: TransferRequest, clipboardRevision: Long?) {
+    // 引擎门禁可能拒绝（「仅 Wi-Fi」）：被拒时不入队、不占用剪贴板移动语义。
+    val task = enqueueGuarded(request) ?: run {
         clipboardRevision?.let(fileClipboard::releaseMove)
-        showStatus(reason)
         return
     }
     if (clipboardRevision == null) return
@@ -273,7 +290,8 @@ fun BrowserController.copyDiffOnlyLeft() {
         showStatus("没有仅左侧的项")
         return
     }
-    container.engine.enqueue(transferRequest(sources, diff.rightDir, TransferOp.COPY))
+    // 走 enqueueGuarded：被门禁拒绝时不要弹「已开始」（否则任务列表里什么都没有）
+    if (enqueueGuarded(transferRequest(sources, diff.rightDir, TransferOp.COPY)) == null) return
     showStatus("已开始复制 ${sources.size} 项到右侧")
 }
 
@@ -285,7 +303,10 @@ fun BrowserController.copyDiffNewer() {
         showStatus("没有较新的项")
         return
     }
-    container.engine.enqueue(transferRequest(sources, diff.rightDir, TransferOp.COPY, ConflictPolicy.OVERWRITE))
+    if (enqueueGuarded(
+            transferRequest(sources, diff.rightDir, TransferOp.COPY, ConflictPolicy.OVERWRITE),
+        ) == null
+    ) return
     showStatus("已开始同步 ${sources.size} 个较新项")
 }
 

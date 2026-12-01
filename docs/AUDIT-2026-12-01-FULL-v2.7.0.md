@@ -1,21 +1,39 @@
-# v2.7.0 变更记录与验证（2026-12-01）
+# v2.7.0 → v2.7.1 变更记录与验证（2026-12-01）
 
-> 范围：`panelfm-fix`（`main`，v2.6.4 → v2.7.0）。
+> 范围：`panelfm-fix`（`main`，v2.6.4 → v2.7.0 → **v2.7.1**）。
 > 本版主题：**把已经躺在代码里的半成品接上线** + 两个阅读器的纵深。
 > 生命周期：长期演进项目（版本号驱动 CI 发版，有回归测试与审计档案）。
 
-## 发版结果（已上线）
+## ⚠️ v2.7.1 是 v2.7.0 的紧急修复版
 
-| 项 | 值 |
+v2.7.0 已发布后，第二轮独立复核发现 **4 个必修缺陷**，其中两个是发版级硬伤：
+
+| # | 缺陷 | 后果 |
+|---|---|---|
+| 🔴 | `PanelDb.onCreate` 把 `CREATE UNIQUE INDEX ... ON task_record` 放在 `CREATE TABLE task_record` **之前** | **全新安装首启即废库**：onCreate 抛 `no such table` → 事务回滚、版本停在 0 → 之后每次打开都重跑再失败 → 连接 / 书签 / 历史 / 断点 / 标签页 / 任务**全部不可用** |
+| 🔴 | `RateLimiter` 第 59 行 `windowBytes -= bps` 与「按流逝时间还账」叠加 | **限速实测 2–20 倍**（档位越大越离谱），功能等于没做 |
+| 🔴 | `EpubScreen` 的 WebView 用 `fillMaxSize()` 且未包 `weight(1f)` | 排版底栏被压成 **0 高**，本版主打的 EPUB 排版功能**整条不可见、不可点** |
+| 🔴 | `ResumeDao.list()` 不去重，而 UI 用 `(source,dest)` 当 LazyColumn key | 命中重复即抛 `IllegalArgumentException`，**断点续传页崩溃** |
+
+四条均已在 v2.7.1 修复，并各配了能**复现原 bug** 的回归测试（已逐个验证「回退修复后测试变红」）。
+
+### 为什么 v2.7.0 的 CI 没拦住
+
+- **索引顺序**：CI 的单元测试不覆盖 `SQLiteOpenHelper.onCreate`（需要 Android 运行时），
+  隔离 JVM 也跑不到。→ 新增 `PanelDbStatementOrderTest`：**纯文本分析** `PanelDb.kt` 源码，
+  断言每条 `CREATE INDEX ... ON <表>` 都排在该表的 `CREATE TABLE` 之后。不依赖 SQLite 即可跑。
+- **限速 2–20 倍**：我原来的测试只断言「等待时间 > 0 / ≤ 1000ms」，没模拟真实链路。
+  → 新增「真实链路下实测速率贴近设定值」：256 KB chunk + 2ms IO，四个档位各跑 1500 个 chunk，
+  要求实测落在设定值的 0.9–1.1 倍。
+- **EPUB 底栏 0 高 / 断点页崩溃**：都属 Compose 测量与运行时行为，静态检查与纯函数测试都够不到。
+  → 只能靠代码复核 + 真机验收（已写进真机清单）。
+
+## 发版结果
+
+| 版本 | 状态 |
 |---|---|
-| Tag / Release | [`v2.7.0`](https://github.com/U707T/panelfm-android/releases/tag/v2.7.0)（非 prerelease） |
-| CI 运行 | [run 493ba93](https://github.com/U707T/panelfm-android/actions/runs/) —— `preview` / `test` / `android` / `release` 四个 job **全绿** |
-| 制品 | `PanelFM-release-{arm64-v8a, armeabi-v7a, x86_64}.apk`，各约 23.5 MB |
-| 16 KB 页大小校验 | **通过**（6 个 APK 的 `.so` 均 STORED + 16 KB 对齐 + ELF LOAD ≥ 16 KB） |
-| 包体增量 | arm64: 23,470,242 → **23,535,778**（**+65 KB**，印证「零新增依赖」） |
-
-发版过程中 CI 抓到 2 个本机隔离测试覆盖不到的问题（PDF 护栏回归、EpubScreen 缺 import），
-均已在发布前修复 —— 详见下方「第三轮审计」。
+| v2.7.0 | 已发布（`PanelFM-release-*`，各约 23.5 MB，16 KB 校验通过）—— **存在上述 4 个缺陷，建议升级** |
+| v2.7.1 | 修复版，见下 |
 
 ## 为什么是这八项
 

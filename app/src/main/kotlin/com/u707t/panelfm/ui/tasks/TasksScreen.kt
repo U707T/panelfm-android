@@ -83,6 +83,10 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
         snapshot.state is TaskState.Failed || done?.hasFailures == true
     }
     var confirmClear by remember { mutableStateOf(false) }
+    // 冷启动横幅的数据源：容器上读一次，用户关掉后本地清空
+    var unfinishedAtStartup by remember {
+        mutableStateOf(container.unfinishedTasksAtStartup)
+    }
 
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
         MtScreenTopBar(
@@ -119,6 +123,17 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
             }
         }
 
+        // 冷启动「上次有未完成任务」的持久横幅（v2.7.0）。
+        // 不能走 snackbar：会自动消失、会被同时刻的其它状态挤掉，
+        // 而这是进程被杀后用户唯一的现场线索。
+        UnfinishedTasksBanner(
+            tasks = unfinishedAtStartup,
+            onDismiss = {
+                container.unfinishedTasksAtStartup = emptyList()
+                unfinishedAtStartup = emptyList()
+            },
+        )
+
         if (ordered.isEmpty()) {
             Text(
                 "暂无任务。\n在双列页选中文件 → 复制 / 移动到对面窗格。\n完成的传输会自动消失，失败的会留下等待处理。",
@@ -126,8 +141,7 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(16.dp),
             )
-        } else {
-            LazyColumn(
+        } else {            LazyColumn(
                 Modifier.fillMaxSize().padding(horizontal = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(vertical = 4.dp),
@@ -154,9 +168,10 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
                                         if (dest == null) {
                                             container.browser.showStatus("无法重试复制：目标目录未知（仍会补删源）")
                                         } else {
-                                            container.engine.enqueue(
-                                                container.browser.transferRequest(redo, dest, snapshot.op),
-                                            )
+                                            // 走 enqueueGuarded：被「仅 Wi-Fi」门禁拒绝时不弹「已重试」
+                                        container.browser.enqueueGuarded(
+                                            container.browser.transferRequest(redo, dest, snapshot.op),
+                                        )
                                         }
                                     }
                                     if (deleteOnly.isNotEmpty()) {
@@ -199,6 +214,56 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
             },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
         )
+    }
+}
+
+/**
+ * 冷启动「上次有未完成任务」的横幅（v2.7.0）。
+ *
+ * 数据来自 `task_record` 里非终态的行（进程被杀时任务停在 RUNNING/QUEUED…）。
+ * 刻意做成**持久、可关闭**的横幅而不是 snackbar：
+ *  - snackbar 会自动消失（2.6s），用户还没看到就没了；
+ *  - 它在 AppContainer.init 的协程里发出，可能早于浏览器 UI 首次组合、或被挤掉；
+ *  - 而这是「进程被杀」之后用户唯一的现场线索。
+ *
+ * 不提供「一键继续」：重建请求需要源仍在、目标仍可写，那条链路已有「重试失败项」在管；
+ * 这里只如实告诉用户「有哪些没跑完、断点还在」。
+ */
+@Composable
+private fun UnfinishedTasksBanner(
+    tasks: List<com.u707t.panelfm.core.data.TaskRecord>,
+    onDismiss: () -> Unit,
+) {
+    if (tasks.isEmpty()) return
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(MtSpec.CornerMedium))
+            .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            "上次有 ${tasks.size} 个任务没有跑完",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+        )
+        Text(
+            tasks.take(3).joinToString("\n") { "· ${it.summary()}" } +
+                if (tasks.size > 3) "\n· …等 ${tasks.size} 项" else "",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+        )
+        Text(
+            "断点已保留：重新发起同一个复制 / 移动会从断点接着传。",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+        )
+        Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+            TextButton(onClick = onDismiss) { Text("知道了") }
+        }
     }
 }
 

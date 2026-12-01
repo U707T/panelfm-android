@@ -10,6 +10,56 @@
 > 但**不要**再引用它们去论证「已对齐」。当前有效的差距与审计结论见 `docs/AUDIT-2026-10-08-REAUDIT.md`
 > （全量重审总文档；旧审查记录已于 2026-10-08 全部删除重建）。
 
+## v2.7.1 — 紧急修复：新装即废库、限速 2~20 倍、EPUB 排版不可见、断点页崩溃
+
+> ⚠️ **v2.7.0 用户请升级**。四条都是 v2.7.0 引入的必修缺陷，两条属发版级硬伤。
+
+### 修复
+
+- **🔴 全新安装首启即废库**：`PanelDb.onCreate` 把 `CREATE UNIQUE INDEX ... ON task_record`
+  放在了 `CREATE TABLE task_record` **之前** → onCreate 抛 `no such table` → 事务回滚、库版本停在 0 →
+  之后每次打开都重跑 onCreate 再失败 → 连接 / 书签 / 历史 / 断点 / 标签页 / 任务**全部不可用**。
+  老库升级走 `onUpgrade` 所以只有「新装」中招。已把索引移到建表之后。
+- **🔴 限速实测 2~20 倍**：`RateLimiter` 既「按流逝时间还账」又「超预算扣一个窗口」，
+  两处叠加把 `delay` 花掉的时间重复还了一次 → sleep 被抵消（256 KB/s 档 2.0×、5 MB/s 档 19.8×）。
+  删掉重复扣账，只保留「按流逝时间线性还账」。
+- **🔴 EPUB 排版底栏不可见**：WebView 的 `fillMaxSize()` 未包 `weight(1f)`，把紧随其后的
+  字号 / 行距 / 主题底栏压成 **0 高**——本版主打的排版功能整条不可达。已包进 `Box(weight(1f))`。
+- **🔴 断点续传页崩溃**：`ResumeDao.list()` 未去重，而 UI 用 `(source,dest)` 当 LazyColumn key，
+  命中重复即抛 `IllegalArgumentException`。表主键是 `(task_id,item_index)`，同一对路径天然可有多行
+  （重试失败项会产生新 task_id）。已按 `(source,dest)` 去重保留最新。
+
+### 一并修复（同轮复核发现）
+
+- **EPUB 字号按嵌套深度复利**：`font-size: 120%` 同时作用在 `body/p/div/span` 上，
+  `<div><p><span>` 三层就是 1.2³≈1.73 倍（「有的章节字大得离谱」）。改为只在 `html` 设一次、`body` 用 `1rem` 锚定。
+- **EPUB 一章出错全书废**：`pageError` 一旦置位永不复位，翻页 / 点目录 / 改字号全部无效。换章或换排版即清空。
+- **「仅 Wi-Fi」被绕过**：门禁已下沉到 `TransferEngine.enqueue`，但 5 条裸 `enqueue` 路径
+  被拒后仍弹「已开始复制 / 解压」，任务列表里什么都没有。统一走 `enqueueGuarded`。
+- **点「传输结果」通知不跳任务页**：`EXTRA_OPEN_TASKS` 是死 extra（全仓无读取点）。已接上一次性标记。
+- **用户主动取消也弹通知**：`isFinished` 含 `Cancelled`，取消后立刻收到「已取消」噪音。已排除。
+- **显示隐藏文件只重载一侧**：另一窗格标志变了但列表没刷新。改为两侧都重载。
+- **退出时标签页写入 fire-and-forget**：`onStop` 里两层 `launch`，切后台被回收前跑不完，
+  「恢复上次的标签页」会丢最后一次改动。`onStop` 改为同步落库。
+- **冷启动「有未完成任务」提示会被吞**：原来走 snackbar（自动消失、会被挤掉），
+  而这是进程被杀后用户唯一的现场线索。改为任务页的**持久可关闭横幅**。
+
+### 新增测试（都能复现原 bug）
+
+- `PanelDbStatementOrderTest`：纯文本分析 `PanelDb.kt`，断言每条 `CREATE INDEX` 都在其目标表
+  `CREATE TABLE` 之后（不依赖 SQLite，隔离 JVM 可跑）。**已验证：回退修复后测试变红。**
+- `RateLimiterTest.真实链路下实测速率贴近设定值`：256 KB chunk + 2ms IO，四档各 1500 chunk，
+  实测须落在设定值 0.9–1.1 倍。**已验证：回退第 59 行后测试变红（2~20 倍）。**
+- `ResumeStoreListTest.同一对 source-dest 在列表里只出现一次`：锁住 LazyColumn key 唯一性契约。
+- `EpubStyleCssTest.字号只在 html 上设一次，不在嵌套元素上复利`。
+
+### 验证
+
+- 隔离 JDK 21 + Kotlin 2.4.10：v2.7.0/2.7.1 纯 JVM 回归 **36 例通过**；
+  原 HTTP / 路由回归 **15 例**；UI 纯 JVM **6 例**；改动文件 PSI 语法检查 **0 错误**。
+- **未执行**：Gradle 编译与真机验证（本机无 Android SDK）。
+  工程记录见 [`docs/AUDIT-2026-12-01-FULL-v2.7.0.md`](docs/AUDIT-2026-12-01-FULL-v2.7.0.md)。
+
 ## v2.7.0 — 把半成品接上线：任务/标签页持久化、断点可见化、限速、阅读器纵深
 
 > 一句话：`task_record` / `tab_session` 两张建了却从没用过的表接上、断点续传从「只有数据库知道」变成看得见，

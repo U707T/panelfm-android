@@ -206,8 +206,10 @@ fun BrowserController.extractTo(side: PaneSide, destDir: VfsUri, overrideSources
         showStatus("当前目录没有可解压的项")
         return
     }
+    // 先入队再提示：被门禁拒绝（仅 Wi-Fi）时 enqueueGuarded 自己会给出原因，
+    // 旧顺序会先弹一句「解压 N 项 → …」，然后什么都没有。
+    if (enqueueGuarded(transferRequest(sources, destDir, TransferOp.COPY)) == null) return
     showStatus("解压 ${sources.size} 项 → ${destDir.displayPath}")
-    container.engine.enqueue(transferRequest(sources, destDir, TransferOp.COPY))
     clearSelection(side)
 }
 
@@ -266,8 +268,10 @@ fun BrowserController.extractArchiveTo(item: FileMetadata, destDir: VfsUri, ownF
             }
             // 压缩包挂载的**根 URI**（整包内容都在它下面）
             val root = com.u707t.panelfm.core.vfs.archive.ArchiveVfs.uriFor(item.uri, vfs.kind)
+            if (enqueueGuarded(transferRequest(listOf(root), target, TransferOp.COPY)) == null) {
+                return@launchBusy
+            }
             showStatus("解压 ${item.name} → ${target.displayPath}")
-            container.engine.enqueue(transferRequest(listOf(root), target, TransferOp.COPY))
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {

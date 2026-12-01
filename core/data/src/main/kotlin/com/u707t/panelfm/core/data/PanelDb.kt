@@ -82,11 +82,6 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS idx_resume_source_dest ON resume_entry(source, dest)"
         )
-        // 任务记录按 task_id 查找 / 更新（v2.7.0）：每次状态推进都 UPDATE ... WHERE task_id = ?，
-        // 没有索引就是全表扫描。UNIQUE 同时把「同一任务只有一行」变成数据库级约束。
-        db.execSQL(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_task_record_task_id ON task_record(task_id)"
-        )
         db.execSQL(
             """
             CREATE TABLE task_record(
@@ -109,6 +104,17 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
               failed_count INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
+        )
+        // 任务记录按 task_id 查找 / 更新（v2.7.0）：每次状态推进都 UPDATE ... WHERE task_id = ?，
+        // 没有索引就是全表扫描。UNIQUE 同时把「同一任务只有一行」变成数据库级约束。
+        //
+        // ⚠️ 必须建在 CREATE TABLE task_record **之后**。曾把它放在建表之前，
+        // 新装用户首启时 onCreate 抛 `no such table: main.task_record` →
+        // 事务回滚、库版本停在 0 → 之后每次打开都重跑 onCreate 再失败，
+        // 整个持久化层（连接 / 书签 / 历史 / 断点 / 标签页 / 任务）全部不可用。
+        // 老库升级走 onUpgrade（建表早已完成）所以只有「新装」会中招 —— 最容易被自测漏掉的路径。
+        db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_task_record_task_id ON task_record(task_id)"
         )
         db.execSQL(
             """

@@ -105,4 +105,25 @@ class ResumeStoreListTest {
         assertTrue(list.all { it.source.path == "/same.txt" })
         assertEquals(setOf("/dirA", "/dirB"), list.map { it.dest.path }.toSet())
     }
+
+    @Test
+    fun `同一对 source-dest 在列表里只出现一次（LazyColumn key 的唯一性契约）`() = runTest {
+        // 契约来源：ResumeScreen 用 "${source}→${dest}" 当 LazyColumn key，
+        // 重复就抛 IllegalArgumentException 让整个页面崩溃。
+        // 表主键是 (task_id, item_index)，同一对 (source,dest) 天然可以有多行
+        // （重试失败项会产生新 task_id），所以去重是 list() 的职责。
+        val store = InMemoryResumeStore()
+        // 模拟「同一文件被复制两次」：不同 taskId、同一对路径
+        store.save(entry("/a.bin", "/dst", offset = 100, updatedAt = 100).copy(taskId = "t1"))
+        store.save(entry("/a.bin", "/dst", offset = 500, updatedAt = 300).copy(taskId = "t2"))
+        val list = store.list()
+        assertEquals("同一对 (source,dest) 只能有一条", 1, list.size)
+        // 内存实现是「后写覆盖」（map[key] = entry），DAO 实现按 updatedAt DESC 取第一条 ——
+        // 两者都满足「一对只有一条」，具体保留哪条不是契约的一部分。
+        assertTrue("保留的应是有效记录", list.single().offset > 0)
+
+        // key 唯一性：这正是 ResumeScreen 的用法
+        val keys = list.map { "${it.source}→${it.dest}" }
+        assertEquals("LazyColumn key 必须唯一", keys.size, keys.toSet().size)
+    }
 }

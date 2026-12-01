@@ -37,11 +37,9 @@ class RateLimiter(private val bytesPerSecond: Long) {
             windowStartMs = nowMs
             windowBytes = 0L
         }
-        // 关键：先把「从上次记账到现在」这段时间产生的预算还掉。
+        // 唯一扣账途径：把「从上次记账到现在」流逝的时间换算成预算还掉。
         //
-        // 不还就会出两种错：
-        //  - 时间流逝不扣账 → windowBytes 单调增长，第二个窗口起永远「超预算」；
-        //  - 每次超预算就整窗口清零 → 每窗口睡一次却能传两窗口的量（实际速率约 2 倍）。
+        // 不还就会出错：windowBytes 单调增长，第二个窗口起永远「超预算」。
         // 这里按毫秒线性还账：`elapsed * bps / 1000`，最多还到 0（不产生负余额）。
         val elapsed = (nowMs - windowStartMs).coerceAtLeast(0L)
         if (elapsed > 0L) {
@@ -54,10 +52,7 @@ class RateLimiter(private val bytesPerSecond: Long) {
         // 超出的字节按速率折算成需要等待的时间；上限 1 秒（一次最多睡一个窗口，
         // 防止「暂停很久后恢复」时算出几十秒的睡眠）。
         val over = windowBytes - bytesPerSecond
-        val waitMs = ((over * 1000L + bytesPerSecond - 1) / bytesPerSecond).coerceIn(1L, 1000L)
-        // 只扣掉一个窗口的预算，保留欠账留到下一轮继续还（清零会让实际速率翻倍）。
-        windowBytes -= bytesPerSecond
-        return waitMs
+        return ((over * 1000L + bytesPerSecond - 1) / bytesPerSecond).coerceIn(1L, 1000L)
     }
 
     /** 新的一轮（重新入队 / 续传）重置窗口，避免上一轮的欠账把这一轮的开头卡住。 */

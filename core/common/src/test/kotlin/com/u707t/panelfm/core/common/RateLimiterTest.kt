@@ -123,6 +123,38 @@ class RateLimiterTest {
     }
 
     @Test
+    fun `真实链路下实测速率贴近设定值`() {
+        // 这条测试复刻 TransferTask 的真实调用方式：
+        //   - chunk = 256 KB（BUFFER_SIZE）
+        //   - chunk 之间有少量 IO 耗时（这里取 2ms，模拟本地/局域网）
+        //   - 超预算时 delay(waitMs)，时间推进
+        //
+        // 它抓的是「等待花掉的时间被重复还账」这类错误：
+        // 曾把 `windowBytes -= bps` 和「按流逝时间还账」叠加使用，
+        // 导致 sleep 被抵消，实测速率 2~20 倍（档位越大越离谱）。
+        val cases = listOf(256L * 1024, 1L * 1024 * 1024, 5L * 1024 * 1024, 20L * 1024 * 1024)
+        for (bps in cases) {
+            val chunk = 256L * 1024
+            val ioMs = 2L
+            val limiter = RateLimiter(bps)
+            var now = 0L
+            var totalBytes = 0L
+            repeat(1500) {
+                now += limiter.consume(chunk, nowMs = now)
+                now += ioMs
+                totalBytes += chunk
+            }
+            val effectiveBps = totalBytes * 1000.0 / now
+            val ratio = effectiveBps / bps
+            assertTrue(
+                "档位 ${bps / 1024}KB/s 实测 ${(effectiveBps / 1048576).toInt()}MB/s = ${"%.2f".format(ratio)}x，" +
+                    "应落在 0.9~1.1 倍（限速必须真的生效）",
+                ratio in 0.9..1.1,
+            )
+        }
+    }
+
+    @Test
     fun `零字节与负数不记账`() {
         val limiter = RateLimiter(bytesPerSecond = 1000)
         assertEquals(0L, limiter.consume(0, nowMs = 0))
