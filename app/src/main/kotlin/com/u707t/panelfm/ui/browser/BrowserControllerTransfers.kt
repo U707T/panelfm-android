@@ -56,6 +56,13 @@ import java.util.concurrent.atomic.AtomicLong
  * 整段串行在一个 Mutex 里：空间检查是异步的，不串行化会让连续两次操作倒序入队。
  */
 internal fun BrowserController.enqueueChecked(request: TransferRequest, clipboardRevision: Long? = null) {
+    // 「仅 Wi-Fi 下传输」（v2.7.0）：在**最前面**拦，连空间预检都不做 ——
+    // 移动数据下用户根本没打算传，做一次 stat / space 都是白费。
+    if (container.transferWifiOnly && !com.u707t.panelfm.LocalNetwork.isOnWifi(container.app)) {
+        clipboardRevision?.let(fileClipboard::releaseMove)
+        showStatus("已开启「仅 Wi-Fi 传输」：当前是移动数据，已取消（可在设置里关闭）")
+        return
+    }
     container.scope.launch {
         var accepted = false
         try {
@@ -174,6 +181,7 @@ internal fun BrowserController.transferRequest(
         conflict = conflict,
         verify = s.verifyMode,
         preserveModifiedTime = s.preserveModifiedTime,
+        rateLimitBytesPerSec = s.rateLimitBytesPerSec,
     )
 }
 

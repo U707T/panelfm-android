@@ -1,0 +1,259 @@
+# v2.7.0 变更记录与验证（2026-12-01）
+
+> 范围：`panelfm-fix`（`main`，v2.6.4 → v2.7.0）。
+> 本版主题：**把已经躺在代码里的半成品接上线** + 两个阅读器的纵深。
+> 生命周期：长期演进项目（版本号驱动 CI 发版，有回归测试与审计档案）。
+
+## 为什么是这八项
+
+上一轮（v2.6.4）的结论是：`docs/ROADMAP.md` §7 的 17 项留档项里**没有一项变成「已做」**，
+只有 4 项推进到「部分」。因此本版不引入新依赖、不新增产品面，只做两件事：
+
+1. **接线**：`task_record` / `tab_session` 两张表建好却零引用，`ResumeDao` 有全表却没有 `list()`，
+   引擎每 chunk 都有 `checkpoint()` 却没有限速 —— 这些都是「引擎侧已就绪、只差一层」的项；
+2. **补纵深**：PDF / EPUB 在 `ROADMAP` 批次四里挂了一个多月，且**不需要任何新依赖**
+   （`PdfRenderer` 是平台 API，EPUB 走现成的 WebView + 压缩包挂载）。
+
+包体约束是本版的硬前提：八项**零新增依赖**。唯一的体积变化是新增的 Kotlin 代码本身
+（项目 `isMinifyEnabled = false`，代码增量 1:1 进 dex）。
+
+## 逐项落地
+
+### 1. 任务持久化 + 冷启动恢复
+
+| 层 | 落点 | 说明 |
+|---|---|---|
+| 表结构 | `core/data/PanelDb.kt` | `DB_VERSION` 4 → 5；`task_record` 补 8 列（`task_id` / `sources` / `dest_dir` / `verify` / `conflict` / `ok_count` / `skipped_count` / `failed_count`）。老库走加法式 `ALTER TABLE`，重复列用 `runCatching` 吞掉（半途升级安全）。 |
+| DAO | `core/data/TaskRecordDao.kt`（新增） | `insert` 按 `task_id` 幂等（暂停/恢复十次只留一行）、`updateStatus` 只推进状态、`updateOutcome` 补终态摘要、`all(limit)` / `unfinished()` / `purgeFinishedBefore`。 |
+| 桥接 | `app/TaskRecordBridge.kt`（新增） | `TaskState` → 字符串是**纯函数**（`statusOf`），单测钉住「哪些状态算未完成」。全部写库 `runCatching` —— 持久化失败不能影响传输。 |
+| 注入 | `core/transfer/TransferEngine.kt` | 引擎**不依赖数据库**（`core:transfer` 的测试全是纯 JVM）。新增 `onTaskEnqueued` / `onTaskStateChanged` / `onTaskRemoved` 三个回调 + `startStateObserver()`；`enqueue` / `remove` / `clearFinished` / `watchAutoDismiss` 四个出口各调一次。 |
+| 冷启动 | `app/AppContainer.kt` | 30 天清理只清**终态**；`unfinished()` 非空时发一条状态提示。 |
+
+**刻意不存进度**：进度属于「这一刻正在传什么」，进程被杀后没有意义。能续跑的只有
+`.part` + `resume_entry`（两者独立，且断点按 `(source, dest)` 路径匹配）。
+
+**刻意不做「一键继续」**：重建 `TransferRequest` 需要源仍然存在、目标仍然可写；
+那条链路已有 `TasksScreen` 的「重试失败项」在管，再开一条只会多一个不一致的实现。
+冷启动只**提示**「有哪些没跑完、断点还在」。
+
+### 2. 标签页持久化
+
+`tab_session` 表按 `(pane, tab_index)` 整组覆盖（先删后插，同一事务）。
+活动标签下标单独存 DataStore（`active_tab_left` / `active_tab_right`）—— 只切个标签不必重写整组行。
+
+落盘时机刻意低频：切标签 / 开标签 / 关标签 / 导航后 / 退出（`persistPaths`）。
+**不跟滚动**：滚动位置由控制器内存里的 `ScrollMemory` 负责，退出时才取一次 `Entry.index` 写进 `scroll_index`。
+
+恢复时每个标签都要**确认目录可达**（与 `restoredTab` 同口径）：直接信任库里的 URI 会在
+网络存储没连上时把窗格卡在一个永远报错的目录上。全部不可达时返回 null，回落旧逻辑。
+
+### 3. 断点续传可见化
+
+`ResumeStore` 增加 `list()` / `clear(entry)`，**默认实现**返回空表 / 转发 `clearFor` ——
+这样既有的测试桩不必改（接口默认方法是 Kotlin 的正式能力，不是 hack）。
+`ResumeDao.list()` 跳过坏行（URI 解析失败 / 半截记录），与 `findFor` 同口径。
+
+新增 `app/ui/tasks/ResumeScreen.kt`：源文件名 / 已传与总大小 / 目标目录 / 上次时间 / 单条删除 / 清空。
+页面明确写「删记录不会删半截文件」—— 这句话是必需的，否则用户会以为「清理」等于「删文件」。
+
+### 4. 限速
+
+`core/common/RateLimiter.kt`（新增）：**字节预算 + 1 秒窗口**，不是令牌桶。
+
+- 传输循环本来就在 256 KB chunk 粒度上跑，每 chunk 记一次账足够平滑；
+- 目标是「别把带宽占满」，不是「精确跑满 N MB/s」——精确控速要按毫秒切片，代价与收益不成比例；
+- 超预算时返回需要 sleep 的毫秒数（上限 1 秒），调用方 `delay` 后立刻 `checkpoint()`：
+  **sleep 是可中断挂起点，取消 / 暂停照常立即生效**。
+
+档位只给 5 个（`RateLimitPresets`）：自由输入既难填又容易被填成 1 B/s 把自己锁死；
+`sanitize()` 把未知值一律回落「不限速」。
+
+接在 `TransferTask.transferFile` 的 chunk 循环里；`TransferEngine.rateLimitBytesPerSec`
+在 `enqueue` 时补进 request（覆盖跨窗格 / 解压 / 目录对比 / 失败重试所有入队路径）。
+
+### 5. 仅 Wi-Fi
+
+拦在 `BrowserController.enqueueChecked` 的**最前面**：连空间预检都不做 ——
+移动数据下用户根本没打算传，做一次 `stat` / `space` 都是白费。
+用已有的 `LocalNetwork.isOnWifi`（缩略图功能已经在用同一个判定）。
+
+### 6. 传输完成通知
+
+`app/service/TransferDoneNotifier.kt`（新增）。旧实现的通知只服务前台服务：
+全部任务结束就 `stopForeground(STOP_FOREGROUND_REMOVE)` + `stopSelf()`，
+**通知连同结果一起消失**。这里在终态另发一条普通通知（不同 id，互不干扰），
+`describe()` 是纯函数（文案口径与任务页一致：「成功 x · 跳过 y · 失败 z」）。
+
+### 7. PDF 缩放 / 跳页 / 位置记忆 / 夜间反色
+
+**缩放的实现是「按新尺寸重新光栅化」**（`pdfRenderSize(width, height, zoom)`），
+不是渲染完再放大位图 —— 后者是插值拉伸，放大 3 倍就是糊的。
+
+#### 一处必须如实说明的限制
+
+整页渲染受**内存**约束：4M 像素 × 4 字节 = 16 MiB 是单张位图预算。一张 A4 页面在 1 倍时
+已经占 3.6M 像素，所以：
+
+- **小页面**（截图、单栏文档）能真正放大到高倍；
+- **A4 / Letter 整页**只能再涨约 5%（1600 → 1681 px 宽），之后被像素预算卡住。
+
+想要「整页 3 倍清晰」必须改成**按视口裁剪渲染**（只画可见区域 + 每页偏移量），
+那是另一套滚动容器实现，不在本版范围内。
+
+写这段的过程中测试抓到一个**真实的回归**：第一版公式把 `zoom` 也乘进面积上限
+（`4_000_000 / (w*h*z*z)`），结果 **2 倍反而比 1 倍更小** —— 越放大越糊。
+现在的公式把「目标线性倍率」与「内存上限」分开算，保证**放大只会变大或持平**，
+测试钉住的正是这条不变量（`PdfRenderSizeTest`）。
+
+其余：跳页（顶栏 → 输入页码，只接受 1..pageCount）、位置记忆（按 URI 存「页 + 百分比」，
+滚动停下 600ms 后写一次，不是每帧写库）、夜间反色（**做在位图上**而不是绘制期滤镜 ——
+滤镜只是显示时变色，截图 / 读屏拿到的还是白的）。
+
+### 8. EPUB 排版 / 进度记忆
+
+**JS 是关闭的**（书本内容不可信），所以排版只能靠**响应 HTML 时往 `<head>` 插一段
+`!important` 的 CSS**（`epubStyleCss` + `injectStyle`，两个都是纯函数，8 例单测）。
+只给 `text/html` 注入 —— 往 CSS / XML / SVG 里插 `<style>` 会破坏其语法。
+
+章内进度：JS 关闭时拿不到 scroll 事件，只能 500ms 轮询 `scrollY / (contentHeight*scale - height)`。
+这是本版唯一「用轮询换能力」的地方，已写在代码注释里。
+
+改排版 = 重建 WebView（`key(index, style)`）而不是 `reload()`：reload 会复用同一个 client，
+注入的还是旧 CSS。
+
+## 修复
+
+**⋮ 菜单切「显示隐藏文件」重启即失效**（`BrowserControllerSelect.toggleHidden`）：
+旧实现只改 `pane.showHidden`，而启动时 `BrowserController` 用 `settings.showHidden` 覆盖两个窗格 ——
+于是切一次，重启就失效，设置页那一项还显示「关」。现在写设置 + 两个窗格一起切（同源）。
+
+## 验证（诚实边界）
+
+**实际执行的**
+
+| 项目 | 结果 |
+|---|---|
+| `.panelfm-tools/run-v27-tests.ps1`（新增） | **28 例通过**（`RateLimiterTest` 7 + `PdfRenderSizeTest` 7 + `ResumeStoreListTest` 7 + `TransferPersistenceKeyTest` 6，JUnit 4.13.2） |
+| `.panelfm-tools/run-pure-jvm-tests.ps1` | **15 例通过**（原有 HTTP / 路由回归，未被本次改动破坏） |
+| `.panelfm-tools/run-ui-pure.ps1` | **6 例通过**（原有 UI 纯逻辑回归） |
+| `.panelfm-tools/check-changed-kotlin-syntax.ps1` | **34 个改动/新增 Kotlin 文件，PSI 语法错误 0** |
+
+隔离环境：Temurin JDK 21.0.13.1+2 + Kotlin CLI 2.4.10，JVM target 17，从不导出 `JAVA_HOME`/`PATH`。
+
+**新增测试但本机未执行**（需要 Android 运行时）
+
+- `TaskRecordBridgeTest`（4 例，app）—— 纯逻辑，但 `app` 模块的测试编译需要 AGP；
+- `TaskRecordCodecTest`（6 例，core:data）—— `core:data` 依赖 DataStore/SQLite，纯 JVM 跑不起来；
+- `EpubStyleCssTest`（8 例，app）—— 同上。
+
+这三组会随 CI 的 `:app:testDebugUnitTest` / 全仓 `testDebugUnitTest` 执行。
+
+**未执行**
+
+- `./gradlew testDebugUnitTest`、`:app:compileDebugKotlin`、`assembleDebug` / `assembleRelease`、
+  三 ABI 打包、16 KB 页大小校验、`:app:lintDebug` —— 本机无 Android SDK，
+  Gradle 9.7 wrapper 分发不可用（只有 `.lck` 与半截 `.part`）。
+- **真机验证全部未做**，见下节。
+
+## 真机验证清单（本版必须逐条勾）
+
+- [ ] **任务持久化**：传大文件时强杀进程 → 重开应用，应提示「上次有未完成的任务：…」；
+      任务页历史里那条记录状态正确。
+- [ ] **冷启动提示不误报**：正常传完并清空任务后再重启，**不应**出现提示。
+- [ ] **标签页**：左窗格开 3 个标签（本地 / SFTP / 压缩包）→ 切到第 2 个 → 杀进程 →
+      重开应还原 3 个标签且停在第 2 个；关掉设置里「恢复上次的标签页」后应回到单标签。
+- [ ] **标签页降级**：断开网络后重启（SFTP 标签不可达）→ 应跳过该标签而不是卡在报错目录。
+- [ ] **断点续传页**：取消一个大文件的复制 → 进「断点续传」，应看到该文件与进度；
+      删除记录后重新复制应从头开始（而不是接着传）。
+- [ ] **限速**：设 256 KB/s 传一个 100 MB 文件，观测速度应明显低于不限速；中途取消应**立即**响应。
+- [ ] **仅 Wi-Fi**：关 Wi-Fi 用移动数据发起复制 → 应被拦下并提示，任务列表里不应出现任务。
+- [ ] **完成通知**：切到桌面发起传输 → 传完通知栏应留一条结果；失败任务的通知应是失败文案；
+      点通知应回到应用。
+- [ ] **PDF 缩放**：打开一份 A4 扫描件，放大到 4 倍 —— 应看到**文字边缘仍然清晰**
+      （重新光栅化）而不是模糊；顶栏副标题应显示当前倍率。
+- [ ] **PDF 跳页**：输入 50 跳转，应落在第 50 页；输入 0 / 999 时「跳转」按钮应禁用。
+- [ ] **PDF 位置记忆**：翻到第 30 页 → 返回 → 重新打开，应回到第 30 页。
+- [ ] **PDF 夜间**：开启夜间反色后截图，截图里也应是反色（证明做在位图上）。
+- [ ] **EPUB 排版**：改字号 / 行距 / 主题各一次，正文应立即变化（可能需要一帧重载）。
+- [ ] **EPUB 进度**：读到第 5 章中间 → 返回 → 重开应回到第 5 章且百分比接近。
+- [ ] **GBK 电子书**：打开一本 GBK 编码的 EPUB，中文不应乱码（原有能力，回归确认）。
+- [ ] **隐藏文件持久化**：⋮ → 隐藏文件 → 显示隐藏文件 → 杀进程重开，设置应保持；
+      设置页「显示隐藏文件」开关应同步为开。
+
+## 审计（2026-12-01，第二轮）：自查 + 独立复核
+
+本版落地后立刻做了一轮**针对性审计**（重点：持久化写入频率、限速作用域、异步状态竞态、
+UI 结构、回调时序）。**抓到 4 个真实缺陷，全部已修**，其中两个会让功能形同虚设。
+
+### 🔴 1. 状态观察器在进度更新时反复写库
+
+- 位置：`core/transfer/TransferEngine.startStateObserver()`
+- 问题：`taskEvents` 在**进度更新时也会发射**（`Running` 是 data class，每 200ms 换一个值）。
+  第一版直接把每个事件转给 `onTaskStateChanged` → 传输大文件期间每秒对**全部任务各写一次 SQLite**，
+  写的还是同一行同样的 `status`。纯浪费，还会跟传输抢 IO。
+- 修法：新增 `persistenceKeyOf(state)`（`core/transfer/TaskPersistence.kt`，**纯函数单独成文件**
+  以便隔离单测），按「状态种类 + 终态摘要」去重，**进度字段刻意不参与**。
+  任务移除后从去重表里回收，避免长时间运行无限增长。
+- 回归：`TransferPersistenceKeyTest` 6 例（同一任务两次进度更新键相同 / 状态种类变化键变化 /
+  终态摘要参与去重 / 失败原因参与去重 / Cancelling 与 Running 同键）。
+
+### 🔴 2. 限速器是「每文件」而不是「每任务」
+
+- 位置：`core/transfer/TransferTask.transferFile`
+- 问题：`RateLimiter` 在 `transferFile` 里 `new` —— 那是**每文件**的作用域。
+  复制 100 个小文件时每个文件都从满预算重新开始，实际速率是设定值的 100 倍，**限速形同虚设**。
+  讽刺的是注释当时就写着「每个任务一个实例」。
+- 修法：提升为 `TransferTask.rateLimiter` 字段（任务级，跨文件共享预算）。
+
+### 🔴 3. 阅读位置恢复会被异步到达顺序吃掉
+
+- 位置：`ui/preview/PdfScreen.kt`、`ui/preview/EpubScreen.kt`
+- 问题：`restored`（来自 DataStore）与 `pages` / `book`（来自渲染器 / 解析）是两个**独立异步源**，
+  到达顺序不确定。第一版在 `pages` 先到时就把 `restoredOnce` 置位，随后到达的位置被**静默丢弃** ——
+  表现为「位置记忆时灵时不灵」。
+- 修法：改 `restoreApplied`，只在**真的拿到非空位置并跳成功后**才置位；位置未到时等下一次发射。
+  同时「进度落盘」的 LaunchedEffect 在恢复完成前**不写**，否则初始的 (0,0) 会把记忆覆盖成第 1 页。
+
+### 🟡 4. 设置页出现两个「浏览」分组
+
+- 位置：`ui/settings/SettingsScreen.kt`
+- 问题：新增「恢复上次的标签页」时另起了一个 `SettingsGroup("浏览")`，与已有的重名。
+- 修法：并入已有分组（放在「列表副标题」之后）。
+
+### 🟡 5. 自动收场会删掉持久化记录（设计缺陷）
+
+- 位置：`core/transfer/TransferEngine.watchAutoDismiss` + `app/TaskRecordBridge.onRemoved`
+- 问题：引擎的「移除」有两条路 —— 用户主动移除、以及**完成/取消后 8 秒自动收场**。
+  第一版两者都调 `onRemoved` → 删行。后果：
+  ① 终态摘要（成功几项 / 失败几项 / 用时）8 秒后就没了，历史与排障都靠它；
+  ② 更关键的是**非终态**：任务跑到一半进程被杀，行状态停在 RUNNING，冷启动靠它提示「有未完成」——
+  如果这条行被删，现场就没了。
+- 修法：拆成两个回调 —— `onTaskRemoved`（自动收场/移除：**保留行**，非终态改写成 CANCELLED）
+  与 `onTaskCleared`（用户「清空任务列表」：才真删）。
+
+### 复核通过、未发现问题的点
+
+- **数据库迁移**：`onCreate` 的 `task_record` 全量列与 `onUpgrade` 的 `ALTER TABLE` 列表**逐列一致**；
+  新装库走 onCreate、v4→v5 走加法迁移、重复列用 `runCatching` 吞掉（半途升级安全）。
+- **回调时序**：`onTaskEnqueued` 在 `_tasks.update` **之前**调用 —— 否则列表一进去
+  `taskEvents` 立刻发射，状态观察器可能先跑到 `onTaskStateChanged`，那时行还不存在，
+  UPDATE 静默命中 0 行，随后才 INSERT 一条 `QUEUED` 僵尸记录。
+- **接口默认方法**：`ResumeStore.list()` / `clear()` 的默认实现与 `ResumeDao` / `InMemoryResumeStore`
+  的覆盖语义一致，既有测试桩不受影响。
+
+## 已知限制（记录在案，不修）
+
+1. **PDF 整页高倍受内存预算约束**（见上）：A4 页面放大空间很小。修法要按视口裁剪渲染。
+2. **EPUB 章内进度靠轮询**：500ms 一次，JS 关闭前提下的唯一办法。切到后台时协程随组合停止，不会空转。
+3. **任务记录不存进度**：冷启动只能提示「有未完成」，不能显示「传到 63%」。
+4. **`tab_session` 不存滚动位置以外的每标签状态**：过滤条件 / 搜索关键字不带过去
+   （与现有「切标签即清过滤」的语义一致，刻意不存）。
+5. **限速是每任务各自限速**，不是全局共享带宽：全局共享需要跨任务共享令牌桶，
+   并发复杂度远高于收益。
+
+## 覆盖缺口（下批建议）
+
+- `core/data` 的 `PrefsStore` 迁移与并发写（本轮新增 8 个键，但迁移路径未逐行复核）；
+- 网络 VFS 的写路径与取消（`webdav` / `ftp` / `sftp` / `smb` / `s3`）—— 与 v2.6.4 的结论相同；
+- `ui/settings` 设置项生效链（本轮新增 6 项，生效点在 `AppContainer` 的 settings 收集器里）；
+- `core/apk` 的 AXML 补丁细节。

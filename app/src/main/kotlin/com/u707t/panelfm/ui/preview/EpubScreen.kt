@@ -6,8 +6,10 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -21,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.TextEncodings
+import com.u707t.panelfm.core.data.PrefsStore
 import com.u707t.panelfm.core.ui.ErrorState
 import com.u707t.panelfm.core.ui.LoadingState
 import com.u707t.panelfm.core.ui.MtIcon
@@ -42,23 +46,88 @@ import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.archive.ArchiveVfs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 
 /**
- * EPUB 只读阅读器（EPUB2 / EPUB3 基础版）：
- *  - 复用压缩包挂载（`.epub` 就是 zip）：`META-INF/container.xml` → OPF → spine（见 [EpubParser]）；
- *  - 页面由 WebView 渲染，**关掉 JS**（书本内容不可信，脚本不执行）；外链全部拦下、不联网；
- *  - 文本类资源（xhtml/css/xml/svg）先按 [TextEncodings] 识别编码再转 UTF-8 —— 中文 GBK 的电子书不乱码；
- *  - 目录（NCX / EPUB3 nav）给标题；上一章 / 下一章 / 目录三个入口。
+ * EPUB 只读阅读器（EPUB2 / EPUB3 基础版）。
  *
- * 不做：DRM、书签进度、字体设置（先保证能读）。
+ * v2.7.0 补齐三件（旧实现「先保证能读」，明确不做排版与进度）：
+ *  - **排版**：字号 4 档 / 行距 3 档 / 主题 3 套（纸白 / 护眼 / 夜间）。
+ *    实现是**在响应 HTML 时往 `<head>` 插一段 `!important` 的 CSS**，不修改书内文件、
+ *    也不依赖 JS（JS 是关的，见下）；
+ *  - **进度记忆**：离开时记下「第几章 + 章内百分比」，下次打开回到原地（按文件 URI 记）；
+ *  - **章内进度**：底栏与副标题显示当前章百分比，滚动时按 500ms 轮询更新
+ *    （JS 关闭时拿不到 scroll 事件，只能轮询 `scrollY / contentHeight`）。
+ *
+ * 安全边界不变：复用压缩包挂载（`.epub` 就是 zip）、**关掉 JS**（书本内容不可信）、
+ * 外链全部拦下、文本类资源先按 [TextEncodings] 识别编码再转 UTF-8（中文 GBK 不乱码）。
  */
 private const val EPUB_HOST = "epub.panelfm"
 private const val EPUB_BASE_URL = "https://epub.panelfm/"
 private const val EPUB_MAX_ENTRY_BYTES = 8L * 1024 * 1024
+
+/** 字号档 → CSS 百分比（基准 100% = 书的原字号）。 */
+private val EPUB_FONT_SCALE = listOf("85%", "100%", "120%", "145%")
+
+/** 行距档 → CSS line-height。 */
+private val EPUB_LINE_HEIGHT = listOf("1.35", "1.65", "2.0")
+
+/** 阅读主题 → (背景色, 前景色)。 */
+private fun epubColors(theme: String): Pair<String, String> = when (theme) {
+    "sepia" -> "#F4ECD8" to "#5B4636"
+    "night" -> "#101010" to "#C8C8C8"
+    else -> "#FFFFFF" to "#1A1A1A"
+}
+
+/**
+ * 生成注入用的 CSS（纯函数，单测在 `EpubStyleCssTest`）。
+ *
+ * 全部带 `!important`：书的自带样式（尤其固定字号 / 固定背景）必须被盖掉，
+ * 否则「调了字号没反应」在带内联样式的书上必然复现。
+ */
+internal fun epubStyleCss(style: PrefsStore.EpubStyle): String {
+    val (bg, fg) = epubColors(style.theme)
+    val font = EPUB_FONT_SCALE[style.fontScale.coerceIn(0, EPUB_FONT_SCALE.lastIndex)]
+    val line = EPUB_LINE_HEIGHT[style.lineHeight.coerceIn(0, EPUB_LINE_HEIGHT.lastIndex)]
+    return """
+        html, body {
+          background: $bg !important;
+          color: $fg !important;
+        }
+        body, p, div, span, li, td, th {
+          font-size: $font !important;
+          line-height: $line !important;
+          color: $fg !important;
+        }
+        a { color: ${if (style.theme == "night") "#7FB2E5" else "#1A5FB4"} !important; }
+        img, svg { max-width: 100% !important; height: auto !important; }
+        * { -webkit-text-size-adjust: none !important; }
+    """.trimIndent()
+}
+
+/**
+ * 把一段 CSS 插进 HTML 的 `<head>`（没有 head 就补一个）。
+ *
+ * 为什么用字符串处理而不是 DOM 解析：WebView 拿到的就是字节流，插一段 `<style>` 是
+ * 最小改动；用正则去匹配 `<head>` 已经足够（EPUB 的 xhtml 结构规范），
+ * 匹配不到时退化为「在文档最前面插一个完整 style + head」—— 浏览器容错会自己修正。
+ */
+internal fun injectStyle(html: String, css: String): String {
+    val styleTag = "<style>$css</style>"
+    val headMatch = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)
+    return if (headMatch != null) {
+        val at = headMatch.range.last + 1
+        html.substring(0, at) + styleTag + html.substring(at)
+    } else {
+        // 没有 head：在 <html> 之后补一个，或者在文档最前面插
+        val htmlMatch = Regex("<html[^>]*>", RegexOption.IGNORE_CASE).find(html)
+        val at = htmlMatch?.range?.last?.plus(1) ?: 0
+        html.substring(0, at) + "<head>$styleTag</head>" + html.substring(at)
+    }
+}
 
 @Composable
 fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) {
@@ -68,6 +137,20 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
     var book by remember(item.uri) { mutableStateOf<EpubBook?>(null) }
     var index by remember(item.uri) { mutableIntStateOf(0) }
     var tocOpen by remember(item.uri) { mutableStateOf(false) }
+    var style by remember(item.uri) { mutableStateOf(PrefsStore.EpubStyle()) }
+    var chapterProgress by remember(item.uri) { mutableFloatStateOf(0f) }
+    var restored by remember(item.uri) { mutableStateOf<PrefsStore.ReadingPosition?>(null) }
+    // 用户是否已手动改过排版：设置读回来是异步的，读回前用户改了字号不能被旧值覆盖。
+    var userAdjusted by remember(item.uri) { mutableStateOf(false) }
+
+    // 读回排版偏好与上次位置（两件都是持久化的）
+    LaunchedEffect(item.uri) {
+        runCatching {
+            val saved = container.prefs.epubStyle()
+            if (!userAdjusted) style = saved
+            restored = container.prefs.readingPosition(item.uri.toString())
+        }
+    }
 
     LaunchedEffect(item.uri) {
         try {
@@ -94,19 +177,51 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
         }
     }
 
+    // 位置恢复：等**书解析完与记忆位置都到齐**后跳一次。
+    //
+    // ⚠️ 两个值来自独立的异步源（book 来自解析压缩包，restored 来自 DataStore），
+    // 到达顺序不确定。旧写法在 book 先到时就把 `restoredOnce` 置位，随后到达的位置被丢弃 ——
+    // 表现为「进度记忆时灵时不灵」。现在只在真的拿到位置并应用后才置位。
+    var restoreApplied by remember(item.uri) { mutableStateOf(false) }
+    LaunchedEffect(book, restored) {
+        val parsed = book ?: return@LaunchedEffect
+        if (restoreApplied) return@LaunchedEffect
+        val position = restored ?: return@LaunchedEffect   // 位置还没到：等下一次发射
+        restoreApplied = true
+        if (position.index in parsed.chapters.indices) {
+            index = position.index
+            chapterProgress = position.fraction
+        }
+    }
+
+    // 进度落盘：章变化 / 章内滚动停下时写一次（按 URI 记，一本书一条）。
+    // 恢复完成前不写：否则初始的「第 1 章 0%」会把刚读到的记忆覆盖掉。
+    LaunchedEffect(index, chapterProgress, book, restoreApplied) {
+        if (book == null) return@LaunchedEffect
+        if (restored != null && !restoreApplied) return@LaunchedEffect
+        delay(800)
+        container.prefs.saveReadingPosition(item.uri.toString(), index, chapterProgress)
+    }
+
     val current = book?.chapters?.getOrNull(index)
 
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
         MtScreenTopBar(
             title = book?.title ?: item.name,
-            subtitle = book?.let { "第 ${index + 1}/${it.chapters.size} 章 · 只读" } ?: "EPUB · 只读",
+            subtitle = book?.let {
+                buildString {
+                    append("第 ${index + 1}/${it.chapters.size} 章")
+                    if (chapterProgress > 0.02f) append(" · ${(chapterProgress * 100).toInt()}%")
+                    append(" · 只读")
+                }
+            } ?: "EPUB · 只读",
             onBack = onBack,
             actions = {
                 if (book != null) {
                     MtIconButton(
                         icon = MtIcon.CHEVRON_L,
                         contentDescription = "上一章",
-                        onClick = { if (index > 0) index-- },
+                        onClick = { if (index > 0) { index--; chapterProgress = 0f } },
                     )
                     MtIconButton(
                         icon = MtIcon.MENU,
@@ -116,7 +231,9 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
                     MtIconButton(
                         icon = MtIcon.CHEVRON_R,
                         contentDescription = "下一章",
-                        onClick = { if (index < (book!!.chapters.size - 1)) index++ },
+                        onClick = {
+                            if (index < (book!!.chapters.size - 1)) { index++; chapterProgress = 0f }
+                        },
                     )
                 }
             },
@@ -125,12 +242,26 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
             error != null -> ErrorState(error!!)
             book == null || archive == null -> LoadingState("正在解析 EPUB…")
             pageError != null -> ErrorState(pageError!!)
-            current != null -> key(index) {
-                EpubWebView(
-                    archive = archive!!,
-                    host = item.uri,
-                    chapter = current,
-                    onPageError = { pageError = it },
+            current != null -> {
+                // key 带上 style：改排版 = 重建 WebView 并重新注入 CSS。
+                // 不用 reload()：reload 会复用同一个 client，注入的 CSS 还是旧的。
+                key(index, style) {
+                    EpubWebView(
+                        archive = archive!!,
+                        host = item.uri,
+                        chapter = current,
+                        style = style,
+                        onPageError = { pageError = it },
+                        onProgress = { chapterProgress = it },
+                    )
+                }
+                EpubBottomBar(
+                    style = style,
+                    onStyleChange = { next ->
+                        style = next
+                        userAdjusted = true
+                        container.scope.launch { container.prefs.setEpubStyle(next) }
+                    },
                 )
             }
         }
@@ -155,6 +286,7 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
                                 .fillMaxWidth()
                                 .clickable {
                                     index = i
+                                    chapterProgress = 0f
                                     tocOpen = false
                                 }
                                 .padding(vertical = 10.dp, horizontal = 4.dp),
@@ -167,14 +299,67 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
     }
 }
 
+/**
+ * 排版底栏（v2.7.0）：字号 / 行距 / 主题三组「点一下切下一档」按钮。
+ *
+ * 三档的东西做成下拉是过度设计，而且阅读时视线不必离开正文去找菜单。
+ */
+@Composable
+private fun EpubBottomBar(
+    style: PrefsStore.EpubStyle,
+    onStyleChange: (PrefsStore.EpubStyle) -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+    ) {
+        TextButton(onClick = {
+            onStyleChange(style.copy(fontScale = (style.fontScale + 1) % EPUB_FONT_SCALE.size))
+        }) { Text("字号 ${style.fontScale + 1}/${EPUB_FONT_SCALE.size}") }
+        TextButton(onClick = {
+            onStyleChange(style.copy(lineHeight = (style.lineHeight + 1) % EPUB_LINE_HEIGHT.size))
+        }) { Text("行距 ${style.lineHeight + 1}/${EPUB_LINE_HEIGHT.size}") }
+        TextButton(onClick = {
+            val themes = PrefsStore.EPUB_THEMES
+            val next = themes[(themes.indexOf(style.theme).coerceAtLeast(0) + 1) % themes.size]
+            onStyleChange(style.copy(theme = next))
+        }) {
+            Text(
+                when (style.theme) {
+                    "sepia" -> "护眼"
+                    "night" -> "夜间"
+                    else -> "纸白"
+                },
+            )
+        }
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun EpubWebView(
     archive: ArchiveVfs,
     host: VfsUri,
     chapter: EpubChapter,
+    style: PrefsStore.EpubStyle,
     onPageError: (String) -> Unit,
+    onProgress: (Float) -> Unit,
 ) {
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    // 章内进度：JS 关闭时拿不到 scroll 事件，只能轮询 scrollY / 可滚动高度。
+    // 500ms 一次、只在 WebView 活着时跑；离屏（切章 / 返回）由 key 重建自动停掉。
+    LaunchedEffect(webViewRef) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        while (true) {
+            delay(500)
+            val range = (wv.contentHeight * wv.scale - wv.height).coerceAtLeast(1f)
+            onProgress((wv.scrollY / range).coerceIn(0f, 1f))
+        }
+    }
+
     AndroidView(
         factory = { ctx ->
             WebView(ctx).apply {
@@ -188,19 +373,29 @@ private fun EpubWebView(
                 settings.displayZoomControls = false
                 settings.useWideViewPort = true
                 settings.loadWithOverviewMode = true
-                webViewClient = EpubWebViewClient(archive, host, onPageError)
+                webViewClient = EpubWebViewClient(archive, host, style, onPageError)
                 loadUrl(EPUB_BASE_URL + android.net.Uri.encode(chapter.path, "/"))
+                webViewRef = this
             }
         },
-        onRelease = { webView -> runCatching { webView.destroy() } },
+        onRelease = { webView ->
+            webViewRef = null
+            runCatching { webView.destroy() }
+        },
         modifier = Modifier.fillMaxSize(),
     )
 }
 
-/** 只服务一本书：把 `https://epub.panelfm/<压缩包内路径>` 映射到挂载好的 [ArchiveVfs]，其余 404。 */
+/**
+ * 只服务一本书：把 `https://epub.panelfm/<压缩包内路径>` 映射到挂载好的 [ArchiveVfs]，其余 404。
+ *
+ * v2.7.0：HTML 响应会注入 [epubStyleCss]（字号 / 行距 / 主题），
+ * 这是 JS 关闭前提下唯一能改排版的位置。
+ */
 private class EpubWebViewClient(
     private val archive: ArchiveVfs,
     private val host: VfsUri,
+    private val style: PrefsStore.EpubStyle,
     private val onPageError: (String) -> Unit,
 ) : WebViewClient() {
 
@@ -218,7 +413,10 @@ private class EpubWebViewClient(
             val textLike = mime.startsWith("text/") || mime == "application/xml" || mime == "image/svg+xml"
             val body = if (textLike) {
                 // 编码识别 → 统一 UTF-8（中文 GBK 电子书不乱码）；页面里没有 JS，转码只做一次
-                TextEncodings.decode(bytes).text.toByteArray(Charsets.UTF_8)
+                var text = TextEncodings.decode(bytes).text
+                // 只给 HTML 注入排版 CSS（CSS / XML / SVG 注入会破坏其语法）
+                if (mime == "text/html") text = injectStyle(text, epubStyleCss(style))
+                text.toByteArray(Charsets.UTF_8)
             } else {
                 bytes
             }

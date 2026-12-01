@@ -143,21 +143,43 @@ class BrowserController(internal val container: AppContainer) {
             }
             val leftTab = restoredTab(if (settings.startAtHome) settings.homePath else lastLeft)
             val rightTab = if (settings.startAtHome) leftTab else restoredTab(lastRight)
+            // 标签页持久化（v2.7.0）：库里有多标签就整组恢复；没有 / 不可达时回落单标签。
+            // 顺序上先试多标签：它比「只恢复当前路径」信息更全，且失败时回落是无损的。
+            val leftTabs = if (settings.startAtHome) null else restoreTabs(PaneSide.LEFT)
+            val rightTabs = if (settings.startAtHome) null else restoreTabs(PaneSide.RIGHT)
+            // 活动标签下标单独存（DataStore）：标签列表在 tab_session 表，两边分开存是为了
+            // 「只切了个标签」不必重写整组行。
+            val (savedActiveLeft, savedActiveRight) = if (settings.startAtHome) 0 to 0
+            else container.prefs.activeTabs()
             update { state ->
-                state.copy(
-                    left = state.left.restoreStartupTab(leftTab),
-                    right = state.right.restoreStartupTab(rightTab),
-                )
+                val left = if (leftTabs != null && !state.left.hasNavigated) {
+                    state.left.copy(
+                        tabs = leftTabs,
+                        activeTab = savedActiveLeft.coerceIn(0, leftTabs.lastIndex),
+                    )
+                } else {
+                    state.left.restoreStartupTab(leftTab)
+                }
+                val right = if (rightTabs != null && !state.right.hasNavigated) {
+                    state.right.copy(
+                        tabs = rightTabs,
+                        activeTab = savedActiveRight.coerceIn(0, rightTabs.lastIndex),
+                    )
+                } else {
+                    state.right.restoreStartupTab(rightTab)
+                }
+                state.copy(left = left, right = right)
             }
             startupFallbacks = (lastLeft.takeIf { leftTab == null } to lastRight.takeIf { rightTab == null })
-            if (leftTab != null && !pane(PaneSide.LEFT).hasNavigated) load(PaneSide.LEFT)
-            if (rightTab != null && !pane(PaneSide.RIGHT).hasNavigated) load(PaneSide.RIGHT)
+            // 恢复出来的活动标签也要真的加载（否则窗格停在「空列表」上）
+            if (!pane(PaneSide.LEFT).hasNavigated && (leftTabs != null || leftTab != null)) load(PaneSide.LEFT)
+            if (!pane(PaneSide.RIGHT).hasNavigated && (rightTabs != null || rightTab != null)) load(PaneSide.RIGHT)
             schedulePersistPaths()
         }
     }
 
     /** 确认目录实际存在；仅找到 VFS 对象不能证明目录可访问。 */
-    private suspend fun restoredTab(raw: String?): PaneTab? {
+    internal suspend fun restoredTab(raw: String?): PaneTab? {
         if (raw == null) return null
         return try {
             val uri = restoreReachableUri(VfsUri.parse(raw))
@@ -173,7 +195,7 @@ class BrowserController(internal val container: AppContainer) {
         }
     }
 
-    private suspend fun restoreReachableUri(uri: VfsUri): VfsUri = when (uri.scheme) {
+    internal suspend fun restoreReachableUri(uri: VfsUri): VfsUri = when (uri.scheme) {
         "local" -> uri
         "archive" -> {
             val encoded = ArchiveVfs.parseEncodedHost(uri.path) ?: error("压缩包路径缺少宿主")
@@ -199,6 +221,10 @@ class BrowserController(internal val container: AppContainer) {
                     state.left.pathToPersist(fallback.first),
                     state.right.pathToPersist(fallback.second),
                 )
+                // 标签页与活动下标一起落（v2.7.0）：退出是「最后一个能保证写到的时机」。
+                container.prefs.saveActiveTabs(state.left.activeTab, state.right.activeTab)
+                persistTabs(PaneSide.LEFT)
+                persistTabs(PaneSide.RIGHT)
             }
         }
     }

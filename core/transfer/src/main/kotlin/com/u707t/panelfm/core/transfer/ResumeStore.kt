@@ -36,6 +36,18 @@ interface ResumeStore {
 
     /** 清理早于 [before] 的过期记录（防止取消/失败留下的记录无限累积） */
     suspend fun purgeStale(before: Long)
+
+    /**
+     * 列出全部断点记录，最近更新的在前（v2.7.0「断点续传可见化」）。
+     *
+     * 为什么必须给用户看得见：`.part` 与断点记录都是「取消 / 失败 / 进程被杀」留下的，
+     * 过去它们只存在于数据库里 —— 用户既不知道有半截文件占着空间，也没有任何入口清掉，
+     * 只能等 7 天的 `purgeStale` 自动过期。默认实现返回空表，便于测试桩只实现必需的方法。
+     */
+    suspend fun list(): List<ResumeEntry> = emptyList()
+
+    /** 删除一条断点记录（用户在「断点续传」页手动清理）。 */
+    suspend fun clear(entry: ResumeEntry) = clearFor(entry.source, entry.dest)
 }
 
 class InMemoryResumeStore : ResumeStore {
@@ -57,4 +69,8 @@ class InMemoryResumeStore : ResumeStore {
     override suspend fun purgeStale(before: Long) {
         map.values.removeAll { it.updatedAt < before }
     }
+
+    override suspend fun list(): List<ResumeEntry> = map.values.sortedByDescending { it.updatedAt }
+
+    override suspend fun clear(entry: ResumeEntry) = clearFor(entry.source, entry.dest)
 }

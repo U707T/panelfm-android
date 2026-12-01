@@ -375,8 +375,20 @@ fun BrowserController.folderSortRules(): Map<String, String> = container.setting
 
 fun BrowserController.clearFolderSorts() = container.scope.launch { container.prefs.clearFolderSorts() }
 
+/**
+ * 切换「显示隐藏文件」（⋮ →「隐藏文件」子菜单 / 设置页开关）。
+ *
+ * ⚠️ 必须同时写设置（v2.7.0 修）：旧实现只改 `pane.showHidden`，而启动时
+ * [BrowserController] 会用 `settings.showHidden` 覆盖两个窗格 —— 于是从 ⋮ 菜单
+ * 切一次「显示隐藏文件」，**重启就失效**，且设置页那一项还显示「关」。
+ * 现在两边同源：写设置后由 settings 收集器统一落到两个窗格。
+ */
 fun BrowserController.toggleHidden(side: PaneSide) {
-    updatePane(side) { it.copy(showHidden = !it.showHidden) }
+    val next = !pane(side).showHidden
+    updatePane(side) { it.copy(showHidden = next) }
+    // 另一窗格跟着走：MT 的「显示隐藏文件」是全局观感，不是每窗格独立开关
+    updatePane(side.other) { it.copy(showHidden = next) }
+    container.scope.launch { container.prefs.setShowHidden(next) }
     load(side)
 }
 

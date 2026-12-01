@@ -18,6 +18,7 @@ import com.u707t.panelfm.core.model.ConnectionConfig
 import com.u707t.panelfm.core.transfer.FileOperationPlanner
 import com.u707t.panelfm.core.transfer.TransferEngine
 import com.u707t.panelfm.core.transfer.isActive
+import com.u707t.panelfm.core.transfer.isFinished
 import com.u707t.panelfm.core.vfs.VfsEnv
 import com.u707t.panelfm.core.vfs.VfsRegistry
 import com.u707t.panelfm.core.vfs.copyTo
@@ -102,6 +103,8 @@ class AppContainer(val app: Application) {
     val connectionDao = ConnectionDao(db)
     val bookmarkDao = BookmarkDao(db)
     val resumeDao = ResumeDao(db)
+    val taskRecordDao = com.u707t.panelfm.core.data.TaskRecordDao(db)
+    val tabSessionDao = com.u707t.panelfm.core.data.TabSessionDao(db)
     val secretStore = SecretStore(db)
     val previewPrefDao = PreviewPrefDao(db)
     val hostKeyDao = HostKeyDao(db)
@@ -118,6 +121,19 @@ class AppContainer(val app: Application) {
      * 外部入口先等这个信号（有超时兜底，不让用户干等）。
      */
     val settingsReady = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+    /**
+     * 「仅 Wi-Fi 下传输」（v2.7.0）：入队前由 [BrowserController.enqueueChecked] 检查。
+     *
+     * 放在容器上而不是每次读 settings：入队是高频路径，且 `_settings` 已经在
+     * settings 收集器里同步维护（见 init），读一个 volatile 比读 StateFlow 便宜。
+     */
+    @Volatile
+    var transferWifiOnly: Boolean = false
+
+    /** 传输完成后是否发系统通知（v2.7.0）。 */
+    @Volatile
+    var notifyOnTransferDone: Boolean = true
 
     private val _connections = MutableStateFlow<List<ConnectionConfig>>(emptyList())
     val connections: StateFlow<List<ConnectionConfig>> = _connections
@@ -169,6 +185,9 @@ class AppContainer(val app: Application) {
         scope = scope,
     )
 
+    /** 任务持久化桥（v2.7.0）：引擎状态 → `task_record` 表。 */
+    val taskRecords = TaskRecordBridge(taskRecordDao)
+
     /**
      * 在 [parent] 下取一个不冲突的子目录名（MT 行为：同名自动加 (1)(2)…）。
      * 用于「解压到单独的文件夹」，避免直接覆盖已有目录。
@@ -214,6 +233,22 @@ class AppContainer(val app: Application) {
 
     init {
         ThumbCache.init(appDirs.thumbsDir)
+        // 任务持久化（v2.7.0）：引擎不依赖数据库，由这里注入三个回调。
+        // 回调内部全部 runCatching —— 写库失败绝不能影响传输本身。
+        engine.onTaskEnqueued = { task -> taskRecords.onEnqueued(task) }
+        engine.onTaskStateChanged = { task, state ->
+            taskRecords.onStateChanged(task, state)
+            // 终态发系统通知（v2.7.0）：后台传完 / 失败时用户可能已经切走，
+            // 通知栏是唯一能看到结果的地方。前台服务那条通知会被一并移除，
+            // 所以这里必须另发一条（见 TransferDoneNotifier 的 KDoc）。
+            if (state.isFinished && notifyOnTransferDone) {
+                com.u707t.panelfm.service.TransferDoneNotifier.notify(app, task.title, state)
+            }
+        }
+        engine.onTaskRemoved = { task -> taskRecords.onRemoved(task) }
+        // 「清空任务列表」才真删记录（自动收场不删，见 onRemoved 的 KDoc）
+        engine.onTaskCleared = { task -> taskRecords.onCleared(task) }
+        engine.startStateObserver()
         scope.launch {
             var concurrencyApplied = false
             prefs.settings.collect { s ->
@@ -229,6 +264,11 @@ class AppContainer(val app: Application) {
                     concurrencyApplied = true
                     engine.updateConcurrency(s.maxConcurrentTasks)
                 }
+                // 限速（v2.7.0）：与并发数同理 —— 引擎侧补进每个入队请求，
+                // 冷启动不补的话用户设的限速会在重启后失效。
+                engine.rateLimitBytesPerSec = s.rateLimitBytesPerSec
+                transferWifiOnly = s.transferWifiOnly
+                notifyOnTransferDone = s.notifyOnTransferDone
             }
         }
         // 请求已接受不等于已进入前台；同时观察任务和服务真实生命周期。
@@ -276,6 +316,27 @@ class AppContainer(val app: Application) {
         // 清理过期断点续传记录（取消/失败留下的记录超过 7 天即丢弃）
         scope.launch {
             runCatching { resumeDao.purgeStale(System.currentTimeMillis() - 7L * 24 * 3600 * 1000) }
+        }
+        // 任务历史清理（v2.7.0）：只清 30 天前的**终态**记录；非终态一律保留 ——
+        // 它们正是「冷启动提示可继续」的依据，按时间清掉等于把用户的现场扔了。
+        scope.launch {
+            runCatching {
+                taskRecordDao.purgeFinishedBefore(System.currentTimeMillis() - 30L * 24 * 3600 * 1000)
+            }
+        }
+        // 冷启动恢复提示：进程被杀时还在跑的任务，回来时告诉用户「有哪些没跑完、断点还在」。
+        scope.launch {
+            runCatching {
+                val unfinished = taskRecordDao.unfinished()
+                if (unfinished.isNotEmpty()) {
+                    val first = unfinished.first()
+                    val more = if (unfinished.size > 1) " 等 ${unfinished.size} 项" else ""
+                    browser.showStatus(
+                        "上次有未完成的任务：${first.summary()}$more（断点已保留，可重新发起）",
+                    )
+                    Logx.i("TaskRecord", "unfinished tasks at startup: ${unfinished.size}")
+                }
+            }
         }
         // 回收站自动清理：启动 5 秒后在后台跑一次（幂等；没有过期条目时几乎零成本）。
         // 不放在主线程：统计容量要遍历索引，大回收站可能几十毫秒。

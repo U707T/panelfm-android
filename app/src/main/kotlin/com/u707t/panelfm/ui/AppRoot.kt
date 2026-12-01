@@ -111,6 +111,8 @@ sealed interface Screen {
     data object Trash : Screen
     data object Apps : Screen
     data object Remote : Screen
+    /** 断点续传管理（v2.7.0）：看得到 / 清得掉取消与失败留下的断点记录 */
+    data object Resume : Screen
     data class ConnectionEdit(
         val connectionId: Long?,
         val prefillHost: String? = null,
@@ -621,8 +623,18 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
                 onOpenEditor = { push(Screen.Browser) },
             )
 
-            Screen.Tasks -> TasksScreen(container = container, onBack = pop)
-            Screen.Settings -> SettingsScreen(container = container, onBack = pop)
+            Screen.Tasks -> TasksScreen(
+                container = container,
+                onBack = pop,
+                // v2.7.0：任务页 →「断点续传」（同一个「传输」语义下，不必回设置里找）
+                onOpenResume = { push(Screen.Resume) },
+            )
+            Screen.Resume -> com.u707t.panelfm.ui.tasks.ResumeScreen(container = container, onBack = pop)
+            Screen.Settings -> SettingsScreen(
+                container = container,
+                onBack = pop,
+                onOpenResume = { push(Screen.Resume) },
+            )
             Screen.Bookmarks -> BookmarksScreen(
                 container = container,
                 onBack = pop,

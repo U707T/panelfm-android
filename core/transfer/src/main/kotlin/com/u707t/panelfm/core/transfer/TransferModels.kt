@@ -22,6 +22,13 @@ data class TransferRequest(
     val verify: VerifyMode = VerifyMode.NONE,
     /** MT「保留文件时间」：复制/解压/下载完成后把源 mtime 写回目标（默认开，设置可关） */
     val preserveModifiedTime: Boolean = true,
+    /**
+     * 传输限速（字节/秒；0 = 不限速，v2.7.0）。
+     *
+     * 语义是「每个任务各自限速」而不是「全局共享一份带宽」：任务本来就是并行跑的，
+     * 全局共享需要跨任务共享令牌桶，收益（更准确的总额）远不如代价（并发复杂度）。
+     */
+    val rateLimitBytesPerSec: Long = 0L,
 )
 
 enum class FastPath { NONE, SERVER_MOVE, SERVER_COPY }

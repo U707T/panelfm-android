@@ -21,6 +21,16 @@ import com.u707t.panelfm.ui.AppRoot
 import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        /**
+         * 「点传输结果通知回到任务页」（v2.7.0）。
+         *
+         * 用 extra 而不是另开一个 Activity / deep link：应用只有一个 Activity，
+         * 一个布尔 extra 就够，且不会在返回栈里多出一层。
+         */
+        const val EXTRA_OPEN_TASKS = "com.u707t.panelfm.extra.OPEN_TASKS"
+    }
+
     private val container: AppContainer
         get() = (application as PanelApp).container
 

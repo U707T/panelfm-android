@@ -70,7 +70,7 @@ import kotlinx.coroutines.withContext
  * 行为不变：完成 / 取消在保留期（引擎默认 8 秒）后自动收走；失败刻意保留到用户处理。
  */
 @Composable
-fun TasksScreen(container: AppContainer, onBack: () -> Unit) {
+fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -> Unit)? = null) {
     val tasks by container.engine.snapshots.collectAsState(initial = emptyList())
     val ordered = tasks.sortedForDisplay()
     val activeCount = ordered.count { it.state.isActive }
@@ -107,10 +107,16 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit) {
                 onClick = {
                     // 第 9 批 🔵5：列表里有失败任务时先确认——「失败必须留痕」是引擎侧的设计
                     //（失败不自动收走），一键抹掉与它矛盾；无误删风险时才直接清。
-                    if (failedCount > 0) confirmClear = true else container.engine.clearFinished()
+                    if (failedCount > 0) confirmClear = true else {
+                        container.engine.clearFinished()
+                        com.u707t.panelfm.service.TransferDoneNotifier.clear(container.app)
+                    }
                 },
                 enabled = finishedCount > 0,
             ) { Text("清空") }
+            if (onOpenResume != null) {
+                TextButton(onClick = onOpenResume) { Text("断点") }
+            }
         }
 
         if (ordered.isEmpty()) {
@@ -188,6 +194,7 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit) {
                 TextButton(onClick = {
                     confirmClear = false
                     container.engine.clearFinished()
+                    com.u707t.panelfm.service.TransferDoneNotifier.clear(container.app)
                 }) { Text("清空") }
             },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },

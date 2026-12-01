@@ -46,6 +46,17 @@ class TransferTask internal constructor(
 
     internal val gate = TransferGate()
 
+    /**
+     * 限速器（v2.7.0）：**每个任务一个**，跨文件共享。
+     *
+     * ⚠️ 必须放在任务上而不是 `transferFile` 里：后者是「每文件」的作用域，
+     * 复制 100 个小文件时每个文件都从满预算重新开始 —— 实际速率会是设定值的 100 倍，
+     * 限速形同虚设（这个 bug 是审计时发现的，注释原来就写着「每任务一个」）。
+     *
+     * 0 = 不限速时 `consume` 直接返回 0，无额外开销。
+     */
+    internal val rateLimiter = com.u707t.panelfm.core.common.RateLimiter(request.rateLimitBytesPerSec)
+
     private var lastRunning: TaskState.Running? = null
     private var conflictWaiter: CompletableDeferred<ConflictDecision>? = null
     private var appliedPolicy: ConflictPolicy? = null
@@ -901,6 +912,7 @@ class TransferTask internal constructor(
         // 断点落盘节流：旧实现**每 256 KB** 写一次 SQLite（1 GB 文件 ≈ 4096 次 INSERT，
         // 全部发生在传输关键路径上）。改为 ≥1 s 落一次，并在失败/取消时补记最终偏移。
         val resumeThrottle = Throttle(1000)
+        // 限速用任务级的 [rateLimiter]（跨文件共享预算），不能在这里 new —— 见其 KDoc。
         try {
             // openWrite 失败时 writer 仍为 null，但 finally 仍会关闭已经打开的 reader。
             writer = dstVfs.openWrite(target, size = if (item.size > 0) item.size else null, offset = startOffset)
@@ -922,6 +934,13 @@ class TransferTask internal constructor(
                 out.write(buffer, 0, n)
                 written += n
                 onDelta(n.toLong())
+                // 限速：超预算时 sleep 到预算恢复。sleep 期间不阻塞取消 / 暂停 ——
+                // delay 是可中断的挂起点，醒来后下一次 checkpoint 立刻生效。
+                val throttleMs = rateLimiter.consume(n.toLong())
+                if (throttleMs > 0L) {
+                    kotlinx.coroutines.delay(throttleMs)
+                    gate.checkpoint()
+                }
                 if (resumable && resumeThrottle.shouldReport()) {
                     saveResumePoint(item, target, index, written, validator)
                 }

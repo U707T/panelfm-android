@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -142,6 +143,32 @@ data class AppSettings(
     val editorMagnifier: Boolean = true,
     val editorFluentMode: Boolean? = null,
     val editorTheme: String = "",
+    /**
+     * 传输限速（字节/秒；0 = 不限速，v2.7.0）。
+     *
+     * 默认 **0（不限速）**：这是「别把带宽占满」的主动诉求，装上就悄悄限速会让人
+     * 以为传输坏了。档位见 `RateLimitPresets`。
+     */
+    val rateLimitBytesPerSec: Long = 0L,
+    /**
+     * 仅 Wi-Fi 下传输（v2.7.0）：开启后移动数据下**拒绝入队**并说明原因。
+     *
+     * 默认 **false**：多数场景是从 NAS / 云端拉文件，用户可能就在移动数据下等着；
+     * 关掉只是保持旧行为，不会有任何数据风险（限速同理）。
+     */
+    val transferWifiOnly: Boolean = false,
+    /**
+     * 传输完成后发系统通知（v2.7.0）。
+     *
+     * 默认 **true**：后台传输结束（尤其失败）时用户可能已经切走，
+     * 通知栏是唯一能看到结果的地方。关掉后只保留应用内任务条。
+     */
+    val notifyOnTransferDone: Boolean = true,
+    /**
+     * 恢复上次的标签页（v2.7.0）。默认 **true**：多标签是「开了 5 个存储」的正常用法，
+     * 重启只剩 1 个等于白开。关掉后回到旧行为（只恢复每窗格的当前路径）。
+     */
+    val restoreTabs: Boolean = true,
 )
 
 /**
@@ -214,6 +241,21 @@ class PrefsStore(private val context: Context) {
         val inputHistory = androidx.datastore.preferences.core.stringSetPreferencesKey("input_history")
         // 「上次打开的文件」：格式 "<mode>|<uri>|<epochMillis>"；用于意外退出/直接退出后自动回到那里
         val lastOpenedPreview = stringPreferencesKey("last_opened_preview")
+        // v2.7.0 传输控制：限速（字节/秒，0 = 不限）· 仅 Wi-Fi · 完成通知
+        val rateLimitBps = androidx.datastore.preferences.core.longPreferencesKey("rate_limit_bps")
+        val transferWifiOnly = booleanPreferencesKey("transfer_wifi_only")
+        val notifyTransferDone = booleanPreferencesKey("notify_transfer_done")
+        // v2.7.0 标签页持久化开关
+        val restoreTabs = booleanPreferencesKey("restore_tabs")
+        // 每个窗格「当前是第几个标签」（标签页列表本身在 tab_session 表里）
+        val activeTabLeft = intPreferencesKey("active_tab_left")
+        val activeTabRight = intPreferencesKey("active_tab_right")
+        // v2.7.0 阅读器（PDF / EPUB）排版：字号档 / 行距档 / 阅读主题 / 缩放 / 夜间反色
+        val epubFontScale = intPreferencesKey("reader_epub_font_scale")
+        val epubLineHeight = intPreferencesKey("reader_epub_line_height")
+        val epubTheme = stringPreferencesKey("reader_epub_theme")
+        val pdfZoom = floatPreferencesKey("reader_pdf_zoom")
+        val pdfNight = booleanPreferencesKey("reader_pdf_night")
     }
 
     /** MT 的 recordKey 常量（与 MT 的 app:recordKey 同名，便于日后对表） */
@@ -302,6 +344,12 @@ class PrefsStore(private val context: Context) {
             // 这里用 asMap() 按键名取原生值，Boolean（老数据）与 String（新数据）都读得回来。
             editorFluentMode = parseTriStateValue(p.asMap()[Keys.editorFluentMode]),
             editorTheme = sanitizeEditorTheme(p[Keys.editorTheme]),
+            rateLimitBytesPerSec = com.u707t.panelfm.core.common.RateLimitPresets.sanitize(
+                p[Keys.rateLimitBps] ?: 0L,
+            ),
+            transferWifiOnly = p[Keys.transferWifiOnly] ?: false,
+            notifyOnTransferDone = p[Keys.notifyTransferDone] ?: true,
+            restoreTabs = p[Keys.restoreTabs] ?: true,
             inputHistory = (p[Keys.inputHistory] ?: emptySet())
                 .mapNotNull { line ->
                     val idx = line.indexOf('|')
@@ -409,6 +457,118 @@ class PrefsStore(private val context: Context) {
     /** 编辑器配色：`""` = 跟随应用浅深色，`light` / `dark` = 固定主题。 */
     suspend fun setEditorTheme(theme: String) = context.panelDataStore.edit {
         it[Keys.editorTheme] = sanitizeEditorTheme(theme)
+    }
+
+    // ---------------------------------------------------------------- 传输控制（v2.7.0）
+
+    /** 传输限速（字节/秒；0 = 不限）。未知档位一律回落「不限」。 */
+    suspend fun setRateLimitBytesPerSec(bytesPerSecond: Long) = context.panelDataStore.edit {
+        it[Keys.rateLimitBps] = com.u707t.panelfm.core.common.RateLimitPresets.sanitize(bytesPerSecond)
+    }
+
+    /** 仅 Wi-Fi 下传输 */
+    suspend fun setTransferWifiOnly(on: Boolean) = context.panelDataStore.edit {
+        it[Keys.transferWifiOnly] = on
+    }
+
+    /** 传输完成后发系统通知 */
+    suspend fun setNotifyOnTransferDone(on: Boolean) = context.panelDataStore.edit {
+        it[Keys.notifyTransferDone] = on
+    }
+
+    /** 恢复上次的标签页 */
+    suspend fun setRestoreTabs(on: Boolean) = context.panelDataStore.edit {
+        it[Keys.restoreTabs] = on
+    }
+
+    /** 记住每个窗格的活动标签下标（标签页列表在 `tab_session`，这里只存「选中的是哪个」）。 */
+    suspend fun saveActiveTabs(left: Int, right: Int) = context.panelDataStore.edit {
+        it[Keys.activeTabLeft] = left.coerceAtLeast(0)
+        it[Keys.activeTabRight] = right.coerceAtLeast(0)
+    }
+
+    suspend fun activeTabs(): Pair<Int, Int> = runCatching {
+        val p = context.panelDataStore.data.first()
+        (p[Keys.activeTabLeft] ?: 0) to (p[Keys.activeTabRight] ?: 0)
+    }.getOrDefault(0 to 0)
+
+    // ---------------------------------------------------------------- 阅读位置与排版（v2.7.0）
+    //
+    // 位置按文件存（一本书 / 一份 PDF 一条），键用 SHA-1(uri) 而不是原串：
+    // 路径可能很长且带特殊字符，直接当键会把 Preferences 撑坏。
+    // 排版是全局一份（改一次字号希望所有书都跟着变）。
+
+    /** 一次阅读位置：章 / 页下标 + 百分比。 */
+    data class ReadingPosition(val index: Int, val fraction: Float, val at: Long)
+
+    private fun positionKey(uri: String) =
+        stringPreferencesKey("reader_pos_" + com.u707t.panelfm.core.common.sha1Hex(uri.toByteArray()))
+
+    suspend fun saveReadingPosition(uri: String, index: Int, fraction: Float) {
+        runCatching {
+            val encoded = "$index|${fraction.coerceIn(0f, 1f)}|${System.currentTimeMillis()}"
+            context.panelDataStore.edit { it[positionKey(uri)] = encoded }
+        }
+    }
+
+    suspend fun readingPosition(uri: String): ReadingPosition? = runCatching {
+        val raw = context.panelDataStore.data.first()[positionKey(uri)] ?: return@runCatching null
+        val parts = raw.split('|')
+        if (parts.size != 3) return@runCatching null
+        ReadingPosition(
+            index = parts[0].toIntOrNull() ?: return@runCatching null,
+            fraction = (parts[1].toFloatOrNull() ?: return@runCatching null).coerceIn(0f, 1f),
+            at = parts[2].toLongOrNull() ?: 0L,
+        )
+    }.getOrNull()
+
+    suspend fun clearReadingPosition(uri: String) {
+        runCatching { context.panelDataStore.edit { it.remove(positionKey(uri)) } }
+    }
+
+    /** EPUB 排版：字号档 0..3 / 行距档 0..2 / 主题 paper·sepia·night。 */
+    data class EpubStyle(val fontScale: Int = 1, val lineHeight: Int = 1, val theme: String = "paper")
+
+    suspend fun setEpubStyle(style: EpubStyle) = context.panelDataStore.edit { p ->
+        p[Keys.epubFontScale] = style.fontScale.coerceIn(0, 3)
+        p[Keys.epubLineHeight] = style.lineHeight.coerceIn(0, 2)
+        p[Keys.epubTheme] = sanitizeEpubTheme(style.theme)
+    }
+
+    suspend fun epubStyle(): EpubStyle = runCatching {
+        val p = context.panelDataStore.data.first()
+        EpubStyle(
+            fontScale = (p[Keys.epubFontScale] ?: 1).coerceIn(0, 3),
+            lineHeight = (p[Keys.epubLineHeight] ?: 1).coerceIn(0, 2),
+            theme = sanitizeEpubTheme(p[Keys.epubTheme]),
+        )
+    }.getOrDefault(EpubStyle())
+
+    /** PDF 视图：缩放档（1.0 / 1.5 / 2 / 3 / 4）+ 夜间反色。 */
+    data class PdfView(val zoom: Float = 1f, val nightMode: Boolean = false)
+
+    suspend fun setPdfView(view: PdfView) = context.panelDataStore.edit { p ->
+        p[Keys.pdfZoom] = view.zoom.coerceIn(PDF_ZOOM_MIN, PDF_ZOOM_MAX)
+        p[Keys.pdfNight] = view.nightMode
+    }
+
+    suspend fun pdfView(): PdfView = runCatching {
+        val p = context.panelDataStore.data.first()
+        PdfView(
+            zoom = (p[Keys.pdfZoom] ?: 1f).coerceIn(PDF_ZOOM_MIN, PDF_ZOOM_MAX),
+            nightMode = p[Keys.pdfNight] ?: false,
+        )
+    }.getOrDefault(PdfView())
+
+    companion object {
+        /** PDF 缩放上限：再大就只是把像素拉糊（渲染本身按 scale 重画，见 pdfRenderSize）。 */
+        const val PDF_ZOOM_MIN = 1f
+        const val PDF_ZOOM_MAX = 4f
+
+        /** 缩放档位（点按「放大 / 缩小」按这一组跳；不做连续手势缩放：重渲染成本高）。 */
+        val PDF_ZOOM_STEPS = listOf(1f, 1.5f, 2f, 3f, 4f)
+
+        val EPUB_THEMES = listOf("paper", "sepia", "night")
     }
 
     /**
@@ -548,3 +708,7 @@ internal fun parseTriStateValue(raw: Any?): Boolean? = when (raw) {
 
 /** 编辑器配色白名单：只认 `light` / `dark`，其余（空串 / 未知值 / 脏数据）= 跟随应用。 */
 internal fun sanitizeEditorTheme(raw: String?): String = if (raw == "light" || raw == "dark") raw else ""
+
+/** EPUB 阅读主题白名单：`paper` / `sepia` / `night`，其余一律回落纸白。 */
+internal fun sanitizeEpubTheme(raw: String?): String =
+    if (raw == "sepia" || raw == "night") raw else "paper"

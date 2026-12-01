@@ -73,7 +73,7 @@ import kotlinx.coroutines.launch
  * 所有开关仍然接原来那 22 个 `prefs.set*`，一个不少。
  */
 @Composable
-fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
+fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -> Unit)? = null) {
     val settings by container.settings.collectAsState()
     val browserState by container.browser.state.collectAsState()
     val scope = rememberCoroutineScope()
@@ -138,6 +138,13 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
                     title = "列表副标题",
                     value = listSubtitleLabel(settings.listDisplayMode),
                     onClick = { sheet = SettingsSheet.LIST_SUBTITLE },
+                )
+                // v2.7.0：标签页持久化（放在「浏览」里，而不是另起一个同名分组）
+                SettingsSwitchRow(
+                    title = "恢复上次的标签页",
+                    subtitle = "重启后还原每个窗格的全部标签与当前标签",
+                    checked = settings.restoreTabs,
+                    onCheckedChange = { on -> scope.launch { container.prefs.setRestoreTabs(on) } },
                     divider = false,
                 )
             }
@@ -224,6 +231,30 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
                     title = "并发任务",
                     value = settings.maxConcurrentTasks.toString(),
                     onClick = { sheet = SettingsSheet.CONCURRENCY },
+                )
+                // v2.7.0：限速（0 = 不限速）
+                SettingsRow(
+                    title = "限速",
+                    value = com.u707t.panelfm.core.common.RateLimitPresets.label(settings.rateLimitBytesPerSec),
+                    onClick = { sheet = SettingsSheet.RATE_LIMIT },
+                )
+                SettingsSwitchRow(
+                    title = "仅 Wi-Fi 下传输",
+                    subtitle = "移动数据下不发起传输，避免偷跑流量",
+                    checked = settings.transferWifiOnly,
+                    onCheckedChange = { on -> scope.launch { container.prefs.setTransferWifiOnly(on) } },
+                )
+                SettingsSwitchRow(
+                    title = "完成后通知",
+                    subtitle = "传完 / 失败时在通知栏留一条结果",
+                    checked = settings.notifyOnTransferDone,
+                    onCheckedChange = { on -> scope.launch { container.prefs.setNotifyOnTransferDone(on) } },
+                )
+                // v2.7.0：断点续传可见化 —— 直接给入口，不用去任务页里找
+                SettingsRow(
+                    title = "断点续传",
+                    value = "查看",
+                    onClick = { onOpenResume?.invoke() },
                     divider = false,
                 )
             }
@@ -418,6 +449,25 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
             onDismiss = { sheet = null },
         )
 
+        // v2.7.0：限速档位（只给几档，避免填成 1 B/s 把自己锁死）
+        SettingsSheet.RATE_LIMIT -> ChoiceSheet(
+            title = "传输限速",
+            options = com.u707t.panelfm.core.common.RateLimitPresets.all.map {
+                ChoiceOption(it, com.u707t.panelfm.core.common.RateLimitPresets.label(it))
+            },
+            selected = settings.rateLimitBytesPerSec,
+            onSelect = { bytes ->
+                scope.launch {
+                    container.prefs.setRateLimitBytesPerSec(bytes)
+                    // 运行中的任务不受影响（它们已经拿到 request 里的旧值），
+                    // 新入队的任务立刻生效 —— 引擎侧在 enqueue 时补。
+                    container.engine.rateLimitBytesPerSec = bytes
+                }
+                sheet = null
+            },
+            onDismiss = { sheet = null },
+        )
+
         null -> Unit
     }
 
@@ -498,6 +548,8 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
 private enum class SettingsSheet {
     THEME_MODE, PALETTE, FONT_SCALE, BROWSE_MODE, LIST_SUBTITLE,
     THUMB_SIZE, VERIFY, CONCURRENCY, TRASH_DAYS, TRASH_SIZE,
+    /** v2.7.0：传输限速档位 */
+    RATE_LIMIT,
 }
 
 private data class ChoiceOption<T>(val value: T, val label: String)

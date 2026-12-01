@@ -86,6 +86,7 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
             """
             CREATE TABLE task_record(
               id INTEGER PRIMARY KEY AUTOINCREMENT,
+              task_id TEXT NOT NULL DEFAULT '',
               op TEXT NOT NULL,
               title TEXT NOT NULL,
               status TEXT NOT NULL,
@@ -93,7 +94,14 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
               file_count INTEGER NOT NULL DEFAULT 0,
               started_at INTEGER NOT NULL DEFAULT 0,
               ended_at INTEGER NOT NULL DEFAULT 0,
-              error TEXT
+              error TEXT,
+              sources TEXT NOT NULL DEFAULT '',
+              dest_dir TEXT NOT NULL DEFAULT '',
+              verify TEXT NOT NULL DEFAULT 'NONE',
+              conflict TEXT NOT NULL DEFAULT 'ASK',
+              ok_count INTEGER NOT NULL DEFAULT 0,
+              skipped_count INTEGER NOT NULL DEFAULT 0,
+              failed_count INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -162,9 +170,33 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
                 "CREATE INDEX IF NOT EXISTS idx_resume_source_dest ON resume_entry(source, dest)"
             )
         }
+        if (oldVersion < 5) {
+            // 任务持久化（v2.7.0）：task_record 在 v1 就建好了表，但**全仓零引用** ——
+            // 列只有 op/title/status/bytes/file_count，不足以重建一个可续跑的任务
+            // （缺 sources / destDir / 校验 / 冲突策略 / 各项计数）。
+            // 这里按「加法式迁移」补列：老行保留，新列取默认值，`task_id` 为空的老行
+            // 在 TaskRecordDao.all() 里会被跳过（它们不是任何一次真实入队留下的）。
+            listOf(
+                "task_id TEXT NOT NULL DEFAULT ''",
+                "sources TEXT NOT NULL DEFAULT ''",
+                "dest_dir TEXT NOT NULL DEFAULT ''",
+                "verify TEXT NOT NULL DEFAULT 'NONE'",
+                "conflict TEXT NOT NULL DEFAULT 'ASK'",
+                "ok_count INTEGER NOT NULL DEFAULT 0",
+                "skipped_count INTEGER NOT NULL DEFAULT 0",
+                "failed_count INTEGER NOT NULL DEFAULT 0",
+            ).forEach { column ->
+                // ALTER TABLE 不支持 IF NOT EXISTS；重复列（半途升级）用 runCatching 吞掉。
+                runCatching { db.execSQL("ALTER TABLE task_record ADD COLUMN $column") }
+            }
+        }
     }
 
     companion object {
-        const val DB_VERSION = 4
+        /**
+         * v5（v2.7.0）：`task_record` 补列 —— 任务持久化 + 冷启动恢复。
+         * 老库走 [onUpgrade] 的加法式迁移，新装库直接建全量列。
+         */
+        const val DB_VERSION = 5
     }
 }

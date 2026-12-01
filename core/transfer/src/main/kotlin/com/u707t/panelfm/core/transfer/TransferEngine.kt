@@ -80,6 +80,15 @@ class TransferEngine(
     @Volatile
     var preserveModifiedTime: Boolean = true
 
+    /**
+     * MT「传输限速」（字节/秒；0 = 不限，v2.7.0）：设置页写入，enqueue 时补进 request。
+     *
+     * 与 [preserveModifiedTime] 同理放在引擎上 —— 所有入队路径（跨窗格、解压、
+     * 目录对比复制、失败重试）都经过 [enqueue]，一处接线就全覆盖。
+     */
+    @Volatile
+    var rateLimitBytesPerSec: Long = 0L
+
     init {
         repeat(this.maxConcurrent) { startWorker() }
     }
@@ -130,13 +139,20 @@ class TransferEngine(
 
     fun enqueue(request: TransferRequest): TransferTask {
         val task = TransferTask(
-            request = if (request.preserveModifiedTime == preserveModifiedTime) request
-            else request.copy(preserveModifiedTime = preserveModifiedTime),
+            request = request
+                .let { if (it.preserveModifiedTime == preserveModifiedTime) it else it.copy(preserveModifiedTime = preserveModifiedTime) }
+                // 限速只补「调用方没显式指定」的情况：显式传了值就尊重（测试 / 单次覆盖）
+                .let { if (it.rateLimitBytesPerSec != 0L || rateLimitBytesPerSec == 0L) it else it.copy(rateLimitBytesPerSec = rateLimitBytesPerSec) },
             planner = planner,
             locator = locator,
             resumeStore = resumeStore,
             destinationLocks = destinationLocks,
         )
+        // ⚠️ 顺序不能反：先落库再进列表。
+        // 进了列表之后 [taskEvents] 立刻会发射一次，状态观察器可能**先**跑到
+        // `onTaskStateChanged` —— 那时行还不存在，UPDATE 会静默命中 0 行，
+        // 随后才 INSERT 一条 status=QUEUED 的僵尸记录（任务明明跑完了，冷启动却提示「未完成」）。
+        onTaskEnqueued?.invoke(task)
         _tasks.update { it + task }
         // 暂停让出槽位后，恢复要能重新入队（并发限流由 worker 自己控）
         task.onRequeue = { queue.trySend(task) }
@@ -148,6 +164,73 @@ class TransferEngine(
         return task
     }
 
+    // ------------------------------------------------------------------ 任务持久化钩子（v2.7.0）
+    //
+    // 引擎本身不碰数据库（core:transfer 不依赖 core:data）。持久化由 app 层注入：
+    // 入队 / 状态变化 / 被移除 三个时机回调，实现方自己决定落不落盘、落什么。
+    //
+    // 为什么用回调而不是让引擎持有 DAO：`core:transfer` 的测试全部是纯 JVM（无 Android），
+    // 引入 SQLite 会让这批测试没法跑；回调也让「不装数据库」的用法（测试 / 未来 CLI）成立。
+
+    /** 任务入队后回调（落一行 `task_record`）。 */
+    @Volatile
+    var onTaskEnqueued: ((TransferTask) -> Unit)? = null
+
+    /** 任务状态变化后回调（含终态）。由 [watchStates] 起的一个协程驱动。 */
+    @Volatile
+    var onTaskStateChanged: ((TransferTask, TaskState) -> Unit)? = null
+
+    /** 任务从列表移除（用户移除 / 自动收场 / 清空）后回调。 */
+    @Volatile
+    var onTaskRemoved: ((TransferTask) -> Unit)? = null
+
+    /**
+     * 用户「清空任务列表」时回调（v2.7.0）。
+     *
+     * 与 [onTaskRemoved] 分开：自动收场只是「UI 不再占位」，**不该删持久化记录**；
+     * 清空是用户明确表示「这些历史我不要了」，才真删。
+     */
+    @Volatile
+    var onTaskCleared: ((TransferTask) -> Unit)? = null
+
+    /**
+     * 状态观察协程：把所有任务的状态变化转给 [onTaskStateChanged]。
+     *
+     * 用 [taskEvents] 而不是逐任务 collect：任务集合本身会增删，逐任务订阅要自己管
+     * 订阅/退订与泄漏；这里复用的是 UI 已经在用的同一条流。
+     * 由调用方（app 层）在注入回调后调用一次。
+     */
+    fun startStateObserver() {
+        if (stateObserver != null) return
+        stateObserver = scope.launch {
+            // ⚠️ [taskEvents] 在**进度更新时也会发射**（`Running` 是 data class，每 200ms 换一个值）。
+            // 直接把每个事件转发给回调 = 传输大文件期间每秒对全部任务各写一次 SQLite，
+            // 而且写的还是同一行同样的 status —— 纯浪费，还会跟传输抢 IO。
+            //
+            // 因此这里按「每个任务上一次上报的状态」去重：只有**状态种类或关键内容变了**才回调。
+            // 进度字段（doneBytes / speed / eta / index）刻意不参与比较 —— 持久化层不存进度。
+            taskEvents.collect { list ->
+                val cb = onTaskStateChanged ?: return@collect
+                list.forEach { task ->
+                    val state = task.state.value
+                    val key = persistenceKeyOf(state)
+                    if (lastPersistedState.put(task.id, key) != key) cb(task, state)
+                }
+                // 任务被移除后把去重表也收掉，避免长时间运行后无限增长
+                val alive = list.mapTo(HashSet()) { it.id }
+                lastPersistedState.keys.retainAll(alive)
+            }
+        }
+    }
+
+    /**
+     * 状态去重键见 `TaskPersistence.kt` 的 [persistenceKeyOf]（纯函数，单独成文件便于隔离单测）。
+     */
+    private val lastPersistedState = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var stateObserver: Job? = null
+
     fun pauseAll() { _tasks.value.forEach { it.pause() } }
 
     fun resumeAll() { _tasks.value.forEach { it.resume() } }
@@ -156,7 +239,11 @@ class TransferEngine(
     fun clearFinished() {
         val finished = _tasks.value.filter { it.state.value.isFinished }
         _tasks.update { list -> list.filter { !it.state.value.isFinished } }
-        finished.forEach { watchers.remove(it.id)?.cancel() }
+        finished.forEach {
+            watchers.remove(it.id)?.cancel()
+            // 清空是「用户明确不要这些历史」：删持久化记录（与自动收场区分，见 onTaskCleared）
+            onTaskCleared?.invoke(it)
+        }
     }
 
     /**
@@ -171,6 +258,7 @@ class TransferEngine(
         // 排队中被移除的任务可能永远走不到终态（例如所有 worker 都卡在暂停任务上）：
         // 收场协程必须一起取消，否则每个被移除的任务都会留下一个永久挂起的协程。
         watchers.remove(task.id)?.cancel()
+        onTaskRemoved?.invoke(task)
     }
 
     /**
@@ -186,6 +274,7 @@ class TransferEngine(
         delay(finishedRetentionMs)
         if (task.state.value == finished) {
             _tasks.update { it - task }
+            onTaskRemoved?.invoke(task)
             Logx.i("TransferEngine", "auto-dismiss ${task.id.take(8)} (${finished.javaClass.simpleName})")
         }
     }

@@ -45,6 +45,24 @@ class ResumeDao(private val db: PanelDb) : ResumeStore {
     }
 
     /**
+     * 全部断点记录（v2.7.0「断点续传可见化」）：最近更新的在前。
+     *
+     * 坏行（URI 解析失败 / 半截记录）直接跳过 —— 与 [findFor] 同口径，
+     * 一条坏记录不能让整个「断点」页面打不开。
+     */
+    override suspend fun list(): List<ResumeEntry> {
+        val out = ArrayList<ResumeEntry>()
+        db.readableDatabase.query(
+            "resume_entry", null, null, null, null, null, "updated_at DESC",
+        ).use { c ->
+            while (c.moveToNext()) c.toEntry()?.let { out.add(it) }
+        }
+        return out
+    }
+
+    override suspend fun clear(entry: ResumeEntry) = clearFor(entry.source, entry.dest)
+
+    /**
      * 行 → [ResumeEntry]。
      *
      * 注意：本方法必须在**非法行**上返回 null 而不是抛异常 —— 断点表由进程被杀 / 断电

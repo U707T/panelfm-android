@@ -181,6 +181,8 @@ private fun BrowserController.openStamped(
     }
     if (hadFilter) showStatus("已清除过滤")
     load(side)
+    // 导航后标签内容变了 → 落一次库（低频：每次换目录一次，不是每帧）
+    persistTabs(side)
 }
 
 /**
@@ -411,6 +413,7 @@ fun BrowserController.newTab(side: PaneSide) {
     val tab = pane.tab
     val tabs = pane.tabs + PaneTab(uri = tab.uri, connectionId = tab.connectionId, label = tab.label)
     updatePane(side) { it.copy(tabs = tabs, activeTab = tabs.lastIndex).withSelectionCleared().withLocatedCleared() }
+    persistTabs(side)
 }
 
 fun BrowserController.switchTab(side: PaneSide, index: Int) {
@@ -424,6 +427,7 @@ fun BrowserController.switchTab(side: PaneSide, index: Int) {
     }
     if (hadFilter) showStatus("已清除过滤")
     load(side)
+    persistTabs(side)
 }
 
 fun BrowserController.closeTab(side: PaneSide, index: Int) {
@@ -439,6 +443,7 @@ fun BrowserController.closeTab(side: PaneSide, index: Int) {
     }
     if (hadFilter) showStatus("已清除过滤")
     load(side)
+    persistTabs(side)
 }
 
 /** 跳到该项所在目录并高亮它（MT：搜索结果点击 = 定位到文件；只提示、不进多选） */
