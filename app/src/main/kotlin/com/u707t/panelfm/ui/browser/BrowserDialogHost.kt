@@ -593,6 +593,9 @@ internal fun BrowserDialogHost(
         }
         deleting?.let { targets ->
             val first = targets.firstOrNull()
+            // 压缩包内删除走的是「整包重写 + 原子替换」：旧包随即消失，没有回收站、
+            // 也没有留痕。这里必须与列表删除共用同一个确认框，文案讲清楚不可还原。
+            val inArchiveDelete = focused.uri.scheme == "archive"
             var bigCount by remember(first?.uri) { mutableStateOf(-1) }
             LaunchedEffect(first?.uri) {
                 bigCount = if (first != null && first.isDirectory && first.uri.scheme == "local") controller.countLocalEntries(first.uri) else -1
@@ -602,13 +605,21 @@ internal fun BrowserDialogHost(
             val delSources = targets.map { it.uri }
             AlertDialog(
                 onDismissRequest = { deleting = null },
-                title = { Text("删除") },
+                title = { Text(if (inArchiveDelete) "从压缩包删除" else "删除") },
                 text = {
                     Column {
                         Text(
                             if (delCount > 1) "确定删除已选中的 $delCount 项？"
                             else "确定删除「${first?.name ?: ""}」？" + if (first?.isDirectory == true) "（含目录内容）" else ""
                         )
+                        if (inArchiveDelete) {
+                            Text(
+                                "压缩包内删除会重写整个压缩包，且不进回收站、无法还原。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
                         if (bigCount > 1000) {
                             Text(
                                 "该目录含 $bigCount+ 个文件：可用「极速删除」直接清理（不进回收站，秒级完成）",
@@ -621,16 +632,20 @@ internal fun BrowserDialogHost(
                 },
                 confirmButton = {
                     Row {
-                        if (bigCount > 1000) {
+                        if (bigCount > 1000 && !inArchiveDelete) {
                             TextButton(onClick = {
                                 controller.deleteSelected(focusSide, fastDelete = true, overrideSources = delSources)
                                 deleting = null
                             }) { Text("极速删除") }
                         }
                         TextButton(onClick = {
-                            controller.deleteSelected(focusSide, overrideSources = delSources)
+                            if (inArchiveDelete) {
+                                controller.deleteInsideArchive(focusSide, targets)
+                            } else {
+                                controller.deleteSelected(focusSide, overrideSources = delSources)
+                            }
                             deleting = null
-                        }) { Text("删除") }
+                        }) { Text(if (inArchiveDelete) "删除（不可还原）" else "删除") }
                     }
                 },
                 dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },

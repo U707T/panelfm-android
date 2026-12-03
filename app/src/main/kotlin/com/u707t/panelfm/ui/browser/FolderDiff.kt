@@ -37,9 +37,27 @@ data class DiffResult(
     val onlyLeft: Int,
     val onlyRight: Int,
 ) {
+    /**
+     * 「只复制较新」的候选：**只取文件**，目录一律不参与。
+     *
+     * 目录的 lastModified 只在增删改名子项时变化，跟「目录里的文件谁更新」无关；
+     * 把它当单项下发会按 OVERWRITE 合并整棵子树，把右侧更新过的同名文件用左侧
+     * 旧内容原子替换掉（回收站不覆盖覆盖写，不可恢复）。
+     */
     val newerOnLeft: List<DiffEntry> get() = entries.filter {
-        it.state == DiffState.DIFFERENT && (it.left?.lastModified ?: 0) > (it.right?.lastModified ?: 0)
+        it.state == DiffState.DIFFERENT &&
+            it.left?.isDirectory != true &&
+            it.right?.isDirectory != true &&
+            (it.left?.lastModified ?: 0) > (it.right?.lastModified ?: 0)
     }
+
+    /** 被排除在「只复制较新」之外的左侧较新目录数量（界面上要说明）。 */
+    val newerDirectoriesOnLeft: Int get() = entries.count {
+        it.state == DiffState.DIFFERENT &&
+            (it.left?.isDirectory == true || it.right?.isDirectory == true) &&
+            (it.left?.lastModified ?: 0) > (it.right?.lastModified ?: 0)
+    }
+
     val onlyLeftEntries: List<DiffEntry> get() = entries.filter { it.state == DiffState.ONLY_LEFT }
 }
 
@@ -114,6 +132,15 @@ fun FolderDiffDialog(
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(vertical = 8.dp),
                 )
+                // 「只复制较新」只处理文件：目录按整棵子树覆盖会把右侧更新过的文件抹掉，
+                // 所以这里明确告诉用户有多少左侧较新的目录没有参与自动同步。
+                if (result.newerDirectoriesOnLeft > 0) {
+                    Text(
+                        "另有 ${result.newerDirectoriesOnLeft} 个左侧较新的目录未参与「只复制较新」（避免整目录覆盖）；需要时请单独复制该目录。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 val preview = result.entries.filter { it.state != DiffState.IDENTICAL }.take(40)
                 preview.forEach { entry ->
                     val mark = when (entry.state) {

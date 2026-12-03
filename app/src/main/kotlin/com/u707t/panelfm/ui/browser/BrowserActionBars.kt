@@ -66,9 +66,9 @@ internal fun TopActionItems(
     MtActionButton(MtIcon.COPY, crossPaneLabel("复制", focusSide)) { controller.copyToOther(focusSide) }
     MtActionButton(MtIcon.CUT, crossPaneLabel("移动", focusSide)) { controller.moveToOther(focusSide) }
     MtActionButton(MtIcon.DELETE, "删除", enabled = picked.isNotEmpty()) {
-        if (picked.isNotEmpty()) {
-            if (inArchive) controller.deleteInsideArchive(focusSide, picked) else onDelete(picked)
-        }
+        // 压缩包内与列表删除走同一个确认框（BrowserDialogHost 里按 scheme 分支）：
+        // 档案内删除是整包重写、不进回收站，不能一键直达。
+        if (picked.isNotEmpty()) onDelete(picked)
     }
     MtActionButton(MtIcon.EDIT, "重命名", enabled = picked.isNotEmpty()) {
         picked.firstOrNull()?.let(onRename)

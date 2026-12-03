@@ -319,11 +319,9 @@ internal fun BrowserActionSheets(
                         "copy_to" -> controller.copyToOther(focusSide, overrideSources = pickedUris)
                         "move_to" -> controller.moveToOther(focusSide, overrideItems = picked)
                         "delete" -> {
-                            if (focused.uri.scheme == "archive") {
-                                controller.deleteInsideArchive(focusSide, picked)
-                            } else {
-                                deleting = picked
-                            }
+                            // 压缩包内删除同样要确认：它会重写整个压缩包且不进回收站，
+                            // 之前长按菜单直达 deleteInsideArchive，点错一次即永久丢内容。
+                            deleting = picked
                         }
                         "rename" -> startRename(picked, focused.uri.scheme == "archive")
                         "diff" -> controller.startFileDiff(focusSide)
