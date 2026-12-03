@@ -153,6 +153,16 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
         )
     }
 
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // 所有迁移都是加法式（v5 只是增加带 DEFAULT 的列），旧版本可以安全忽略新增列。
+        // SQLiteOpenHelper 默认 onDowngrade 会直接 throw；用户用商店旧 APK 覆盖安装后，
+        // 首次进入双列页 reloadConnections() 就会异常并闪退。保留 v5 数据不做破坏性回滚。
+        android.util.Log.w(
+            "PanelDb",
+            "保留较新 schema=$oldVersion 给旧代码 version=$newVersion 使用；新增列均有 DEFAULT",
+        )
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // 加法式迁移：只补新表/新列，不动用户数据
         if (oldVersion < 3) {

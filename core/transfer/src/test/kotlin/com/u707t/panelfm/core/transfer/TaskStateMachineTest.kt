@@ -62,6 +62,76 @@ class TaskStateMachineTest {
     }
 
     @Test
+    fun `pause does not block caller while protocol reader close waits`() = runBlocking {
+        val srcVfs = FakeVfs().dir("/src").file("/src/a.txt", 10).apply {
+            closeDelayMs = 2_000
+        }
+        val dstVfs = FakeVfs().dir("/dst")
+        val locator = FakeLocator(mapOf("src" to srcVfs, "dst" to dstVfs))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val engine = TransferEngine(
+            planner = FileOperationPlanner(locator),
+            locator = locator,
+            resumeStore = InMemoryResumeStore(),
+            dispatchers = PanelDispatchers(main = Dispatchers.Default),
+            scope = scope,
+            maxConcurrent = 1,
+            interruptScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        )
+        val task = engine.enqueue(
+            TransferRequest(
+                sources = listOf(uri("src", "/src/a.txt")),
+                destDir = uri("dst", "/dst"),
+                op = TransferOp.COPY,
+                conflict = ConflictPolicy.OVERWRITE,
+            )
+        )
+        withTimeout(3_000) { while (srcVfs.openedReaders == 0) delay(5) }
+        val began = System.nanoTime()
+        task.pause()
+        val elapsedMs = (System.nanoTime() - began) / 1_000_000
+        assertTrue("pause() should not wait for network close (took ${elapsedMs}ms)", elapsedMs < 50)
+        assertEquals(TaskState.Paused, task.state.value)
+        assertTrue("close should be dispatched asynchronously", srcVfs.closeStarted.await(1, java.util.concurrent.TimeUnit.SECONDS))
+        scope.cancel()
+    }
+
+    @Test
+    fun `cancel immediately enters cancelling while protocol reader close waits`() = runBlocking {
+        val srcVfs = FakeVfs().dir("/src").file("/src/a.txt", 10).apply {
+            closeDelayMs = 2_000
+        }
+        val dstVfs = FakeVfs().dir("/dst")
+        val locator = FakeLocator(mapOf("src" to srcVfs, "dst" to dstVfs))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val engine = TransferEngine(
+            planner = FileOperationPlanner(locator),
+            locator = locator,
+            resumeStore = InMemoryResumeStore(),
+            dispatchers = PanelDispatchers(main = Dispatchers.Default),
+            scope = scope,
+            maxConcurrent = 1,
+            interruptScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        )
+        val task = engine.enqueue(
+            TransferRequest(
+                sources = listOf(uri("src", "/src/a.txt")),
+                destDir = uri("dst", "/dst"),
+                op = TransferOp.COPY,
+                conflict = ConflictPolicy.OVERWRITE,
+            )
+        )
+        withTimeout(3_000) { while (srcVfs.openedReaders == 0) delay(5) }
+        val began = System.nanoTime()
+        task.cancel()
+        val elapsedMs = (System.nanoTime() - began) / 1_000_000
+        assertTrue("cancel() should not wait for network close (took ${elapsedMs}ms)", elapsedMs < 50)
+        assertEquals(TaskState.Cancelling, task.state.value)
+        assertTrue("close should be dispatched asynchronously", srcVfs.closeStarted.await(1, java.util.concurrent.TimeUnit.SECONDS))
+        scope.cancel()
+    }
+
+    @Test
     fun `取消立即进入正在取消，随后由循环收尾为已取消`() = runBlocking {
         val task = newTask()
         task.cancel()

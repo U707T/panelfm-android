@@ -33,6 +33,9 @@ class TransferEngine(
     private val resumeStore: ResumeStore,
     private val dispatchers: PanelDispatchers,
     private val scope: CoroutineScope,
+    /** Reader.close() 可能进行阻塞协议往返；复用引擎 Job，调度切到 IO，避免独立 scope 泄漏。 */
+    private val interruptScope: CoroutineScope =
+        CoroutineScope(scope.coroutineContext + kotlinx.coroutines.Dispatchers.IO),
     maxConcurrent: Int = 2,
     /** 完成 / 已取消的任务在列表里的保留时长（毫秒）；测试可调小。 */
     private val finishedRetentionMs: Long = DEFAULT_FINISHED_RETENTION_MS,
@@ -163,6 +166,7 @@ class TransferEngine(
                 locator = locator,
                 resumeStore = resumeStore,
                 destinationLocks = destinationLocks,
+                interruptScope = interruptScope,
             ).also { it.cancel() }
         }
         val task = TransferTask(
@@ -174,6 +178,7 @@ class TransferEngine(
             locator = locator,
             resumeStore = resumeStore,
             destinationLocks = destinationLocks,
+            interruptScope = interruptScope,
         )
         // ⚠️ 顺序不能反：先落库再进列表。
         // 进了列表之后 [taskEvents] 立刻会发射一次，状态观察器可能**先**跑到

@@ -139,7 +139,16 @@ fun DualPaneScreen(
     var spaces by remember { mutableStateOf<Map<String, SpaceInfo>>(emptyMap()) }
     var connecting by remember { mutableStateOf<Long?>(null) }
 
-    LaunchedEffect(Unit) { container.reloadConnections() }
+    LaunchedEffect(Unit) {
+        runCatching { container.reloadConnections() }
+            .onFailure { error ->
+                // 降级安装保留 v5 数据时，旧版 SQLite schema 仍可读（新增列都有 DEFAULT）；
+                // 但真实 DB/权限异常不能在组合期裸抛导致闪退。显式提示，不假装空连接。
+                controller.showStatus(
+                    "读取存储配置失败：${error.message ?: error::class.simpleName ?: "未知错误"}",
+                )
+            }
+    }
     LaunchedEffect(volumes) {
         val map = mutableMapOf<String, SpaceInfo>()
         volumes.forEach { volume ->

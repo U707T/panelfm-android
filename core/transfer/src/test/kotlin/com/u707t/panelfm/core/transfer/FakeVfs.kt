@@ -70,6 +70,9 @@ class FakeVfs(
     var failRename: Boolean = false
     var openedReaders: Int = 0
     var closedReaders: Int = 0
+    /** 测试钩子：同步 close 阻塞时长，模拟 FTP/SFTP/SMB 控制通道网络往返。 */
+    var closeDelayMs: Long = 0
+    val closeStarted = java.util.concurrent.CountDownLatch(1)
 
     override val id: String = "fake:${hashCode()}"
     private val _state = MutableStateFlow<VfsState>(VfsState.Ready)
@@ -173,6 +176,8 @@ class FakeVfs(
 
             override fun close() {
                 closedReaders++
+                closeStarted.countDown()
+                if (closeDelayMs > 0) Thread.sleep(closeDelayMs)
                 gate?.complete(Unit)
                 delegate.close()
             }

@@ -18,7 +18,10 @@ import com.u707t.panelfm.core.vfs.VfsFileIdentityResolver
 import com.u707t.panelfm.core.vfs.sameFileIdentity
 import com.u707t.panelfm.core.vfs.partNameOf
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -79,6 +82,26 @@ class TransferTask internal constructor(
     /** Active stream is closed on user pause/cancel to interrupt blocking protocol reads. */
     private val activeReader = java.util.concurrent.atomic.AtomicReference<com.u707t.panelfm.core.vfs.VfsReader?>(null)
 
+    /**
+     * 从 activeReader 原子摘除后才由调用方关闭；close 所有权只有一个。
+     * 取消异步 close 与传输 finally 可能并发，不能两边都 close 同一协议 reader。
+     */
+    private fun takeReaderForClose(reader: com.u707t.panelfm.core.vfs.VfsReader): Boolean =
+        activeReader.compareAndSet(reader, null)
+
+    /** 把可能阻塞的协议 close 下沉到 IO；UI 线程只负责同步更新任务状态。 */
+    private fun closeActiveReaderAsync() {
+        val reader = activeReader.getAndSet(null) ?: return
+        interruptScope.launch {
+            runCatching { reader.close() }
+        }
+    }
+
+    /** 传输协程的正常清理：只有它仍持有 activeReader 时才 close。 */
+    private fun closeReaderIfOwned(reader: com.u707t.panelfm.core.vfs.VfsReader) {
+        if (takeReaderForClose(reader)) runCatching { reader.close() }
+    }
+
     val title: String get() = request.describe()
 
     // ------------------------------------------------------------------ 控制
@@ -95,7 +118,7 @@ class TransferTask internal constructor(
             gate.pause()
             // Closing the active reader interrupts a stalled socket/read; the resulting exception is
             // converted back to PauseSignal after transferFile performs its normal cleanup.
-            runCatching { activeReader.get()?.close() }
+            closeActiveReaderAsync()
             _state.value = TaskState.Paused
         }
     }
@@ -114,7 +137,7 @@ class TransferTask internal constructor(
 
     fun cancel() {
         gate.cancel()
-        runCatching { activeReader.get()?.close() }
+        closeActiveReaderAsync()
         // 立即反馈「正在取消操作…」（MT 同款文案）：真正的停止发生在传输循环的下一个
         // checkpoint，路径长时（服务端快路径 / 大目录收尾）可能还要一小会儿。
         val s = _state.value
@@ -856,8 +879,7 @@ class TransferTask internal constructor(
             if (gate.isCancelled || gate.paused.value) gate.checkpoint()
             throw e
         } finally {
-            activeReader.compareAndSet(reader, null)
-            runCatching { reader.close() }
+            closeReaderIfOwned(reader)
         }
     }
 
@@ -900,8 +922,7 @@ class TransferTask internal constructor(
                 throw VfsException.ProtocolError("续传偏移异常：$startOffset > ${item.size}")
             }
         } catch (e: Exception) {
-            activeReader.compareAndSet(reader, null)
-            runCatching { reader.close() }
+            closeReaderIfOwned(reader)
             throw e
         }
 
@@ -948,8 +969,7 @@ class TransferTask internal constructor(
             out.flush()
             out.commit()
             // 先释放源流再做校验：FTP 等协议的控制/数据通道不能嵌套占用。
-            activeReader.compareAndSet(reader, null)
-            runCatching { reader.close() }
+            closeReaderIfOwned(reader)
             readerClosed = true
 
             // MT「保留文件时间」：提交后把源文件的 mtime 写回目标（失败静默）。
@@ -981,8 +1001,7 @@ class TransferTask internal constructor(
             if (gate.isCancelled || gate.paused.value) gate.checkpoint()
             throw e
         } finally {
-            activeReader.compareAndSet(reader, null)
-            if (!readerClosed) runCatching { reader.close() }
+            if (!readerClosed) closeReaderIfOwned(reader)
             runCatching { writer?.close() }
         }
     }

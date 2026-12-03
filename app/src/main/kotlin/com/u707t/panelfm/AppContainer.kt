@@ -203,6 +203,7 @@ class AppContainer(val app: Application) {
         resumeStore = resumeDao,
         dispatchers = dispatchers,
         scope = scope,
+        interruptScope = scope,
     )
 
     /** 任务持久化桥（v2.7.0）：引擎状态 → `task_record` 表。 */
