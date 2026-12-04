@@ -39,6 +39,8 @@ class TransferTask internal constructor(
     private val locator: VfsLocator,
     private val resumeStore: ResumeStore,
     private val destinationLocks: DestinationDirectoryLocks = DestinationDirectoryLocks(),
+    /** Reader close may wait for a protocol round-trip; callers only flip state, close runs on IO. */
+    private val interruptScope: CoroutineScope = CoroutineScope(Dispatchers.IO),
     val id: String = UUID.randomUUID().toString(),
 ) {
     private val _state = MutableStateFlow<TaskState>(TaskState.Queued)
