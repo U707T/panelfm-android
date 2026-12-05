@@ -256,17 +256,28 @@ class TransferService : Service() {
         private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
         /**
+         * 启动批次号：每次 [start] 自增。
+         *
+         * 看门狗是延迟 4 秒执行的，如果上一批的看门狗在「下一批刚进入 Starting」时醒来，
+         * 它会误判这一批超时（把状态打成 Failed，导致本批不再重试）。带上批次号后，
+         * 过期的看门狗只做一件事：什么都不做。
+         */
+        @Volatile private var startGeneration = 0L
+
+        /**
          * 请求进入前台。
          *
          * @return false = 请求被系统拒绝（Android 12+ 后台启动限制 / 权限缺失），
          *   调用方必须提示「切后台可能被中断」。
          */
         fun start(context: Context): Boolean = runCatching {
+            val generation = ++startGeneration
             TransferForegroundState.publish(TransferForegroundStatus.Starting)
             context.startForegroundService(Intent(context, TransferService::class.java))
             // 看门狗：服务若始终没起来（进程被杀 / 系统静默拒绝），状态会永远停在 Starting，
             // 调用方就再也不会重试 start。4 秒后仍未 Running 就判 Failed，让下一批任务重新尝试。
             mainHandler.postDelayed({
+                if (generation != startGeneration) return@postDelayed // 过期看门狗
                 if (TransferForegroundState.status.value == TransferForegroundStatus.Starting) {
                     Logx.w("TransferService", "service did not reach foreground within ${START_WATCHDOG_MS}ms")
                     TransferForegroundState.publish(TransferForegroundStatus.Failed)

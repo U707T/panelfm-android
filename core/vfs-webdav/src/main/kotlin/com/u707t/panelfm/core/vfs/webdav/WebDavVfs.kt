@@ -5,7 +5,6 @@ import com.u707t.panelfm.core.model.ConnectionConfig
 import com.u707t.panelfm.core.vfs.sortFileItems
 import com.u707t.panelfm.core.vfs.FileMetadata
 import com.u707t.panelfm.core.vfs.ListOptions
-import com.u707t.panelfm.core.vfs.partNameOf
 import com.u707t.panelfm.core.vfs.ProgressCallback
 import com.u707t.panelfm.core.vfs.Resumability
 import com.u707t.panelfm.core.vfs.VfsCapabilities
@@ -244,15 +243,70 @@ class WebDavVfs(
 
     // ------------------------------------------------------------------ 流
 
+    /**
+     * 服务器接受哪种临时名（v2.7.5）。
+     *
+     * 探测方式：往目标目录 PUT 一个 0 字节探测文件，2xx 就算接受，随即删掉。
+     * 405 / 403 / 501 视为「这个名字不让写」，降级到下一档。
+     * 其它错误（网络 / 认证 / 父目录不存在）**不在这里下结论** —— 当作接受，
+     * 让真实上传去报准确错误，免得把网络抖动误判成「服务器不支持」而永久退化。
+     *
+     * 结果按目录缓存：同一目录只探测一次，不会每个文件都多两次往返。
+     */
+    private val uploadModes = java.util.concurrent.ConcurrentHashMap<String, UploadMode>()
+
+    private suspend fun uploadModeFor(dir: String): UploadMode =
+        uploadModes.getOrPut(dir) { probeUploadMode(dir) }
+
+    private suspend fun probeUploadMode(dir: String): UploadMode {
+        val base = if (dir.endsWith("/")) dir else "$dir/"
+        for (mode in listOf(UploadMode.DotPart, UploadMode.PlainPart)) {
+            if (probeTempName(base + partNameOfFor("panelfm.probe", mode))) return mode
+        }
+        return UploadMode.Direct
+    }
+
+    /** @return true = 这个名字可以写（2xx），或无法判断（按可用处理）。 */
+    private suspend fun probeTempName(path: String): Boolean {
+        val url = DavHttp.url(cfg, path)
+        return try {
+            val ok = execute(
+                Request.Builder().url(url)
+                    .put(ByteArray(0).toRequestBody("application/octet-stream".toMediaType()))
+                    .build(),
+            ).use { r ->
+                when {
+                    r.isSuccessful -> true
+                    r.code == 405 || r.code == 403 || r.code == 501 -> false
+                    else -> true
+                }
+            }
+            if (ok) runCatching {
+                execute(Request.Builder().url(url).delete().build()).close()
+            }
+            ok
+        } catch (e: Exception) {
+            Logx.w("WebDavVfs", "temp-name probe failed (${e.message}); assuming usable")
+            true
+        }
+    }
+
     override fun openRead(uri: VfsUri, offset: Long, length: Long): VfsReader =
         DavReader(http, DavHttp.url(cfg, uri.path), env, uri, offset)
 
     override suspend fun openWrite(uri: VfsUri, size: Long?, offset: Long): VfsWriter {
         if (offset > 0L) throw VfsException.Unsupported("WebDAV 当前版本不支持按偏移续传上传")
+        // 先确认服务器接受哪种临时名，再决定写哪。
+        // 部分服务器（含某些反向代理 / 只放行白名单方法的网关）对**点开头文件**的 PUT 直接回
+        // 405 Method Not Allowed —— 表现为「上传同名文件 100% 失败，选覆盖也没用」。
+        // 按 点开头 → 不带点 → 直接写正式名 逐级降级，尽量保住原子替换。
+        val mode = uploadModeFor(dirOfPath(uri.path))
+        if (mode != UploadMode.DotPart) Logx.i("WebDavVfs", "upload mode for ${dirOfPath(uri.path)} = $mode")
         return DavWriter(
             http = http,
-            partUrl = DavHttp.url(cfg, partPathOf(uri.path)),
+            partUrl = DavHttp.url(cfg, partPathOf(uri.path, mode)),
             finalUrl = DavHttp.url(cfg, uri.path),
+            mode = mode,
             scope = scope,
             dispatcher = env.dispatchers.vfs,
             expectedSize = size,
@@ -295,13 +349,6 @@ class WebDavVfs(
     }
 
     companion object {
-        /** 同目录临时名：`.name.panelfm.part`（PUT 完成后 MOVE 成正式名，失败/取消不留半成品） */
-        internal fun partPathOf(filePath: String): String {
-            val idx = filePath.lastIndexOf('/')
-            val dir = if (idx >= 0) filePath.substring(0, idx + 1) else "/"
-            return dir + partNameOf(filePath.substring(idx + 1))
-        }
-
         private val XML: MediaType = "application/xml; charset=utf-8".toMediaType()
         private val BODY_PROPFIND = """
             <?xml version="1.0" encoding="utf-8"?>
@@ -422,15 +469,24 @@ class WebDavVfs(
     }
 
     /** 流式上传：write() 写入管道，OkHttp 在另一协程读管道发 HTTP（背压天然生效）。
-     *  先 PUT 到同目录 `.name.panelfm.part`，commit 时 MOVE 成正式名（原子替换）。 */
+     *  默认先 PUT 到同目录临时名，commit 时 MOVE 成正式名（原子替换）；
+     *  服务器拒绝临时名时（[mode] = Direct）直接 PUT 正式名。 */
     private class DavWriter(
         private val http: OkHttpClient,
         private val partUrl: HttpUrl,
         private val finalUrl: HttpUrl,
+        /** 临时名策略；Direct = 服务器不接受任何临时名，直接写正式名（无原子替换）。 */
+        private val mode: UploadMode,
         scope: CoroutineScope,
         private val dispatcher: kotlinx.coroutines.CoroutineDispatcher,
         private val expectedSize: Long?,
     ) : VfsWriter {
+
+        /** 是否需要先写临时文件再 MOVE。 */
+        private val usePart: Boolean get() = mode != UploadMode.Direct
+
+        /** 实际 PUT 的目标：支持临时名时写临时文件，否则直接写正式名。 */
+        private val uploadUrl: HttpUrl get() = if (usePart) partUrl else finalUrl
 
         private val pipeIn = PipedInputStream(PIPE_BUFFER)
         private val pipeOut = PipedOutputStream(pipeIn)
@@ -460,7 +516,7 @@ class WebDavVfs(
                     }
                 }
             }
-            val c = http.newCall(Request.Builder().url(partUrl).put(body).build())
+            val c = http.newCall(Request.Builder().url(uploadUrl).put(body).build())
             call = c
             try {
                 c.awaitDavResponse()
@@ -502,10 +558,19 @@ class WebDavVfs(
                     runCatching { deletePart() }
                     throw when (r.code) {
                         401, 403 -> VfsException.Auth("上传被拒绝（${r.code}）", r.code)
+                        405 -> VfsException.ProtocolError(
+                            "PUT 失败：HTTP 405。服务器拒绝向该路径写入（可能是只读挂载、" +
+                                "或网关未放行 PUT 方法）：${finalUrl.encodedPath}",
+                        )
                         507 -> VfsException.Quota("服务器空间不足（507）")
                         else -> VfsException.ProtocolError("PUT 失败：HTTP ${r.code} ${r.message}")
                     }
                 }
+            }
+            if (!usePart) {
+                // 直接写正式名：没有临时文件可 MOVE，到此即完成。
+                Logx.d("WebDavVfs", "uploaded ${finalUrl.encodedPath} ($written bytes, direct)")
+                return
             }
             // 原子落位：MOVE part → 目标；个别服务器不支持 MOVE 时退化为 COPY + DELETE
             val moved = movePart(overwrite = true)
@@ -542,7 +607,16 @@ class WebDavVfs(
             false
         }
 
+        /**
+         * 清理本次未完成的上传。
+         *
+         * **只在写临时名时删除**。直接写正式名（[UploadMode.Direct]）时绝不能删：
+         * 那个名字上可能还躺着用户的原文件 —— PUT 若在写入前就被拒（405/403），
+         * 原文件是完好的，删掉等于把「上传失败」升级成「原文件也没了」。
+         * 这种情况下保留现状，由调用方报错，用户自己决定是否重试。
+         */
         private fun deletePart() {
+            if (!usePart) return
             runCatching {
                 http.newCall(Request.Builder().url(partUrl).delete().build()).execute().close()
             }
