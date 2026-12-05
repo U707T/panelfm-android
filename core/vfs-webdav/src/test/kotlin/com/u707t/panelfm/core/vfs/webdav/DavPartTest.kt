@@ -54,4 +54,35 @@ class DavPartTest {
         assertEquals("/deep/nested", dirOfPath("/deep/nested/f.bin"))
         assertEquals("/", dirOfPath("/f.bin"))
     }
+
+    // ---------------------------------------------------------------- Direct 档覆盖保护（审计 🔴1）
+
+    @Test
+    fun `临时名两档始终走原子替换，不受目标是否存在影响`() {
+        listOf(UploadMode.DotPart, UploadMode.PlainPart).forEach { mode ->
+            listOf(true, false, null).forEach { exists ->
+                assertEquals(
+                    "mode=$mode exists=$exists",
+                    DirectWritePolicy.Atomic,
+                    directWritePolicy(mode, exists),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `Direct 档覆盖已有文件必须拒绝`() {
+        // 关键回归：PUT 直接写正式名时中途失败/取消会把原文件截断，且无法回滚。
+        assertEquals(DirectWritePolicy.RefuseExisting, directWritePolicy(UploadMode.Direct, true))
+    }
+
+    @Test
+    fun `Direct 档新建文件允许写并在失败时清理半成品`() {
+        assertEquals(DirectWritePolicy.DirectNewFile, directWritePolicy(UploadMode.Direct, false))
+    }
+
+    @Test
+    fun `Direct 档无法确认目标是否存在时按存在处理`() {
+        assertEquals(DirectWritePolicy.RefuseUnknown, directWritePolicy(UploadMode.Direct, null))
+    }
 }

@@ -54,3 +54,40 @@ internal fun dirOfPath(path: String): String {
     val idx = path.lastIndexOf('/')
     return if (idx <= 0) "/" else path.substring(0, idx)
 }
+
+/**
+ * Direct 档覆盖保护策略（v2.7.6，审计 🔴1）。
+ *
+ * [UploadMode.Direct] 的 PUT 直接写目标文件名：服务器一旦接受请求体，
+ * 就会边收边写目标文件（nginx-dav / Apache mod_dav 的常见行为）。
+ * 因此**覆盖已有文件**时中途失败/取消会把原文件截断成半截，且无法回滚。
+ *
+ * 临时名两档（[UploadMode.DotPart] / [UploadMode.PlainPart]）先写临时文件再 MOVE，
+ * 失败只损失临时件，不受影响。
+ */
+internal enum class DirectWritePolicy {
+    /** 走临时名 + MOVE，原子替换，无截断风险。 */
+    Atomic,
+
+    /** Direct 档且目标不存在：本次是新建文件，中途失败时清掉半成品即可。 */
+    DirectNewFile,
+
+    /** Direct 档且目标已存在：拒绝覆盖（先删/改名目标，或换服务器/路径）。 */
+    RefuseExisting,
+
+    /** Direct 档且无法确认目标是否存在：按「可能存在」处理，同样拒绝。 */
+    RefuseUnknown,
+}
+
+/**
+ * 计算上传前置策略。
+ *
+ * @param mode 当前目录探测到的临时名策略
+ * @param targetExists 目标文件是否存在；`null` = 探测失败、无法确认
+ */
+internal fun directWritePolicy(mode: UploadMode, targetExists: Boolean?): DirectWritePolicy = when {
+    mode != UploadMode.Direct -> DirectWritePolicy.Atomic
+    targetExists == true -> DirectWritePolicy.RefuseExisting
+    targetExists == false -> DirectWritePolicy.DirectNewFile
+    else -> DirectWritePolicy.RefuseUnknown
+}

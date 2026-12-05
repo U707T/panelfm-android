@@ -294,6 +294,22 @@ class WebDavVfs(
     override fun openRead(uri: VfsUri, offset: Long, length: Long): VfsReader =
         DavReader(http, DavHttp.url(cfg, uri.path), env, uri, offset)
 
+    /**
+     * 目标是否存在（Direct 档覆盖保护用，v2.7.6）。
+     *
+     * @return true = 存在，false = 404（可以安全新建），null = 探测失败/无法确认。
+     * 无法确认时按「可能存在」处理 —— 宁可拒绝上传，也不拿原文件做赌注。
+     */
+    private suspend fun probeTargetExists(uri: VfsUri): Boolean? = try {
+        stat(uri)
+        true
+    } catch (e: VfsException.NotFound) {
+        false
+    } catch (e: Exception) {
+        Logx.w("WebDavVfs", "Direct 上传前无法确认 ${uri.path} 是否存在：${e.message}；按存在处理")
+        null
+    }
+
     override suspend fun openWrite(uri: VfsUri, size: Long?, offset: Long): VfsWriter {
         if (offset > 0L) throw VfsException.Unsupported("WebDAV 当前版本不支持按偏移续传上传")
         // 先确认服务器接受哪种临时名，再决定写哪。
@@ -302,6 +318,21 @@ class WebDavVfs(
         // 按 点开头 → 不带点 → 直接写正式名 逐级降级，尽量保住原子替换。
         val mode = uploadModeFor(dirOfPath(uri.path))
         if (mode != UploadMode.DotPart) Logx.i("WebDavVfs", "upload mode for ${dirOfPath(uri.path)} = $mode")
+        // Direct 档的 PUT 直接落正式名：覆盖已有文件时中途失败/取消会把原文件截断。
+        // 目标已存在（或无法确认）时拒绝，把「不可恢复的数据损失」降级成「可操作的报错」。
+        val targetExists = if (mode == UploadMode.Direct) probeTargetExists(uri) else false
+        when (directWritePolicy(mode, targetExists)) {
+            DirectWritePolicy.Atomic,
+            DirectWritePolicy.DirectNewFile -> Unit
+            DirectWritePolicy.RefuseExisting -> throw VfsException.Unsupported(
+                "无法安全覆盖已有文件「${uri.name}」：该服务器不接受临时文件名，直接写入时" +
+                    "中途失败会截断原文件。请先删除或重命名目标文件，或改用支持临时文件的服务器/目录。",
+            )
+            DirectWritePolicy.RefuseUnknown -> throw VfsException.ProtocolError(
+                "无法确认目标文件是否已存在（${dirOfPath(uri.path)}）：该服务器只接受直接写入，" +
+                    "为避免中途失败截断原文件已拒绝本次上传。请检查网络后重试。",
+            )
+        }
         return DavWriter(
             http = http,
             partUrl = DavHttp.url(cfg, partPathOf(uri.path, mode)),
@@ -310,6 +341,8 @@ class WebDavVfs(
             scope = scope,
             dispatcher = env.dispatchers.vfs,
             expectedSize = size,
+            // Direct 档新建文件：失败时删掉半成品（路径本来是空的，删了不会丢用户数据）
+            cleanUpFinalOnFailure = mode == UploadMode.Direct && targetExists == false,
         )
     }
 
@@ -470,7 +503,8 @@ class WebDavVfs(
 
     /** 流式上传：write() 写入管道，OkHttp 在另一协程读管道发 HTTP（背压天然生效）。
      *  默认先 PUT 到同目录临时名，commit 时 MOVE 成正式名（原子替换）；
-     *  服务器拒绝临时名时（[mode] = Direct）直接 PUT 正式名。 */
+     *  服务器拒绝临时名时（[mode] = Direct）直接 PUT 正式名。
+     *  Direct 档只允许写**目标不存在**的文件（见 [directWritePolicy]），失败时清掉半成品。 */
     private class DavWriter(
         private val http: OkHttpClient,
         private val partUrl: HttpUrl,
@@ -480,6 +514,8 @@ class WebDavVfs(
         scope: CoroutineScope,
         private val dispatcher: kotlinx.coroutines.CoroutineDispatcher,
         private val expectedSize: Long?,
+        /** Direct 档新建文件时为 true：失败清理可以直接删正式名（本次新建，删了不丢用户数据）。 */
+        private val cleanUpFinalOnFailure: Boolean,
     ) : VfsWriter {
 
         /** 是否需要先写临时文件再 MOVE。 */
@@ -550,12 +586,12 @@ class WebDavVfs(
                 upload.await()
             } catch (e: Exception) {
                 // PUT 中途失败（网络断 / 取消）：清掉半成品再抛
-                runCatching { deletePart() }
+                runCatching { cleanupAfterFailure() }
                 throw e
             }
             resp.use { r ->
                 if (!r.isSuccessful) {
-                    runCatching { deletePart() }
+                    runCatching { cleanupAfterFailure() }
                     throw when (r.code) {
                         401, 403 -> VfsException.Auth("上传被拒绝（${r.code}）", r.code)
                         405 -> VfsException.ProtocolError(
@@ -577,10 +613,10 @@ class WebDavVfs(
             if (!moved) {
                 val copied = copyPart(overwrite = true)
                 if (!copied) {
-                    runCatching { deletePart() }
+                    runCatching { cleanupAfterFailure() }
                     throw VfsException.ProtocolError("保存失败：服务器不支持 MOVE/COPY")
                 }
-                runCatching { deletePart() }
+                runCatching { cleanupAfterFailure() }
             }
             Logx.d("WebDavVfs", "uploaded ${finalUrl.encodedPath} ($written bytes)")
         }
@@ -610,15 +646,22 @@ class WebDavVfs(
         /**
          * 清理本次未完成的上传。
          *
-         * **只在写临时名时删除**。直接写正式名（[UploadMode.Direct]）时绝不能删：
-         * 那个名字上可能还躺着用户的原文件 —— PUT 若在写入前就被拒（405/403），
-         * 原文件是完好的，删掉等于把「上传失败」升级成「原文件也没了」。
-         * 这种情况下保留现状，由调用方报错，用户自己决定是否重试。
+         * - 写临时名：删临时件（安全，正式名从未被碰过）。
+         * - Direct 档新建文件（[cleanUpFinalOnFailure]）：删正式名 —— 那个路径本来是空的，
+         *   删掉只会回收半成品，不会丢用户数据。
+         * - Direct 档其余情况**绝不删**：正式名上可能还躺着用户的原文件，PUT 若在写入前
+         *   就被拒（405/403），原文件是完好的，删掉等于把「上传失败」升级成「原文件也没了」。
+         *   （覆盖已有文件的 Direct 上传已在 [openWrite] 前置拒绝，正常走不到这里。）
          */
-        private fun deletePart() {
-            if (!usePart) return
-            runCatching {
-                http.newCall(Request.Builder().url(partUrl).delete().build()).execute().close()
+        private fun cleanupAfterFailure() {
+            if (usePart) {
+                runCatching {
+                    http.newCall(Request.Builder().url(partUrl).delete().build()).execute().close()
+                }
+            } else if (cleanUpFinalOnFailure) {
+                runCatching {
+                    http.newCall(Request.Builder().url(finalUrl).delete().build()).execute().close()
+                }
             }
         }
 
@@ -629,7 +672,7 @@ class WebDavVfs(
             runCatching { call?.cancel() }          // 立即中止 HTTP，不等管道
             upload.cancel()
             runCatching { kotlinx.coroutines.withTimeoutOrNull(2000) { upload.join() } }
-            deletePart()
+            cleanupAfterFailure()
         }
 
         override fun close() {
@@ -640,7 +683,7 @@ class WebDavVfs(
                 runCatching { pipeOut.close() }
                 runCatching { pipeIn.close() }
                 upload.cancel()
-                deletePart()
+                cleanupAfterFailure()
             }
         }
 
