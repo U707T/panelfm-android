@@ -18,6 +18,7 @@ import com.u707t.panelfm.core.vfs.VfsState
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsWriter
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
+import com.u707t.panelfm.core.vfs.deleteTolerant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -356,12 +357,8 @@ class FtpVfs(
 
     override suspend fun delete(uris: List<VfsUri>, onProgress: ProgressCallback?) = withControl { c ->
         withContext(env.dispatchers.vfs) {
-            var done = 0L
-            for (u in uris) {
-                deleteRecursive(c, u.path)
-                done++
-                onProgress?.onProgress(done, uris.size.toLong())
-            }
+            // v2.7.6（审计 🟡5）：逐项继续，单项失败不中止整批。
+            deleteTolerant(uris, onProgress) { deleteRecursive(c, it.path) }
         }
     }
 

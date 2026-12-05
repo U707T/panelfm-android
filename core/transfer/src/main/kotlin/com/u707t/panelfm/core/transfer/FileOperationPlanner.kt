@@ -25,6 +25,7 @@ class FileOperationPlanner(private val locator: VfsLocator) {
         onScan: (Int, Long) -> Unit = { _, _ -> },
     ): OperationPlan {
         val items = mutableListOf<PlanItem>()
+        val skippedSymlinks = mutableListOf<VfsUri>()
         var bytes = 0L
         var files = 0
         var dirs = 0
@@ -44,12 +45,15 @@ class FileOperationPlanner(private val locator: VfsLocator) {
             val vfs = locator.find(src) ?: throw VfsException.Unsupported("源位置不可用：${src.authority}")
             val meta = vfs.stat(src)
             if (meta.isSymlink) {
+                // 顶层源是链接：保留明确拒绝，避免用户以为复制的是链接目标。
+                // （目录内的链接改为跳过，见 [collectDir] —— 一项不支持不该让整批任务失败。）
                 throw VfsException.Unsupported("暂不支持传输符号链接：${meta.name}")
             }
             val destRoot = request.destDir.child(meta.name)
             if (meta.isDirectory) {
                 collectDir(vfs = vfs, src = src, dest = destRoot, depth = 0,
                     items = items,
+                    skippedSymlinks = skippedSymlinks,
                     checkpoint = checkpoint,
                     onFile = { size ->
                         files++
@@ -66,8 +70,12 @@ class FileOperationPlanner(private val locator: VfsLocator) {
         }
 
         val fastPath = decideFastPath(request)
-        Logx.i("Planner", "items=${items.size} files=$files dirs=$dirs bytes=$bytes fastPath=$fastPath")
-        return OperationPlan(items, fastPath, bytes, files, dirCount = dirs)
+        Logx.i(
+            "Planner",
+            "items=${items.size} files=$files dirs=$dirs bytes=$bytes fastPath=$fastPath" +
+                if (skippedSymlinks.isNotEmpty()) " symlinksSkipped=${skippedSymlinks.size}" else "",
+        )
+        return OperationPlan(items, fastPath, bytes, files, dirCount = dirs, skippedSymlinks = skippedSymlinks)
     }
 
     private suspend fun collectDir(
@@ -76,6 +84,7 @@ class FileOperationPlanner(private val locator: VfsLocator) {
         dest: VfsUri,
         depth: Int,
         items: MutableList<PlanItem>,
+        skippedSymlinks: MutableList<VfsUri>,
         checkpoint: suspend () -> Unit,
         onFile: (Long) -> Unit,
         onDir: () -> Unit,
@@ -88,11 +97,15 @@ class FileOperationPlanner(private val locator: VfsLocator) {
         for (child in children) {
             checkpoint()
             if (child.isSymlink) {
-                throw VfsException.Unsupported("暂不支持传输符号链接：${child.name}")
+                // v2.7.6（审计 🟡3）：链接语义有取舍（复制链接本身 vs 复制目标），但
+                // 「一项不支持」不该升级成「整批任务失败」——跳过并在任务收尾时汇报数量。
+                skippedSymlinks += child.uri
+                Logx.i("Planner", "skip symlink: ${child.uri.path}")
+                continue
             }
             val childDest = dest.child(child.name)
             if (child.isDirectory) {
-                collectDir(vfs, child.uri, childDest, depth + 1, items, checkpoint, onFile, onDir)
+                collectDir(vfs, child.uri, childDest, depth + 1, items, skippedSymlinks, checkpoint, onFile, onDir)
             } else if (!child.isDirectory) {
                 items += PlanItem(child.uri, childDest, isDirectory = false, size = child.size.coerceAtLeast(0), depth = depth + 1, lastModified = child.lastModified)
                 onFile(child.size.coerceAtLeast(0))

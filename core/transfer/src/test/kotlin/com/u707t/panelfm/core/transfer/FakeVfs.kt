@@ -41,6 +41,9 @@ class FakeVfs(
     /** 测试钩子：read() 直接抛 IO 异常 —— 模拟传输中途断流（用于「失败后旧文件是否仍在」类回归）。 */
     var failRead: Boolean = false
 
+    /** 这些路径在 list()/stat() 里按符号链接返回（v2.7.6，审计 🟡3 的计划器回归用）。 */
+    val symlinkPaths = mutableSetOf<String>()
+
     /**
      * 测试钩子：非 null 时，每次 `read()` 真正取数据前先 `await()` 它 —— 测试可以先用
      * [readsStarted] 等到「传输已在进行中」，再调用 `cancel()`，最后 `complete()` 放行，
@@ -92,6 +95,13 @@ class FakeVfs(
         return this
     }
 
+    /** 造一个符号链接节点（指向什么不重要：计划器只看 isSymlink 标记）。 */
+    fun symlink(path: String, isDirectory: Boolean = false): FakeVfs {
+        nodes[path] = Node(isDirectory)
+        symlinkPaths += path
+        return this
+    }
+
     override suspend fun connect() = Unit
 
     override suspend fun list(uri: VfsUri, options: ListOptions): List<FileMetadata> {
@@ -105,6 +115,7 @@ class FakeVfs(
                     uri = uri.child(path.substringAfterLast('/')),
                     name = path.substringAfterLast('/'),
                     isDirectory = node.isDirectory,
+                    isSymlink = path in symlinkPaths,
                     size = if (node.isDirectory) -1 else node.size,
                 )
             }
@@ -116,6 +127,7 @@ class FakeVfs(
             uri = uri,
             name = uri.name,
             isDirectory = node.isDirectory,
+            isSymlink = uri.path in symlinkPaths,
             size = if (node.isDirectory) -1 else node.size,
         )
     }

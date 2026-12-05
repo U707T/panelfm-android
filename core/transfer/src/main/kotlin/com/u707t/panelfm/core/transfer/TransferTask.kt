@@ -81,6 +81,29 @@ class TransferTask internal constructor(
     /** Only sources whose MOVE deletion actually succeeded are excluded on resume. */
     private val movedSources = linkedSetOf<VfsUri>()
 
+    /**
+     * 已完整落盘的文件源（v2.7.6，审计 🟡2）。
+     *
+     * 暂停会让出 worker 槽位；`resume()` 由引擎把**同一个** [TransferTask] 重新入队，
+     * `run()` 会重新 `planner.plan(request)` 并从头遍历。没有这个集合时，上一轮已经
+     * commit 的文件其断点记录已被清除（`resumeStore.clearFor`），恢复时 `findFor` 返回
+     * null → 全部重读源、重写目标（100 GB 目录在 99% 暂停 → 恢复再传 99 GB）。
+     *
+     * 只记录「源文件完整落盘」：COPY 在 commit+校验成功后加入；MOVE 还要等源删除成功
+     * 才加入（删除失败要重试，不能当已完成）。目录项不记录（mkdir 幂等，重执行无害）。
+     * 注意：这是**进程内**状态，进程被杀后的冷启动恢复仍依赖单文件 `.part` 断点。
+     */
+    private val completedItems = linkedSetOf<VfsUri>()
+
+    /**
+     * 已整体完成的服务端快路径 COPY 根（v2.7.6，审计 🟡2）。
+     *
+     * `SERVER_COPY` 按顶层源逐个执行、成功后直接返回；暂停只可能落在两个根之间。
+     * 没有这个集合时，恢复会把已复制的根整棵再复制一遍（本地/网络都是整目录量级）。
+     * `SERVER_MOVE` 的已完成根由 [movedSources] 承担同样的职责。
+     */
+    private val completedCopyRoots = linkedSetOf<VfsUri>()
+
     /** Active stream is closed on user pause/cancel to interrupt blocking protocol reads. */
     private val activeReader = java.util.concurrent.atomic.AtomicReference<com.u707t.panelfm.core.vfs.VfsReader?>(null)
 
@@ -214,9 +237,15 @@ class TransferTask internal constructor(
             // 暂停挂起等待恢复（状态已由 pause() 置为「已暂停」）。
             gate.checkpoint()
             running(TaskState.Running(0, 0, "正在统计…", 0, 0, 0, -1))
-            val planRequest = if (request.op == TransferOp.MOVE && movedSources.isNotEmpty()) {
-                request.copy(sources = request.sources.filterNot { it in movedSources })
-            } else request
+            val planRequest = when {
+                // MOVE：已搬走（源删除成功）的根不用再规划
+                request.op == TransferOp.MOVE && movedSources.isNotEmpty() ->
+                    request.copy(sources = request.sources.filterNot { it in movedSources })
+                // COPY 快路径：已整体复制完的根不重复复制（v2.7.6，审计 🟡2）
+                request.op == TransferOp.COPY && completedCopyRoots.isNotEmpty() ->
+                    request.copy(sources = request.sources.filterNot { it in completedCopyRoots })
+                else -> request
+            }
             val plan = planner.plan(planRequest, checkpoint = gate::checkpoint) { count, bytes ->
                 running(TaskState.Running(0, count, "正在统计…", 0, bytes, 0, -1))
             }
@@ -257,7 +286,11 @@ class TransferTask internal constructor(
                                 FastPath.NONE -> false
                             }
                             if (success) {
-                                if (plan.fastPath == FastPath.SERVER_MOVE) movedSources += src
+                                when (plan.fastPath) {
+                                    FastPath.SERVER_MOVE -> movedSources += src
+                                    FastPath.SERVER_COPY -> completedCopyRoots += src
+                                    FastPath.NONE -> Unit
+                                }
                                 ok += itemCountForRoot(plan, src)
                                 doneBytes += bytesForRoot(plan, src)
                                 // rename 天然保留 mtime；服务端复制则显式补回文件 mtime（支持时）。
@@ -321,15 +354,45 @@ class TransferTask internal constructor(
             // 即使只有部分根目录降级，进度总量仍应使用整批原始计划的总字节数；
             // 不能只用 fallback plan，否则已完成的服务端部分会让百分比/ETA 失真。
             val totalBytes = totalPlannedBytes
+            // 目录内的符号链接在计划阶段被跳过（v2.7.6，审计 🟡3）：计入「跳过」，
+            // 任务正常完成，而不是因为树里一个链接就整批失败。
+            if (executionPlan.skippedSymlinks.isNotEmpty()) {
+                skipped += executionPlan.skippedSymlinks.size
+                Logx.w(
+                    "TransferTask",
+                    "skipped ${executionPlan.skippedSymlinks.size} symlink(s): " +
+                        executionPlan.skippedSymlinks.take(5).joinToString { it.path },
+                )
+            }
             // 慢路径：先解决顶层目录冲突并记录 source → target 映射。
             // KEEP_BOTH / SKIP 必须影响整棵子树，不能只改目录项本身。
             val dirResolution = resolveDirectoryRoots(executionPlan)
             val directoryMappings = dirResolution.mappings.toMutableList()
             val skippedRoots = dirResolution.skippedRoots.toMutableSet()
+            // 暂停恢复：过滤上一轮已完整落盘的文件（v2.7.6，审计 🟡2）。
+            // 目录项保留 —— mkdir 幂等，且目录冲突映射仍要参与本轮。
+            val pendingItems = if (completedItems.isEmpty()) {
+                executionPlan.items
+            } else {
+                executionPlan.items.filterNot { !it.isDirectory && it.source in completedItems }
+            }
+            val completedCount = executionPlan.items.size - pendingItems.size
+            if (completedCount > 0) {
+                val completedBytes = executionPlan.items
+                    .filter { !it.isDirectory && it.source in completedItems }
+                    .sumOf { it.size.coerceAtLeast(0) }
+                doneBytes += completedBytes
+                Logx.i(
+                    "TransferTask",
+                    "resume: skip $completedCount completed item(s) / $completedBytes bytes",
+                )
+            }
             var lastSampleAt = System.currentTimeMillis()
             var lastSampleBytes = doneBytes
 
-            executionPlan.items.forEachIndexed { index, item ->
+            pendingItems.forEachIndexed { pendingIndex, item ->
+                // 进度里的序号仍按整份计划计（恢复后从「第 K 项」继续，而不是回到 1）
+                val index = completedCount + pendingIndex
                 if (skippedRoots.any { root -> isSameOrDescendant(item.source, root) }) {
                     skipped++
                     return@forEachIndexed
@@ -406,6 +469,8 @@ class TransferTask internal constructor(
                                     try {
                                         vfsSrc.delete(listOf(item.source))
                                         movedSources += item.source
+                                        // 源删除成功才算 MOVE 完成；删除失败要继续重试，不能算已完成
+                                        completedItems += item.source
                                     } catch (c: VfsException.Cancelled) {
                                         throw c
                                     } catch (p: PauseSignal) {
@@ -414,6 +479,7 @@ class TransferTask internal constructor(
                                         recordFailure(item.source, "已复制但删除源失败：${e.message}", sourceCopied = true)
                                     }
                                 }
+                                // COPY 的完成标记在 transferFile 里 commit+校验成功后加（见该方法）
                             } else {
                                 skipped++
                             }
@@ -454,13 +520,19 @@ class TransferTask internal constructor(
             }
 
             gate.checkpoint()
+            val doneNote = buildList {
+                if (failedCount > 0) add("失败 $failedCount 项")
+                if (executionPlan.skippedSymlinks.isNotEmpty()) {
+                    add("跳过 ${executionPlan.skippedSymlinks.size} 个符号链接")
+                }
+            }.joinToString(" · ").ifBlank { null }
             _state.value = TaskState.Done(
                 ok = ok,
                 skipped = skipped,
                 failed = failedCount,
                 bytes = doneBytes,
                 elapsedMs = System.currentTimeMillis() - startedAt,
-                note = if (failedCount == 0) null else "失败 $failedCount 项",
+                note = doneNote,
                 failures = failed,
                 failureTotal = failedCount,
             )
@@ -979,6 +1051,9 @@ class TransferTask internal constructor(
                 runCatching { dstVfs.setModified(target, item.lastModified) }
             }
             verifyFile(item, target)
+            // v2.7.6（审计 🟡2）：COPY 已 commit + 校验成功即算完成。标记必须放在下面这次
+            // checkpoint 之前 —— 用户在 commit 后瞬间按暂停时，恢复仍不应重传这个文件。
+            if (request.op == TransferOp.COPY) completedItems += item.source
             gate.checkpoint()
             resumeStore.clearFor(item.source, target)
             return true

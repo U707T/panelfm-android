@@ -20,6 +20,7 @@ import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsWriter
 import com.u707t.panelfm.core.vfs.partNameOf
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
+import com.u707t.panelfm.core.vfs.deleteTolerant
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.withLock
@@ -203,12 +204,8 @@ class SftpVfs(
         session.metaMutex.withLock {
             val client = session.meta()
             withContext(env.dispatchers.vfs) {
-                var done = 0L
-                for (u in uris) {
-                    deleteRecursive(client, u)
-                    done++
-                    onProgress?.onProgress(done, uris.size.toLong())
-                }
+                // v2.7.6（审计 🟡5）：逐项继续，单项失败不中止整批。
+                deleteTolerant(uris, onProgress) { deleteRecursive(client, it) }
             }
         }
 

@@ -49,6 +49,13 @@ data class OperationPlan(
     val totalBytes: Long,
     val fileCount: Int,
     val dirCount: Int,
+    /**
+     * 目录内被跳过的符号链接（v2.7.6，审计 🟡3）。
+     *
+     * 旧实现遇到任何链接就抛 `Unsupported`，导致整批任务 0 项执行；
+     * 现在子项链接记为跳过、任务正常完成（顶层源仍是链接时仍明确拒绝）。
+     */
+    val skippedSymlinks: List<VfsUri> = emptyList(),
 )
 
 sealed interface TaskState {

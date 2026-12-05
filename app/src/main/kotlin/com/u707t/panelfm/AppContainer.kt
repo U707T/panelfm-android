@@ -16,12 +16,14 @@ import com.u707t.panelfm.core.data.ResumeDao
 import com.u707t.panelfm.core.data.SecretStore
 import com.u707t.panelfm.core.model.ConnectionConfig
 import com.u707t.panelfm.core.transfer.FileOperationPlanner
+import com.u707t.panelfm.core.transfer.ResumeEntry
 import com.u707t.panelfm.core.transfer.TransferEngine
 import com.u707t.panelfm.core.transfer.isActive
 import com.u707t.panelfm.core.transfer.isFinished
 import com.u707t.panelfm.core.vfs.VfsEnv
 import com.u707t.panelfm.core.vfs.VfsRegistry
 import com.u707t.panelfm.core.vfs.copyTo
+import com.u707t.panelfm.core.vfs.partNameOf
 import com.u707t.panelfm.core.vfs.local.LocalVfs
 import com.u707t.panelfm.core.vfs.ftp.FtpVfsFactory
 import com.u707t.panelfm.core.vfs.archive.ArchiveVfs
@@ -107,7 +109,9 @@ class AppContainer(val app: Application) {
     val db = PanelDb(app)
     val connectionDao = ConnectionDao(db)
     val bookmarkDao = BookmarkDao(db)
-    val resumeDao = ResumeDao(db)
+    // 断点记录删除 / 过期清理时顺带删掉目标目录里的 .part（v2.7.6，审计 🟡4）。
+    // 用 lambda 延迟取 locator：它在本属性之后才初始化，清理动作晚于容器构造。
+    val resumeDao = ResumeDao(db, partCleaner = { entry -> cleanResumePart(entry) })
     val taskRecordDao = com.u707t.panelfm.core.data.TaskRecordDao(db)
     val tabSessionDao = com.u707t.panelfm.core.data.TabSessionDao(db)
     val secretStore = SecretStore(db)
@@ -181,6 +185,27 @@ class AppContainer(val app: Application) {
     )
 
     val locator = SessionLocator(this)
+
+    /**
+     * 断点记录删除 / 过期时清理目标目录里的 `.part` 半截文件（v2.7.6，审计 🟡4）。
+     *
+     * 旧实现删除记录只删数据库行，`.part` 变成无主残片：默认「不显示隐藏文件」下
+     * 用户看不见，只能等清应用数据。这里按记录里的 dest 反推同目录临时名并尽力删除。
+     *
+     * `SessionLocator.find` 只 peek 已打开的会话（不新建连接）：为了删一个 7 天前的
+     * 远端残片去联网/弹认证不值得；本地目标总能清掉，远端在会话仍活着时也能清掉。
+     * 失败只记日志，由 [ResumeDao] 兜住异常。
+     */
+    private suspend fun cleanResumePart(entry: ResumeEntry) {
+        val dest = entry.dest
+        val part = dest.parent?.child(partNameOf(dest.name)) ?: return
+        val vfs = locator.find(part) ?: run {
+            Logx.d("AppContainer", "resume part cleanup skipped (session closed): ${part.path}")
+            return
+        }
+        runCatching { vfs.delete(listOf(part)) }
+            .onFailure { Logx.w("AppContainer", "resume part cleanup failed ${part.path}: ${it.message}") }
+    }
 
     private val mounted = ConcurrentHashMap<String, com.u707t.panelfm.core.vfs.VirtualFileSystem>()
 

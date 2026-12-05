@@ -65,3 +65,46 @@ interface VirtualFileSystem : AutoCloseable {
 
     override fun close() {}
 }
+
+/**
+ * 批量删除的逐项容错执行（v2.7.6，审计 🟡5）。
+ *
+ * 旧实现 6 个 VFS 的 `delete(uris)` 都是 `for (u in uris) { 删除 }`：任意一项抛异常就
+ * 跳出循环 —— 勾选 20 项删到第 3 项失败（权限/占用/网络抖动）时，后 17 项完全没处理，
+ * UI 也只报一句「删除失败」，用户无法知道哪些没删。这里把「逐项继续 + 结束汇总」
+ * 收敛到一处：单项失败只记录并继续，全部跑完后抛 [VfsException.PartialFailure]，
+ * 让调用方能提示「成功 N / 失败 M（首个原因）」并刷新列表。
+ *
+ * 取消是唯一会中断整批的异常：用户的取消意图优先于「把剩下的删完」。
+ *
+ * @param deleteOne 单次删除（应包含各协议自己的递归删除目录语义）
+ * @param onProgress 每处理完一项回调一次（成功与失败都算「已处理」）
+ */
+suspend fun deleteTolerant(
+    uris: List<VfsUri>,
+    onProgress: ProgressCallback? = null,
+    deleteOne: suspend (VfsUri) -> Unit,
+) {
+    var succeeded = 0
+    var failed = 0
+    var firstName: String? = null
+    var firstReason: String? = null
+    for (uri in uris) {
+        try {
+            deleteOne(uri)
+            succeeded++
+        } catch (e: VfsException.Cancelled) {
+            throw e
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failed++
+            if (firstReason == null) {
+                firstName = uri.name
+                firstReason = (e as? VfsException)?.userMessage ?: e.message ?: "未知错误"
+            }
+        }
+        onProgress?.onProgress((succeeded + failed).toLong(), uris.size.toLong())
+    }
+    if (failed > 0) throw VfsException.PartialFailure(succeeded, failed, firstName, firstReason)
+}

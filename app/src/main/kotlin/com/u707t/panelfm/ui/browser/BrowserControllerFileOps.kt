@@ -147,6 +147,11 @@ fun BrowserController.deleteSelected(
                 trashed = result.recoverable
                 trashCleanupFailed = result.sourceCleanupFailed
             }
+            // 远端删除：逐项容错（v2.7.6，审计 🟡5）。旧实现任意一项失败就抛出，
+            // 后面的分组 / 后面的项都不再处理，且只报一句「删除失败」。
+            var remoteDeleted = 0
+            var remoteFailed = 0
+            var firstRemoteError: String? = null
             if (remoteOnly.isNotEmpty()) {
                 // 按 VFS 会话分组删除（选中项可能来自不同会话，旧实现只用第一个的会话 → 其余报错）
                 val bySession = remoteOnly.groupBy { uri ->
@@ -155,8 +160,27 @@ fun BrowserController.deleteSelected(
                 for ((_, group) in bySession) {
                     val vfs = container.locator.find(group.first())
                         ?: throw VfsException.Unsupported("会话不可用：${group.first().authority}")
-                    withContext(container.dispatchers.vfs) { vfs.delete(group) }
+                    try {
+                        withContext(container.dispatchers.vfs) { vfs.delete(group) }
+                        remoteDeleted += group.size
+                    } catch (e: VfsException.PartialFailure) {
+                        remoteDeleted += e.succeeded
+                        remoteFailed += e.failed
+                        if (firstRemoteError == null) firstRemoteError = e.userMessage
+                    } catch (e: Exception) {
+                        remoteFailed += group.size
+                        if (firstRemoteError == null) {
+                            firstRemoteError = (e as? VfsException)?.userMessage ?: e.message ?: "未知错误"
+                        }
+                    }
                 }
+            }
+            if (remoteFailed > 0) {
+                // 部分成功：刷新列表（已删掉的不该继续显示），并给出计数与首个原因
+                clearSelection(side)
+                load(side)
+                showStatus("已删除 ${trashed + remoteDeleted} 项，$remoteFailed 项失败：${firstRemoteError.orEmpty()}")
+                return@launch
             }
             showStatus(
                 when {

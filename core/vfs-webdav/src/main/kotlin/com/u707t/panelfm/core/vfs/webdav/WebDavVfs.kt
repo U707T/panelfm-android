@@ -16,6 +16,7 @@ import com.u707t.panelfm.core.vfs.VfsState
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsWriter
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
+import com.u707t.panelfm.core.vfs.deleteTolerant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -187,12 +188,8 @@ class WebDavVfs(
      * 目录改为「先递归删子项，再删目录自身」，每个请求都只带 path、语义由客户端保证。
      */
     override suspend fun delete(uris: List<VfsUri>, onProgress: ProgressCallback?) = withContext(env.dispatchers.vfs) {
-        var done = 0L
-        for (u in uris) {
-            deleteRecursive(u)
-            done++
-            onProgress?.onProgress(done, uris.size.toLong())
-        }
+        // v2.7.6（审计 🟡5）：逐项继续，单项失败不中止整批，收尾统一汇报部分成功。
+        deleteTolerant(uris, onProgress) { deleteRecursive(it) }
     }
 
     /**

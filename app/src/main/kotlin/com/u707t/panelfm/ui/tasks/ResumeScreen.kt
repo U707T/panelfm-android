@@ -121,8 +121,8 @@ fun ResumeScreen(container: AppContainer, onBack: () -> Unit) {
             )
             else -> {
                 Text(
-                    "记录只保存「传到哪了」这个坐标；删除记录不会删除目标目录里的半截文件。" +
-                        "重新发起同一个复制即可继续传输。",
+                    "记录只保存「传到哪了」这个坐标；删除记录会同时清理目标目录里的半截文件" +
+                        "（清理失败时保留，可手动删除）。重新发起同一个复制即可继续传输。",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -156,7 +156,7 @@ fun ResumeScreen(container: AppContainer, onBack: () -> Unit) {
             title = { Text("清空断点记录？") },
             text = {
                 Text(
-                    "将删除 ${list?.size ?: 0} 条记录（不动磁盘上的半截文件）。\n" +
+                    "将删除 ${list?.size ?: 0} 条记录，并尝试清理对应的半截文件（失败时保留）。\n" +
                         "清空后再次复制同一个文件会从头开始传。",
                 )
             },

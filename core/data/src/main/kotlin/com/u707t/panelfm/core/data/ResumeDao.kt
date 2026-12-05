@@ -2,12 +2,23 @@ package com.u707t.panelfm.core.data
 
 import android.content.ContentValues
 import android.database.Cursor
+import com.u707t.panelfm.core.common.Logx
 import com.u707t.panelfm.core.transfer.ResumeEntry
 import com.u707t.panelfm.core.transfer.ResumeStore
 import com.u707t.panelfm.core.vfs.VfsUri
 
-/** 断点续传状态持久化：进程被杀也能继续（按 source→dest 路径续传，见 [ResumeStore] 注释）。 */
-class ResumeDao(private val db: PanelDb) : ResumeStore {
+/**
+ * 断点续传状态持久化：进程被杀也能继续（按 source→dest 路径续传，见 [ResumeStore] 注释）。
+ *
+ * @param partCleaner 记录被**显式删除 / 过期清理**时，尽力清掉目标目录里的 `.part`
+ *   半截文件（v2.7.6，审计 🟡4）。由 app 层注入（要用 VFS 定位到目标所在会话），
+ *   core:data 不直接依赖协议实现。清理失败只记日志，记录本身仍会删除。
+ *   注意：单文件成功后的 [clearFor] **不调用**它 —— 那时 `.part` 已被 commit 消费。
+ */
+class ResumeDao(
+    private val db: PanelDb,
+    private val partCleaner: suspend (ResumeEntry) -> Unit = {},
+) : ResumeStore {
 
     override suspend fun save(entry: ResumeEntry) {
         val values = ContentValues().apply {
@@ -41,8 +52,19 @@ class ResumeDao(private val db: PanelDb) : ResumeStore {
     }
 
     override suspend fun purgeStale(before: Long) {
+        // 先尽力清掉过期记录对应的 .part 再删行（v2.7.6，审计 🟡4）：
+        // 只删记录会让半截文件变成无主残片，默认「不显示隐藏文件」下用户根本看不见。
+        staleEntries(before).forEach { entry -> cleanupPart(entry) }
         db.writableDatabase.delete("resume_entry", "updated_at < ?", arrayOf(before.toString()))
     }
+
+    /** 过期记录（不按 source→dest 去重：同 pair 的旧行也要清掉各自可能留下的残片）。 */
+    private fun staleEntries(before: Long): List<ResumeEntry> =
+        db.readableDatabase.query(
+            "resume_entry", null, "updated_at < ?", arrayOf(before.toString()), null, null, null,
+        ).use { c ->
+            buildList { while (c.moveToNext()) c.toEntry()?.let { add(it) } }
+        }
 
     /**
      * 全部断点记录（v2.7.0「断点续传可见化」）：最近更新的在前。
@@ -78,7 +100,17 @@ class ResumeDao(private val db: PanelDb) : ResumeStore {
         return best.values.toList()
     }
 
-    override suspend fun clear(entry: ResumeEntry) = clearFor(entry.source, entry.dest)
+    override suspend fun clear(entry: ResumeEntry) {
+        // 用户主动删记录：半截文件也一起清（尽力而为），否则它会变成隐藏残片白占空间
+        cleanupPart(entry)
+        clearFor(entry.source, entry.dest)
+    }
+
+    /** 调用注入的清理器；失败只记日志，绝不让「清残片」阻碍「删记录」。 */
+    private suspend fun cleanupPart(entry: ResumeEntry) {
+        runCatching { partCleaner(entry) }
+            .onFailure { Logx.w("ResumeDao", "part cleanup failed for ${entry.dest.path}: ${it.message}") }
+    }
 
     /**
      * 行 → [ResumeEntry]。

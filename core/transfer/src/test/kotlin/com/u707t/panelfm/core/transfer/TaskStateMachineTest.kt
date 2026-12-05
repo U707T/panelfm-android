@@ -282,4 +282,127 @@ class TaskStateMachineTest {
             assertEquals("让出槽位的任务没有 run() 收尾，取消必须直接落终态", TaskState.Cancelled, t.state.value)
             scope.cancel()
         }
+
+    // ------------------------------------------------------------------ v2.7.6 P1 回归
+
+    @Test
+    fun `目录内的符号链接只跳过不失败，任务正常完成`() = runBlocking {
+        // 审计 🟡3：旧实现树里任意一项是链接就 throw Unsupported，整个任务 0 项执行。
+        val srcVfs = FakeVfs().dir("/src")
+            .file("/src/a.txt", 10)
+            .symlink("/src/link")
+        val dstVfs = FakeVfs().dir("/dst")
+        val locator = FakeLocator(mapOf("srcv" to srcVfs, "dstv" to dstVfs))
+        val planner = FileOperationPlanner(locator)
+        val request = TransferRequest(
+            sources = listOf(uri("srcv", "/src")),
+            destDir = uri("dstv", "/dst"),
+            op = TransferOp.COPY,
+            conflict = ConflictPolicy.OVERWRITE,
+        )
+
+        val plan = planner.plan(request)
+        assertEquals("符号链接应记录为跳过项", 1, plan.skippedSymlinks.size)
+        assertTrue("链接本身不该进计划项", plan.items.none { it.source.path == "/src/link" })
+
+        val task = TransferTask(
+            request = request,
+            planner = planner,
+            locator = locator,
+            resumeStore = InMemoryResumeStore(),
+        )
+        task.run()
+        val state = task.state.value as TaskState.Done
+        assertEquals("目录项 + 普通文件都应成功复制", 2, state.ok)
+        assertEquals("符号链接计入跳过", 1, state.skipped)
+        assertEquals("链接不该让任务失败", 0, state.failed)
+        assertTrue("跳过原因要可见", state.note?.contains("符号链接") == true)
+        assertTrue("其余文件必须已落盘", dstVfs.nodes.containsKey("/dst/src/a.txt"))
+    }
+
+    @Test
+    fun `顶层源是符号链接仍明确拒绝`() = runBlocking {
+        // 保留明确拒绝：避免用户以为复制的是链接目标
+        val vfs = FakeVfs().dir("/").symlink("/entry")
+        val planner = FileOperationPlanner(FakeLocator(mapOf("one" to vfs)))
+        try {
+            planner.plan(
+                TransferRequest(
+                    sources = listOf(uri("one", "/entry")),
+                    destDir = uri("one", "/dst"),
+                    op = TransferOp.COPY,
+                )
+            )
+            fail("顶层符号链接必须明确拒绝")
+        } catch (e: VfsException.Unsupported) {
+            assertTrue(e.userMessage.contains("符号链接"))
+        }
+    }
+
+    @Test
+    fun `暂停恢复不重传已完整落盘的文件`() = runBlocking {
+        // 审计 🟡2：旧实现恢复后 planner 重新规划，已 commit 的文件断点记录已清除，
+        // 于是整批重新读源 → 100 GB 目录在 99% 暂停会再传 99 GB。
+        val srcVfs = FakeVfs().dir("/src")
+            .file("/src/a.bin", 100_000)
+            .file("/src/b.bin", 100_000)
+        val dstVfs = FakeVfs().dir("/dst")
+        val locator = FakeLocator(mapOf("srcv" to srcVfs, "dstv" to dstVfs))
+        val task = TransferTask(
+            request = TransferRequest(
+                sources = listOf(uri("srcv", "/src")),
+                destDir = uri("dstv", "/dst"),
+                op = TransferOp.COPY,
+                conflict = ConflictPolicy.OVERWRITE,
+            ),
+            planner = FileOperationPlanner(locator),
+            locator = locator,
+            resumeStore = InMemoryResumeStore(),
+        )
+        // 第一个文件 commit 的瞬间暂停：run() 会在下一个 checkpoint 让出槽位
+        var paused = false
+        dstVfs.afterCommit = {
+            if (!paused) {
+                paused = true
+                task.pause()
+            }
+        }
+        task.run()
+        assertEquals("第一次 run 应在 a.bin commit 后暂停让出", TaskState.Paused, task.state.value)
+        assertEquals("暂停时只读过第一个文件", 1, srcVfs.openedReaders)
+
+        task.resume()
+        task.run()   // 模拟引擎重新入队（同一个 TransferTask 实例）
+        val state = task.state.value as TaskState.Done
+        assertEquals("两个文件都应完成", 2, state.ok)
+        assertEquals(
+            "已完整落盘的 a.bin 不该被重新读源（旧实现这里会是 3）",
+            2,
+            srcVfs.openedReaders,
+        )
+        assertTrue(dstVfs.nodes.containsKey("/dst/src/a.bin"))
+        assertTrue(dstVfs.nodes.containsKey("/dst/src/b.bin"))
+    }
+
+    @Test
+    fun `批量删除单项失败继续处理并汇报部分成功`() = runBlocking {
+        // 审计 🟡5：旧实现任意一项抛异常就跳出循环，后 17 项不处理；
+        // 这里直接验证 6 个 VFS 共用的逐项容错入口。
+        val visited = mutableListOf<String>()
+        val uris = listOf(uri("one", "/a"), uri("one", "/b"), uri("one", "/c"))
+        var failure: VfsException.PartialFailure? = null
+        try {
+            com.u707t.panelfm.core.vfs.deleteTolerant(uris) { u ->
+                visited += u.path
+                if (u.path == "/b") throw VfsException.Permission("无权限")
+            }
+        } catch (e: VfsException.PartialFailure) {
+            failure = e
+        }
+        assertEquals("失败项后面的项必须继续处理", listOf("/a", "/b", "/c"), visited)
+        assertEquals("成功计数", 2, failure?.succeeded)
+        assertEquals("失败计数", 1, failure?.failed)
+        assertTrue("UI 文案要能看出删到哪", failure!!.userMessage.contains("成功 2"))
+        assertTrue(failure.userMessage.contains("无权限"))
+    }
 }

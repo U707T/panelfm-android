@@ -28,6 +28,22 @@ sealed class VfsException(message: String, val code: Int? = null, cause: Throwab
 
     class Quota(message: String) : VfsException(message)
 
+    /**
+     * 批量操作的「部分成功」（v2.7.6，审计 🟡5）。
+     *
+     * 逐项执行不中断（取消除外），全部跑完后一次性汇报：调用方据此提示
+     * 「成功 N / 失败 M（首个原因）」并刷新列表，而不是只看到一句「删除失败」。
+     */
+    class PartialFailure(
+        val succeeded: Int,
+        val failed: Int,
+        val firstName: String?,
+        val firstReason: String?,
+    ) : VfsException(
+        "成功 $succeeded 项 / 失败 $failed 项" +
+            (firstReason?.let { "（首个：${firstName ?: "?"}：$it）" } ?: ""),
+    )
+
     class Io(message: String, cause: Throwable? = null) : VfsException(message, cause = cause)
 
     class IllegalArgument(message: String) : VfsException(message)
@@ -56,6 +72,7 @@ sealed class VfsException(message: String, val code: Int? = null, cause: Throwab
                 is Unsupported -> msg
                 is Cancelled -> "已取消"
                 is Quota -> msg
+                is PartialFailure -> msg
                 is Io -> "读写失败：$msg"
                 is IllegalArgument -> msg
             }

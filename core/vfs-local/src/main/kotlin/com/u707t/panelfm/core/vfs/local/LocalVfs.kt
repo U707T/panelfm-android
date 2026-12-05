@@ -20,6 +20,7 @@ import com.u707t.panelfm.core.vfs.VfsState
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsWriter
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
+import com.u707t.panelfm.core.vfs.deleteTolerant
 import com.u707t.panelfm.core.vfs.VfsFileIdentityResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -196,13 +197,13 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
     }
 
     override suspend fun delete(uris: List<VfsUri>, onProgress: ProgressCallback?) = withContext(env.dispatchers.io) {
-        var done = 0L
-        for (u in uris) {
+        // v2.7.6（审计 🟡5）：逐项继续，单项失败不中止整批（极速删除 20 个文件时
+        // 第 3 个失败不该让后 17 个不处理，也不该让用户看不出删到哪）。
+        deleteTolerant(uris, onProgress) { u ->
             val f = toFile(u)
-            if (!f.exists() && !Files.isSymbolicLink(f.toPath())) continue
-            if (!deleteRecursively(f)) throw VfsException.Permission("删除失败：${u.displayPath}")
-            done++
-            onProgress?.onProgress(done, uris.size.toLong())
+            if (f.exists() || Files.isSymbolicLink(f.toPath())) {
+                if (!deleteRecursively(f)) throw VfsException.Permission("删除失败：${u.displayPath}")
+            }
         }
     }
 

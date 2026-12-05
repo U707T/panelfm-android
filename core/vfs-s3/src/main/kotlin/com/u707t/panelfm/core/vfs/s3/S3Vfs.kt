@@ -18,6 +18,7 @@ import com.u707t.panelfm.core.vfs.VfsState
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsWriter
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
+import com.u707t.panelfm.core.vfs.deleteTolerant
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -194,13 +195,13 @@ class S3Vfs(
     }
 
     override suspend fun delete(uris: List<VfsUri>, onProgress: ProgressCallback?) {
-        var done = 0L
-        for (u in uris) {
-            val bucket = bucketOf(u) ?: continue
-            val key = keyOf(u)
-            withContext(env.dispatchers.vfs) { deleteRecursive(bucket, key) }
-            done++
-            onProgress?.onProgress(done, uris.size.toLong())
+        // v2.7.6（审计 🟡5）：逐项继续，单项失败不中止整批。
+        deleteTolerant(uris, onProgress) { u ->
+            val bucket = bucketOf(u)
+            if (bucket != null) {
+                val key = keyOf(u)
+                withContext(env.dispatchers.vfs) { deleteRecursive(bucket, key) }
+            }
         }
     }
 
