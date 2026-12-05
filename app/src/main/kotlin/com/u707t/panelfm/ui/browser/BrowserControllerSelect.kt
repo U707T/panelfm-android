@@ -182,7 +182,8 @@ fun BrowserController.addBookmark(side: PaneSide) {
     } else {
         pane.tab.connectionId
     }
-    runCatching {
+    // v2.7.6（审计 🟡11）：写库失败（磁盘满 / SQLite busy / corrupt）不能报「已添加书签」
+    val added = runCatching {
         container.bookmarkDao.add(
             com.u707t.panelfm.core.data.Bookmark(
                 id = 0,
@@ -193,6 +194,10 @@ fun BrowserController.addBookmark(side: PaneSide) {
             )
         )
     }
+    if (added.isFailure || (added.getOrNull() ?: -1L) <= 0L) {
+        showStatus("书签写入失败：${added.exceptionOrNull()?.message ?: "数据库不可写"}")
+        return
+    }
     showStatus(
         if (fromArchive) "压缩包内不能直接收藏，已添加所在目录：${target.displayPath}"
         else "已添加书签：${target.displayPath}",
@@ -200,8 +205,14 @@ fun BrowserController.addBookmark(side: PaneSide) {
 }
 
 fun BrowserController.removeBookmark(id: Long) {
-    runCatching { container.bookmarkDao.delete(id) }
-    showStatus("已删除书签")
+    val removed = runCatching { container.bookmarkDao.delete(id) }
+    if (removed.isFailure) {
+        showStatus("删除书签失败：${removed.exceptionOrNull()?.message ?: "数据库不可写"}")
+    } else if ((removed.getOrNull() ?: 0) <= 0) {
+        showStatus("书签已不存在（可能已被删除）")
+    } else {
+        showStatus("已删除书签")
+    }
 }
 
 /** 书签拖动排序（MT 0x7f110140「长按后拖动排序」） */
@@ -263,8 +274,12 @@ internal fun BrowserController.connectionForStoredPath(uri: VfsUri, savedId: Lon
 
 /** 清空全部书签（书签抽屉 ⋮ →「清空书签」） */
 fun BrowserController.clearBookmarks() {
-    runCatching { container.bookmarkDao.clear() }
-    showStatus("已清空书签")
+    val cleared = runCatching { container.bookmarkDao.clear() }
+    if (cleared.isFailure) {
+        showStatus("清空书签失败：${cleared.exceptionOrNull()?.message ?: "数据库不可写"}")
+    } else {
+        showStatus("已清空书签")
+    }
 }
 
 /** 从「最近」里移除一条记录（书签抽屉长按行 →「从最近中移除」） */

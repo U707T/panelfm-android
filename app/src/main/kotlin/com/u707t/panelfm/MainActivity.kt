@@ -62,7 +62,7 @@ class MainActivity : ComponentActivity() {
             intent?.action == Intent.ACTION_SEND_MULTIPLE
         // 「点传输结果通知」：置一次性标记，由 AppRoot 组合时消费并推到任务页。
         if (intent?.getBooleanExtra(EXTRA_OPEN_TASKS, false) == true) {
-            container.pendingOpenTasks = true
+            container.requestOpenTasks()
         }
         if (incomingView || incomingSend) {
             // 设置（含「定位原文件」开关）是异步首读。冷启动直接处理会用到保守初值，
@@ -129,7 +129,7 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         // 应用已运行时点「传输结果」通知：同样置一次性标记
         if (intent.getBooleanExtra(EXTRA_OPEN_TASKS, false)) {
-            container.pendingOpenTasks = true
+            container.requestOpenTasks()
         }
         container.incoming.handle(intent)
     }

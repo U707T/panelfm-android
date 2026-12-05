@@ -4,6 +4,7 @@ import android.app.Application
 import com.u707t.panelfm.core.common.AppDirs
 import com.u707t.panelfm.core.common.Logx
 import com.u707t.panelfm.core.common.sha256Hex
+import com.u707t.panelfm.core.common.sweepStaleFiles
 import com.u707t.panelfm.core.common.PanelDispatchers
 import com.u707t.panelfm.core.data.AppSettings
 import com.u707t.panelfm.core.data.BookmarkDao
@@ -145,14 +146,30 @@ class AppContainer(val app: Application) {
     var notifyOnTransferDone: Boolean = true
 
     /**
-     * 「点传输结果通知 → 打开任务页」（v2.7.0）。
+     * 「点传输结果通知 → 打开任务页」（v2.7.0；v2.7.6 审计 🟡8 改为可观察状态）。
      *
      * `TransferDoneNotifier` 的 contentIntent 带 `EXTRA_OPEN_TASKS`，但 MainActivity 只有一个
      * Activity、导航栈在 Compose 里（`AppRoot`），没法从 Intent 直接改。
-     * 这里用一次性标记：MainActivity 读 intent 置位，`AppRoot` 组合时消费一次。
+     *
+     * 旧实现是普通 `@Volatile Boolean`：冷启动能读到，但**热启动**（onNewIntent 置位）时
+     * Compose 不会因它重组，`AppRoot` 的 `LaunchedEffect(Unit)` 也只在首次组合执行 ——
+     * 点通知像没反应。现在改成 StateFlow，`AppRoot` 订阅后用 [consumeOpenTasks] 消费一次
+     * （旋转/重组不会重复入栈）。
      */
-    @Volatile
-    var pendingOpenTasks: Boolean = false
+    private val _pendingOpenTasks = MutableStateFlow(false)
+    val pendingOpenTasks: StateFlow<Boolean> = _pendingOpenTasks
+
+    /** 通知点击入口（MainActivity onCreate / onNewIntent 调用）：只置位，导航由 AppRoot 做。 */
+    fun requestOpenTasks() {
+        _pendingOpenTasks.value = true
+    }
+
+    /** 消费一次「打开任务页」请求；返回 true 表示本次确实是新请求。 */
+    fun consumeOpenTasks(): Boolean {
+        if (!_pendingOpenTasks.value) return false
+        _pendingOpenTasks.value = false
+        return true
+    }
 
     /**
      * 冷启动时发现的「未完成任务」（v2.7.0）。
@@ -307,7 +324,7 @@ class AppContainer(val app: Application) {
         // 挂在调用点必然漏掉裸 enqueue。
         engine.enqueueGate = { _ ->
             if (transferWifiOnly && !LocalNetwork.isOnWifi(app)) {
-                "已开启「仅 Wi-Fi 传输」：当前是移动数据，已取消（可在设置里关闭）"
+                "已开启「仅 Wi-Fi 传输」：当前网络不是 Wi-Fi/有线（或 VPN 底层为计费网络），已取消（可在设置里关闭）"
             } else null
         }
         // 「清空任务列表」才真删记录（自动收场不删，见 onRemoved 的 KDoc）
@@ -427,6 +444,8 @@ class AppContainer(val app: Application) {
                 }
                 sweep(appDirs.tmpDir, "convert-", "apk-convert-")
                 sweep(appDirs.cacheDir, "panelfm-export-")
+                // 压缩包整包缓存（v2.7.6，审计 🟡12）：单独目录 + 3 天窗口，避免只增不减
+                runCatching { sweepStaleFiles(java.io.File(appDirs.tmpDir, "archives")) }
             }
         }
         // 定期回收空闲网络会话
@@ -694,10 +713,16 @@ class AppContainer(val app: Application) {
                 // The source version is part of the filename. Unknown versions get a unique key,
                 // so a failed/partial download can never be mistaken for a later cache hit.
                 val prefix = host.toString().hashCode().toString(16)
-                val name = "$prefix-${version.cacheKey(host.toString())}-${host.name}"
-                val tmp = java.io.File(appDirs.tmpDir, name)
+                val name = "arc-$prefix-${version.cacheKey(host.toString())}-${host.name}"
+                // v2.7.6（审计 🟡12）：远端压缩包的整包副本单独放 `cache/tmp/archives/`。
+                // 旧实现直接落在 cache/tmp 根下、文件名带源版本，源一变化就生成新副本而旧副本
+                // 永不删除（一个 2 GB 的包在应用内改 3 次 ≈ 8 GB 只能靠系统清缓存）。
+                // 下载前扫一次超龄副本（保留本次目标）；3 天窗口避开仍被后台 reader 持有的包。
+                val archiveCacheDir = java.io.File(appDirs.tmpDir, "archives").apply { runCatching { mkdirs() } }
+                val tmp = java.io.File(archiveCacheDir, name)
                 val expected = meta.size.takeIf { it >= 0L }
                 if (!tmp.isFile || (expected != null && tmp.length() != expected)) {
+                    runCatching { sweepStaleFiles(archiveCacheDir, keep = tmp) }
                     writeAtomically(tmp, expectedLength = expected) { out ->
                         val reader = vfs.openRead(host)
                         try {

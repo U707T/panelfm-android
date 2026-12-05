@@ -95,6 +95,9 @@ class BrowserController(internal val container: AppContainer) {
         observeTasks()
         container.scope.launch {
             var startupApplied = false
+            // 上一次看到的「显示隐藏文件」设置：非首次发射也可能变化（设置页开关），
+            // v2.7.6（审计 🟡7）据此即时投影到两个窗格并重载。
+            var lastShowHidden: Boolean? = null
             container.settings.collect { s ->
                 com.u707t.panelfm.core.common.Fmt.showSeconds = s.showSeconds
                 // MT「保留文件时间」：引擎侧统一补进每个 TransferRequest（含解压 / 差异复制等旁路）
@@ -110,6 +113,7 @@ class BrowserController(internal val container: AppContainer) {
                 }
                 if (!startupApplied) {
                     startupApplied = true
+                    lastShowHidden = s.showHidden
                     val defaultSort = SortSpec(s.sortBy, s.sortAscending, s.dirsFirst)
                     // 读回持久化的浏览模式（老数据的 single_column 迁移在 PrefsStore.settings 里完成）
                     val savedMode = runCatching { BrowseMode.valueOf(s.browseMode) }.getOrDefault(BrowseMode.DUAL)
@@ -122,6 +126,24 @@ class BrowserController(internal val container: AppContainer) {
                     }
                     load(PaneSide.LEFT)
                     load(PaneSide.RIGHT)
+                } else if (lastShowHidden != s.showHidden) {
+                    // v2.7.6（审计 🟡7）：设置页「显示隐藏文件」开关以前只写 DataStore，
+                    // 收集器只在首次发射时投影 → 回到浏览页看不到任何变化。现在与 ⋮ 菜单
+                    // 走同一段逻辑：更新两侧标志 + 重载两侧。⋮ 菜单路径已经自己更新并
+                    // 重载过时（pane 已与新值一致）不再重复加载。
+                    lastShowHidden = s.showHidden
+                    val leftStale = pane(PaneSide.LEFT).showHidden != s.showHidden
+                    val rightStale = pane(PaneSide.RIGHT).showHidden != s.showHidden
+                    if (leftStale || rightStale) {
+                        update {
+                            it.copy(
+                                left = it.left.copy(showHidden = s.showHidden),
+                                right = it.right.copy(showHidden = s.showHidden),
+                            )
+                        }
+                        load(PaneSide.LEFT)
+                        load(PaneSide.RIGHT)
+                    }
                 }
             }
         }

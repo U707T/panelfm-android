@@ -123,6 +123,11 @@ private fun PreviewRequestContent(container: AppContainer, request: PreviewReque
     }
 
     val item = meta
+    // 图片预览可以左右翻页：翻页后顶栏标题与「定位到文件 / 外部应用」必须作用于当前那张，
+    // 而不是入参文件（v2.7.6，审计 🟡10）。非图片模式不会置位，回落到入参。
+    var pagedItem by remember(uri) { mutableStateOf<FileMetadata?>(null) }
+    val shownItem = pagedItem ?: item
+    val shownUri = shownItem?.uri ?: uri
     val resolved: PreviewMode? = if (item != null && !item.isDirectory) {
         var r = effective
         if (r == PreviewMode.AUTO) {
@@ -193,7 +198,7 @@ private fun PreviewRequestContent(container: AppContainer, request: PreviewReque
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
         // 顶栏：← 返回 · 文件名（单行省略，不会被按钮挤成竖排）· ⋮
         MtScreenTopBar(
-            title = meta?.name ?: uri.name,
+            title = shownItem?.name ?: uri.name,
             onBack = onBack,
         ) {
             Box {
@@ -270,17 +275,18 @@ private fun PreviewRequestContent(container: AppContainer, request: PreviewReque
                     }
                     // 「定位此文件」：跳回列表并高亮它（不进多选，只是指路）。
                     // 必须 onBack()：只改 browser 状态而不离开预览页，用户看不到任何变化。
-                    if (uri.scheme == "local") {
+                    // 用 shownUri：图片翻页后作用于当前那张（v2.7.6，审计 🟡10）。
+                    if (shownUri.scheme == "local") {
                         ClaudeMenuItem(label = "定位到文件", icon = MtIcon.FOLDER) {
                             modeMenu = false
-                            val parent = uri.parent
+                            val parent = shownUri.parent
                             if (parent == null) {
                                 error = "该文件位于根目录，无法定位"
                             } else {
                                 container.browser.revealIn(
                                     container.browser.state.value.focused,
                                     parent,
-                                    uri,
+                                    shownUri,
                                     connectionId = null,
                                     label = null,
                                 )
@@ -288,10 +294,10 @@ private fun PreviewRequestContent(container: AppContainer, request: PreviewReque
                             }
                         }
                     }
-                    if (uri.scheme == "local") {
+                    if (shownUri.scheme == "local") {
                         ClaudeMenuItem(label = "外部应用", icon = MtIcon.SHARE) {
                             modeMenu = false
-                            val file = runCatching { File(container.localVfs.absolutePath(uri)) }.getOrNull()
+                            val file = runCatching { File(container.localVfs.absolutePath(shownUri)) }.getOrNull()
                             if (file == null || !file.exists()) {
                                 error = "文件不存在（可能已被移动或删除）"
                             } else {
@@ -300,7 +306,7 @@ private fun PreviewRequestContent(container: AppContainer, request: PreviewReque
                                     error = "无法生成打开链接"
                                 } else {
                                     val intent = Intent(Intent.ACTION_VIEW)
-                                        .setDataAndType(shareUri, meta?.mimeType ?: "*/*")
+                                        .setDataAndType(shareUri, shownItem?.mimeType ?: "*/*")
                                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         // 不把 PanelFM 自己列进「外部应用」（新增 ACTION_VIEW filter 后会自环）
                                         .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, selfExclusion(context))
@@ -320,7 +326,7 @@ private fun PreviewRequestContent(container: AppContainer, request: PreviewReque
             item == null -> LoadingState()
             item.isDirectory -> Text("这是一个文件夹：${uri.displayPath}", Modifier.padding(16.dp))
             else -> when (resolved) {
-                PreviewMode.IMAGE -> ImagePreview(container, item)
+                PreviewMode.IMAGE -> ImagePreview(container, item) { pagedItem = it }
                 PreviewMode.ARCHIVE -> Text("压缩包：请返回列表后点击它进入内部浏览", Modifier.padding(16.dp))
                 PreviewMode.SYSTEM -> Text("已交给系统应用打开（若未弹出，请检查是否有可用应用）", Modifier.padding(16.dp))
                 PreviewMode.OFFICE -> Text("文档预览（只读）", Modifier.padding(16.dp))
@@ -340,7 +346,12 @@ private const val MAX_IMAGE_SIZE = 32L * 1024 * 1024
  *  - 大图流式采样解码（不整包进内存）
  */
 @Composable
-private fun ImagePreview(container: AppContainer, item: FileMetadata) {
+private fun ImagePreview(
+    container: AppContainer,
+    item: FileMetadata,
+    /** 当前页变化回调：把「正在看的那张」回传给外层，供顶栏标题与菜单动作用（审计 🟡10）。 */
+    onPageChanged: (FileMetadata) -> Unit,
+) {
     // 同目录图片列表（左右滑动切图用；加载完成前不组装 Pager，避免初始页错位）
     var siblings by remember(item.uri.parent) { mutableStateOf<List<FileMetadata>?>(null) }
     var initialPage by remember(item.uri) { mutableStateOf(0) }
@@ -366,6 +377,7 @@ private fun ImagePreview(container: AppContainer, item: FileMetadata) {
         val effective = if (list.any { it.uri == item.uri }) list else listOf(item)
         siblings = effective
         initialPage = effective.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0)
+        effective.getOrNull(initialPage)?.let(onPageChanged)
     }
 
     val list = siblings
@@ -378,12 +390,13 @@ private fun ImagePreview(container: AppContainer, item: FileMetadata) {
         initialPage = initialPage.coerceIn(0, (list.size - 1).coerceAtLeast(0)),
         pageCount = { list.size },
     )
-    // 缩放状态按页重置（翻页后回到适应窗口）
+    // 缩放状态按页重置（翻页后回到适应窗口）；同时把当前页回传给外层（审计 🟡10）
     var scale by remember { mutableStateOf(1f) }
     var offset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
     LaunchedEffect(pagerState.currentPage) {
         scale = 1f
         offset = androidx.compose.ui.geometry.Offset.Zero
+        list.getOrNull(pagerState.currentPage)?.let(onPageChanged)
     }
 
     Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black)) {

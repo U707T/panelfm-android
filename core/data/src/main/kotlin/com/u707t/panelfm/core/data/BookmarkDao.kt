@@ -28,9 +28,9 @@ class BookmarkDao(private val db: PanelDb) {
         },
     )
 
-    fun delete(id: Long) {
+    /** @return 实际删除的行数（v2.7.6，审计 🟡11：调用方据此如实提示成功/失败）。 */
+    fun delete(id: Long): Int =
         db.writableDatabase.delete("bookmark", "id = ?", arrayOf(id.toString()))
-    }
 
     /**
      * 长按后拖动排序（MT `0x7f110140`）：按给定 id 顺序写回 `sort_order`。
@@ -53,10 +53,10 @@ class BookmarkDao(private val db: PanelDb) {
      * 清空全部书签（书签抽屉 ⋮ →「清空书签」；MT 的批量删除语义 `0x7f1105a8`）。
      *
      * 只删 `bookmark` 表，不动路径历史 —— 「最近」是另一份数据，清书签不该顺带清历史。
+     *
+     * @return 实际删除的行数（v2.7.6，审计 🟡11）
      */
-    fun clear() {
-        db.writableDatabase.delete("bookmark", null, null)
-    }
+    fun clear(): Int = db.writableDatabase.delete("bookmark", null, null)
 
     /**
      * 路径历史：记录访问过的目录（用于「最近使用」与书签建议）。

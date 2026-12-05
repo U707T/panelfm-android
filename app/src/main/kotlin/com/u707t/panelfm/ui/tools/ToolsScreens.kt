@@ -128,9 +128,16 @@ fun TrashScreen(container: AppContainer, onBack: () -> Unit) {
                 TextButton(onClick = {
                     confirmPurgeAll = false
                     scope.launch {
-                        container.trash.purgeAll()
+                        // v2.7.6（审计 🟡11）：按真实结果提示，删不掉时不能假装已清空
+                        val left = runCatching { container.trash.purgeAll() }.getOrElse { -1 }
                         version++
-                        container.browser.showStatus("已清空回收站")
+                        container.browser.showStatus(
+                            when {
+                                left == 0 -> "已清空回收站"
+                                left > 0 -> "有 $left 项未能删除（权限 / 占用），仍留在回收站"
+                                else -> "清空回收站失败：回收站索引写入失败，请重试"
+                            },
+                        )
                     }
                 }) { Text("清空", color = MaterialTheme.colorScheme.error) }
             },
@@ -146,9 +153,13 @@ fun TrashScreen(container: AppContainer, onBack: () -> Unit) {
                 TextButton(onClick = {
                     purgeTarget = null
                     scope.launch {
-                        container.trash.purge(entry)
+                        // v2.7.6（审计 🟡11）：删除失败（权限 / 占用）要如实提示
+                        val ok = runCatching { container.trash.purge(entry) }.getOrDefault(false)
                         version++
-                        container.browser.showStatus("已彻底删除「${entry.name}」")
+                        container.browser.showStatus(
+                            if (ok) "已彻底删除「${entry.name}」"
+                            else "未能彻底删除「${entry.name}」：文件可能仍被占用或索引写入失败，请刷新后重试",
+                        )
                     }
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },

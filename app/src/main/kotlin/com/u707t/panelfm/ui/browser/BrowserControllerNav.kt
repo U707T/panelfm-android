@@ -522,6 +522,18 @@ fun BrowserController.recallScroll(side: PaneSide, uri: VfsUri): com.u707t.panel
 
 @Synchronized
 fun BrowserController.swapPanes() {
+    // v2.7.6（审计 🟡9）：加载中交换必须先把两侧加载收干净。
+    // 旧实现直接交换两个 PaneState：左窗格的 loading=true 搬到右窗格，而左窗格原加载
+    // 协程收尾时 updateLoad(LEFT, …) 因 pane(LEFT).uri 已变而被丢弃 —— 右窗格的 loading
+    // 没人清，遮罩 + 转圈永久留在那里，那次加载结果也丢了。
+    // 这里取消两侧作业、推进 generation（旧协程的结果一律作废）、清掉加载态，再交换。
+    loadJobs[PaneSide.LEFT]?.cancel()
+    loadJobs[PaneSide.RIGHT]?.cancel()
+    loadJobs.clear()
+    loadGeneration.getValue(PaneSide.LEFT).incrementAndGet()
+    loadGeneration.getValue(PaneSide.RIGHT).incrementAndGet()
+    updatePane(PaneSide.LEFT) { it.copy(loading = false, loadProgress = 0f) }
+    updatePane(PaneSide.RIGHT) { it.copy(loading = false, loadProgress = 0f) }
     // 先落盘两侧位置，再把记忆跟着内容一起换边（否则交换后位置记忆留在原侧 = 丢失）
     flushScroll(PaneSide.LEFT)
     flushScroll(PaneSide.RIGHT)

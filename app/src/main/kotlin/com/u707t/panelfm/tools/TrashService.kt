@@ -285,24 +285,48 @@ class TrashService(
         return File(parent, "$base (${System.currentTimeMillis()})$ext")
     }
 
-    suspend fun purge(entry: Entry) = withContext(Dispatchers.IO) {
+    /**
+     * 彻底删除一条回收站条目。
+     *
+     * v2.7.6（审计 🟡11）：返回真实结果，UI 不再无条件提示「已彻底删除」。
+     *
+     * @return true = 条目已从回收站索引移除（文件删除成功，或盘上本来就不存在）；
+     *         false = 文件删不掉（权限 / 占用）或索引写失败，条目仍留在回收站。
+     */
+    suspend fun purge(entry: Entry): Boolean = withContext(Dispatchers.IO) {
         indexMutex.withLock {
             when (removeEntryFile(entry)) {
-                Removal.FAILED -> Logx.w("TrashService", "purge failed: ${entry.name}")
+                Removal.FAILED -> {
+                    Logx.w("TrashService", "purge failed: ${entry.name}")
+                    false
+                }
                 // DELETED / MISSING 都要把条目从索引摘掉：MISSING 是「盘上已经没了」的死条目，
                 // 旧实现只在删除成功时更新索引 → 死条目永远留在列表里、还占着容量统计。
                 else -> if (!save(list().filterNot { it.id == entry.id })) {
                     Logx.w("TrashService", "purge index update failed: ${entry.name}")
+                    false
+                } else {
+                    true
                 }
             }
         }
     }
 
-    suspend fun purgeAll() = withContext(Dispatchers.IO) {
+    /**
+     * 清空回收站。
+     *
+     * @return 仍留在回收站、没能删掉的条目数；`-1` = 索引写入失败（列表可能与磁盘不一致）。
+     */
+    suspend fun purgeAll(): Int = withContext(Dispatchers.IO) {
         indexMutex.withLock {
             // 只保留「真的删不掉」的（权限 / 占用）；已经不存在的条目直接摘掉
             val remaining = list().filter { removeEntryFile(it) == Removal.FAILED }
-            if (!save(remaining)) Logx.w("TrashService", "purgeAll index update failed")
+            if (!save(remaining)) {
+                Logx.w("TrashService", "purgeAll index update failed")
+                -1
+            } else {
+                remaining.size
+            }
         }
     }
 

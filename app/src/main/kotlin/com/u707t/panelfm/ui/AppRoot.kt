@@ -130,12 +130,12 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
     val push: (Screen) -> Unit = { stack = stack + it }
     val pop: () -> Unit = { if (stack.size > 1) stack = stack.dropLast(1) }
 
-    // 「点传输结果通知」：消费一次性标记并跳到任务页（v2.7.0）。
-    // 放在组合期一次性检查：通知点击可能是冷启动（MainActivity.onCreate 置位）
-    // 也可能是热启动（onNewIntent 置位），两条路都在这里收口。
-    LaunchedEffect(Unit) {
-        if (container.pendingOpenTasks) {
-            container.pendingOpenTasks = false
+    // 「点传输结果通知」：消费一次性请求并跳到任务页（v2.7.0）。
+    // v2.7.6（审计 🟡8）：改为订阅 StateFlow —— 旧实现用普通布尔 + LaunchedEffect(Unit)，
+    // 热启动（进程还活着时点通知）不会触发重组，点了没反应。冷启动 / 热启动现在同一入口。
+    val pendingOpenTasks by container.pendingOpenTasks.collectAsState()
+    LaunchedEffect(pendingOpenTasks) {
+        if (pendingOpenTasks && container.consumeOpenTasks()) {
             stack = stack + Screen.Tasks
         }
     }
