@@ -8,7 +8,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import com.u707t.panelfm.MainActivity
 import com.u707t.panelfm.PanelApp
 import com.u707t.panelfm.core.common.Fmt
@@ -28,16 +30,19 @@ import kotlinx.coroutines.launch
  *  - 有任务在跑时把 App 提升到前台（dataSync），通知栏显示进度/速率/当前文件
  *  - 任务全部结束或取消后自动降级退出
  *  - 纯本地实现，不引入 WorkManager / 任何统计 SDK
+ *
+ * ## 硬约束（v2.7.4 真机崩溃的根因）
+ *
+ * `startForegroundService()` 之后，系统只给 **5 秒** 调 `startForeground()`。
+ * 超时或「服务被 stop 掉了但从未进前台」都会抛
+ * `ForegroundServiceDidNotStartInTimeException`，而它是 **RemoteServiceException**，
+ * 由系统在 ActivityThread 主线程抛出 —— 应用直接崩，没有任何 catch 机会。
+ *
+ * 因此本类所有「收场」路径都必须先确认已经进过前台（见 [enterForeground]）：
+ *  - 任务在服务起来之前就结束（毫秒级失败/取消，最常见）→ 仍先进前台再 stopSelf；
+ *  - 外部（AppContainer）在 Starting 阶段不得 stopService —— 由
+ *    [foregroundAction] 保证，这里只负责自己收场。
  */
-enum class TransferForegroundStatus { Stopped, Starting, Running, Failed, TimedOut }
-
-/** Service lifecycle is asynchronous; callers must observe this state instead of trusting startService(). */
-object TransferForegroundState {
-    private val mutableStatus = kotlinx.coroutines.flow.MutableStateFlow(TransferForegroundStatus.Stopped)
-    val status: kotlinx.coroutines.flow.StateFlow<TransferForegroundStatus> = mutableStatus
-    internal fun publish(value: TransferForegroundStatus) { mutableStatus.value = value }
-}
-
 class TransferService : Service() {
 
     /**
@@ -51,6 +56,14 @@ class TransferService : Service() {
     private var collectJob: Job? = null
     @Volatile private var timeoutHandled = false
 
+    /**
+     * 是否已经成功调用过 `startForeground()`。
+     *
+     * 这个标记决定「能不能安全收场」：为 false 时直接 stopSelf() 会踩 5 秒硬约束。
+     * 由 [enterForeground] 置位，只在主线程读写。
+     */
+    private var foregrounded = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -62,6 +75,10 @@ class TransferService : Service() {
             container.engine.taskEvents.collectLatest { tasks ->
                 val active = tasks.filter { needsTransferForeground(it.state.value) }
                 if (active.isEmpty()) {
+                    // ⚠️ 这条分支可能就是「首次回调」：任务在服务起来前已经全部结束
+                    // （例如一次只复制 1 项、立刻失败）。此时服务是被 startForegroundService()
+                    // 拉起来的，**必须先把前台兑现**再退出，否则系统判「5 秒内没进前台」并崩进程。
+                    if (!foregrounded) enterForeground(pendingNotification())
                     stopForegroundCompat()
                     TransferForegroundState.publish(TransferForegroundStatus.Stopped)
                     stopSelf()
@@ -87,36 +104,55 @@ class TransferService : Service() {
                     progress = progress,
                     indeterminate = progress <= 0,
                 )
-                startForegroundSafe(notification)
+                enterForeground(notification)
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 通知渠道 + 立即进入前台，避免 Android 8+ 的 ANR/崩溃。
-        // ⚠️ startForeground 失败时不能「装作没事」继续运行：系统要求
-        // startForegroundService 后 5 秒内必须进入前台，否则直接抛
-        // ForegroundServiceDidNotStartInTimeException 崩掉进程。
-        // 失败时主动 stopSelf()，让传输在应用进程内继续（数据不丢，只是没通知）。
         createChannel()
-        val ok = startForegroundSafe(buildNotification("PanelFM", "传输任务准备中…", 0, indeterminate = true))
-        if (!ok) {
+        val container = (application as PanelApp).container
+        // 走到这里说明系统已受理 startForegroundService，5 秒倒计时已经开始。
+        // 无论还有没有任务，都必须先兑现 startForeground，然后再决定是否收场 ——
+        // 任务可能在 onCreate 的收集器里就已经结束（毫秒级失败 / 取消），
+        // 此时直接 stopSelf 会留下「从未进前台」的记录，系统照样抛异常崩进程。
+        // 已进过前台就不再重复调用（onCreate 的收集器可能先跑完并已 stopSelf）。
+        if (!foregrounded && !enterForeground(pendingNotification())) {
             stopSelf()
+            return START_NOT_STICKY
+        }
+        val stillNeeded = container.engine.tasks.value.any { needsTransferForeground(it.state.value) }
+        if (!stillNeeded) {
+            // 已经兑现过前台承诺，现在可以安全退出，不留「准备中」僵尸通知。
+            stopForegroundCompat()
+            TransferForegroundState.publish(TransferForegroundStatus.Stopped)
+            stopSelf(startId)
             return START_NOT_STICKY
         }
         return START_STICKY
     }
 
-    private fun startForegroundSafe(notification: Notification): Boolean {
+    /**
+     * 唯一的前台入口：成功置 [foregrounded] 并广播 Running；失败广播 Failed 并自行收场。
+     *
+     * @return false = 没能进入前台（调用方必须停止服务，不能继续裸跑）
+     */
+    private fun enterForeground(notification: Notification): Boolean {
         val started = runCatching {
             if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+        }.recoverCatching { e ->
+            // 带 type 的重载在某些 ROM 上会因权限/类型校验抛异常；退回两参重载再试一次。
+            // 这里必须尽量成功：startForeground 抛异常 = 服务从未进前台 = 5 秒后系统照样崩进程。
+            Logx.w("TransferService", "typed startForeground failed (${e.message}), retrying without type")
+            startForeground(NOTIFICATION_ID, notification)
         }.onFailure { Logx.w("TransferService", "startForeground failed: ${it.message}") }
             .isSuccess
         if (started) {
+            foregrounded = true
             if (!timeoutHandled) TransferForegroundState.publish(TransferForegroundStatus.Running)
         } else {
             TransferForegroundState.publish(TransferForegroundStatus.Failed)
@@ -124,6 +160,10 @@ class TransferService : Service() {
         }
         return started
     }
+
+    /** 进前台用的占位通知（还没拿到任何任务信息时）。 */
+    private fun pendingNotification(): Notification =
+        buildNotification("PanelFM", "传输任务准备中…", 0, indeterminate = true)
 
     private fun stopForegroundCompat() {
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -210,10 +250,28 @@ class TransferService : Service() {
         private const val CHANNEL_ID = "panelfm.transfer"
         private const val NOTIFICATION_ID = 1001
 
-        /** @return false = 没能进入前台（调用方必须提示：任务切后台可能被系统中断） */
+        /** `startForegroundService()` 后系统给的硬期限（5 秒）留 1 秒余量。 */
+        private const val START_WATCHDOG_MS = 4_000L
+
+        private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+        /**
+         * 请求进入前台。
+         *
+         * @return false = 请求被系统拒绝（Android 12+ 后台启动限制 / 权限缺失），
+         *   调用方必须提示「切后台可能被中断」。
+         */
         fun start(context: Context): Boolean = runCatching {
             TransferForegroundState.publish(TransferForegroundStatus.Starting)
             context.startForegroundService(Intent(context, TransferService::class.java))
+            // 看门狗：服务若始终没起来（进程被杀 / 系统静默拒绝），状态会永远停在 Starting，
+            // 调用方就再也不会重试 start。4 秒后仍未 Running 就判 Failed，让下一批任务重新尝试。
+            mainHandler.postDelayed({
+                if (TransferForegroundState.status.value == TransferForegroundStatus.Starting) {
+                    Logx.w("TransferService", "service did not reach foreground within ${START_WATCHDOG_MS}ms")
+                    TransferForegroundState.publish(TransferForegroundStatus.Failed)
+                }
+            }, START_WATCHDOG_MS)
             true // request accepted only; observe TransferForegroundState.status for Running/Failed.
         }.onFailure {
             TransferForegroundState.publish(TransferForegroundStatus.Failed)

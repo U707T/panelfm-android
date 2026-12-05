@@ -10,6 +10,23 @@
 > 但**不要**再引用它们去论证「已对齐」。当前有效的差距与审计结论见 `docs/AUDIT-2026-10-08-REAUDIT.md`
 > （全量重审总文档；旧审查记录已于 2026-10-08 全部删除重建）。
 
+## v2.7.4 — 修复后台传输服务在真机上崩溃（ForegroundServiceDidNotStartInTime）
+
+### 修复
+
+- **🔴 传输期间偶发闪退（Android 17 / Xiaomi 25060RK16C 实测）**：系统抛
+  `android.app.RemoteServiceException$ForegroundServiceDidNotStartInTimeException:
+  Context.startForegroundService() did not then call Service.startForeground()`。
+  根因是**一批任务在服务进前台之前就结束**（一次只复制 1 项、且很快失败/取消时最常见）：
+  调用方看到「已无活动任务」就直接 `stopService`，服务被收走，永远没机会兑现系统给的
+  **5 秒** 进前台承诺 —— 系统随后在主线程抛 RemoteServiceException，应用直接崩。
+  现在分成三条修：① `Starting` 阶段调用方**一律不许停服务**，收场交给服务自己；
+  ② 服务在「任务已空」的首次回调里**先 `startForeground` 再 `stopSelf`**，
+  先兑现承诺再退出，不再留下「从未进前台」的记录；③ 启动加 4 秒看门狗，
+  服务若始终没起来就把状态判 `Failed`，避免状态卡在 `Starting` 后再也不重试。
+- 顺带把「任务全结束但状态停在 Failed / TimedOut」的复位路径收敛成显式动作，
+  失败 / 超时提示仍只弹一次，不刷屏。
+
 ## v2.7.3 — 取消不再卡主线程；降级安装保留数据库并可见报错
 
 ### 修复

@@ -32,7 +32,12 @@ import com.u707t.panelfm.core.vfs.webdav.WebDavVfsFactory
 import com.u707t.panelfm.open.IncomingFileReceiver
 import com.u707t.panelfm.tools.RemoteHttpServer
 import com.u707t.panelfm.tools.TrashService
+import com.u707t.panelfm.service.TransferForegroundState
+import com.u707t.panelfm.service.TransferForegroundStatus
 import com.u707t.panelfm.service.TransferService
+import com.u707t.panelfm.service.ForegroundAction
+import com.u707t.panelfm.service.foregroundAction
+import com.u707t.panelfm.service.needsTransferForeground
 import com.u707t.panelfm.ui.browser.BrowserController
 import com.u707t.panelfm.ui.browser.ThumbCache
 import com.u707t.panelfm.ui.preview.VfsDataSourceFactory
@@ -310,39 +315,36 @@ class AppContainer(val app: Application) {
             var failedForBatch = false
             kotlinx.coroutines.flow.combine(
                 engine.taskEvents,
-                com.u707t.panelfm.service.TransferForegroundState.status,
+                TransferForegroundState.status,
             ) { tasks, status -> tasks to status }.collect { (tasks, _) ->
-                val needed = tasks.any { com.u707t.panelfm.service.needsTransferForeground(it.state.value) }
-                val status = com.u707t.panelfm.service.TransferForegroundState.status.value
-                if (!needed) {
-                    failedForBatch = false
-                    if (status == com.u707t.panelfm.service.TransferForegroundStatus.Running ||
-                        status == com.u707t.panelfm.service.TransferForegroundStatus.Starting
-                    ) TransferService.stop(app)
-                    else if (status != com.u707t.panelfm.service.TransferForegroundStatus.Stopped) {
-                        com.u707t.panelfm.service.TransferForegroundState.publish(
-                            com.u707t.panelfm.service.TransferForegroundStatus.Stopped,
-                        )
-                    }
-                } else when (status) {
-                    com.u707t.panelfm.service.TransferForegroundStatus.Stopped -> {
+                val needed = tasks.any { needsTransferForeground(it.state.value) }
+                val status = TransferForegroundState.status.value
+                when (foregroundAction(needed, status)) {
+                    ForegroundAction.Start -> {
                         if (!failedForBatch && !TransferService.start(app)) {
                             failedForBatch = true
                             browser.showStatus("后台传输通知不可用：切到后台后传输可能被系统中断")
                         }
                     }
-                    com.u707t.panelfm.service.TransferForegroundStatus.Failed,
-                    com.u707t.panelfm.service.TransferForegroundStatus.TimedOut -> {
-                        if (!failedForBatch) {
-                            failedForBatch = true
-                            browser.showStatus(
-                                if (status == com.u707t.panelfm.service.TransferForegroundStatus.TimedOut)
-                                    "后台传输达到系统时间限制，任务已停止，请回到应用后重试"
-                                else "后台传输保障已停止：切到后台后任务可能被系统中断",
-                            )
-                        }
+                    // 只在服务确实 Running 时才停。Starting 阶段停服务会让它没机会
+                    // 兑现 5 秒内 startForeground 的系统承诺 → ForegroundServiceDidNotStartInTimeException 崩进程。
+                    ForegroundAction.Stop -> TransferService.stop(app)
+                    ForegroundAction.Reset -> {
+                        failedForBatch = false
+                        TransferForegroundState.publish(TransferForegroundStatus.Stopped)
                     }
-                    else -> Unit
+                    ForegroundAction.None -> Unit
+                }
+                // 失败 / 超时只提示一次（同一批任务不刷屏）
+                if (needed && !failedForBatch &&
+                    (status == TransferForegroundStatus.Failed || status == TransferForegroundStatus.TimedOut)
+                ) {
+                    failedForBatch = true
+                    browser.showStatus(
+                        if (status == TransferForegroundStatus.TimedOut)
+                            "后台传输达到系统时间限制，任务已停止，请回到应用后重试"
+                        else "后台传输保障已停止：切到后台后任务可能被系统中断",
+                    )
                 }
             }
         }
