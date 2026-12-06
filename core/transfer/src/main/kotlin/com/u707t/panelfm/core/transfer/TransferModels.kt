@@ -96,6 +96,17 @@ sealed interface TaskState {
         val failures: List<FailedItem> = emptyList(),
         /** 失败总数（可能大于 [failures].size） */
         val failureTotal: Int = failures.size,
+        /**
+         * 实际执行并通过校验的文件数（Wave B · A1）。
+         *
+         * 光看 `verify` 只能知道「配置了 SIZE/HASH」，不能证明真的校验过：
+         * 服务端快路径（`SERVER_MOVE`）不搬字节、`VerifyMode.NONE` 不校验，
+         * 从前它们在结果里都显示成和「校验通过」一样。这里如实累计，
+         * UI 的 `verifyResultText()` 会把它渲染成「已校验 N 个，全部通过」。
+         */
+        val verifiedCount: Int = 0,
+        /** 校验失败的文件数（失败项同时会进 [failures]；这里只用于「校验结果」一行） */
+        val failedVerify: Int = 0,
     ) : TaskState
 
     data class Failed(val message: String) : TaskState
@@ -221,6 +232,13 @@ data class TransferTaskSnapshot(
     val verify: VerifyMode = VerifyMode.NONE,
     /** 目标目录 —— 「重试失败项」需要它重建请求（拿不到时为 null，重试按钮不出现） */
     val destDir: VfsUri? = null,
+    /**
+     * 暂停时已经完整落盘、恢复时会被跳过的文件项数（Wave B · A3）。
+     *
+     * 来自 `TransferTask.completedItems`（审计 🟡2 的修复产物）。**只数文件**：
+     * 目录项是 mkdir 幂等、恢复时仍会重走，不能算「已传完」。0 = 没有可跳过的完成项。
+     */
+    val completedCount: Int = 0,
 )
 
 fun TransferRequest.describe(): String {

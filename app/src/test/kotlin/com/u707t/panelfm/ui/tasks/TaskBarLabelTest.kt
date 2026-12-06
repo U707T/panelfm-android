@@ -126,9 +126,48 @@ class TaskBarLabelTest {
         val rows = taskDetailRows(
             snapshot(TaskState.Done(ok = 3, skipped = 0, failed = 0, bytes = 100, elapsedMs = 5000), subtitle = "成功 3 · 用时 0:05")
         )
-        assertEquals("结果", rows.last().label)
-        assertEquals("成功 3 · 用时 0:05", rows.last().value)
+        assertTrue(rows.any { it.label == "结果" && it.value == "成功 3 · 用时 0:05" })
         assertFalse(rows.any { it.label == "速度" })
+    }
+
+    @Test
+    fun `完成后的校验行显示实际执行结果而不是配置档位`() {
+        // A1：即使配置了 HASH，没有文件经过校验时也必须写「未校验」，不能显示成 0 失败。
+        val unverified = taskDetailRows(
+            snapshot(
+                TaskState.Done(ok = 1, skipped = 0, failed = 0, bytes = 10, elapsedMs = 5),
+                subtitle = "成功 1 · 用时 0:00",
+            ).copy(verify = com.u707t.panelfm.core.model.VerifyMode.HASH)
+        )
+        assertTrue(unverified.any { it.label == "校验" && it.value.startsWith("未校验") })
+        assertFalse(unverified.any { it.label == "校验" && it.value == "SHA-256" })
+
+        val verified = taskDetailRows(
+            snapshot(
+                TaskState.Done(
+                    ok = 2,
+                    skipped = 0,
+                    failed = 0,
+                    bytes = 10,
+                    elapsedMs = 5,
+                    verifiedCount = 2,
+                ),
+                subtitle = "成功 2 · 用时 0:00",
+            ).copy(verify = com.u707t.panelfm.core.model.VerifyMode.HASH)
+        )
+        assertTrue(verified.any { it.label == "校验" && it.value == "已校验 2 个，全部通过" })
+    }
+
+    @Test
+    fun `暂停时显示已完成项数说明恢复不重传`() {
+        // A3：completedCount > 0 时给「已完成 M 项，继续时不会重传」。
+        val rows = taskDetailRows(
+            snapshot(TaskState.Paused, retainedStats = "1/3 项 · 1 M / 3 M").copy(completedCount = 1)
+        )
+        assertTrue(rows.any { it.label == "断点" && it.value.contains("已完成 1 项") })
+        // 没有已完成项时不显示这行（不编造 0 项）
+        val empty = taskDetailRows(snapshot(TaskState.Paused))
+        assertFalse(empty.any { it.label == "断点" })
     }
 
     @Test

@@ -101,7 +101,9 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
               conflict TEXT NOT NULL DEFAULT 'ASK',
               ok_count INTEGER NOT NULL DEFAULT 0,
               skipped_count INTEGER NOT NULL DEFAULT 0,
-              failed_count INTEGER NOT NULL DEFAULT 0
+              failed_count INTEGER NOT NULL DEFAULT 0,
+              verified_count INTEGER NOT NULL DEFAULT 0,
+              failed_verify INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -154,7 +156,7 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // 所有迁移都是加法式（v5 只是增加带 DEFAULT 的列），旧版本可以安全忽略新增列。
+        // 所有迁移都是加法式（v5/v6 只是增加带 DEFAULT 的列），旧版本可以安全忽略新增列。
         // SQLiteOpenHelper 默认 onDowngrade 会直接 throw；用户用商店旧 APK 覆盖安装后，
         // 首次进入双列页 reloadConnections() 就会异常并闪退。保留 v5 数据不做破坏性回滚。
         android.util.Log.w(
@@ -217,13 +219,24 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_task_record_task_id ON task_record(task_id)")
             }
         }
+        if (oldVersion < 6) {
+            // v2.8.0（Wave B · A1）：任务记录补「校验实际结果」两列。
+            // 加法式迁移：老行取 0 = 未记录（UI 按「未校验」显示，不冒充 0 失败）。
+            listOf(
+                "verified_count INTEGER NOT NULL DEFAULT 0",
+                "failed_verify INTEGER NOT NULL DEFAULT 0",
+            ).forEach { column ->
+                runCatching { db.execSQL("ALTER TABLE task_record ADD COLUMN $column") }
+            }
+        }
     }
 
     companion object {
         /**
+         * v6（v2.8.0）：`task_record` 再补 `verified_count` / `failed_verify`（Wave B · A1）。
          * v5（v2.7.0）：`task_record` 补列 —— 任务持久化 + 冷启动恢复。
          * 老库走 [onUpgrade] 的加法式迁移，新装库直接建全量列。
          */
-        const val DB_VERSION = 5
+        const val DB_VERSION = 6
     }
 }

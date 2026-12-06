@@ -104,6 +104,16 @@ class TransferTask internal constructor(
      */
     private val completedCopyRoots = linkedSetOf<VfsUri>()
 
+    /**
+     * 校验结果（Wave B · A1）：最终通过校验的文件数，以及**重试后仍未通过**的源集合。
+     *
+     * 为什么不用「失败次数」：暂停恢复会把失败项重新传一遍，同一个文件第一次校验失败、
+     * 第二次通过时，结果里若还留着「失败 1 个」就是谎报。这里通过时把源从失败集合里移除，
+     * 最终 `failedVerify` = 集合大小，与结尾的失败明细口径一致。
+     */
+    private var verifiedCount = 0
+    private val verifyFailedSources = linkedSetOf<VfsUri>()
+
     /** Active stream is closed on user pause/cancel to interrupt blocking protocol reads. */
     private val activeReader = java.util.concurrent.atomic.AtomicReference<com.u707t.panelfm.core.vfs.VfsReader?>(null)
 
@@ -345,6 +355,8 @@ class TransferTask internal constructor(
                         note = "服务端完成",
                         failures = failed,
                         failureTotal = failedCount,
+                        verifiedCount = verifiedCount,
+                        failedVerify = verifyFailedSources.size,
                     )
                     return
                 }
@@ -535,6 +547,8 @@ class TransferTask internal constructor(
                 note = doneNote,
                 failures = failed,
                 failureTotal = failedCount,
+                verifiedCount = verifiedCount,
+                failedVerify = verifyFailedSources.size,
             )
         } catch (c: VfsException.Cancelled) {
             // 取消时保留可续传目标的 .part 与断点记录。
@@ -615,6 +629,7 @@ class TransferTask internal constructor(
             retainedStats = retained?.let { statsLine(it, withSpeed = false) }.orEmpty(),
             verify = request.verify,
             destDir = request.destDir,
+            completedCount = completedItems.size,
         )
     }
 
@@ -905,22 +920,37 @@ class TransferTask internal constructor(
     /** VerifyMode 的实际执行：SIZE 校验长度，HASH 再做 SHA-256 流式校验。 */
     private suspend fun verifyFile(item: PlanItem, target: VfsUri) {
         if (request.verify == VerifyMode.NONE) return
-        val srcVfs = locator.find(item.source) ?: throw VfsException.Unsupported("源会话已关闭")
-        val dstVfs = locator.find(target) ?: throw VfsException.Unsupported("目标会话已关闭")
-        val targetMeta = dstVfs.stat(target)
-        gate.checkpoint()
-        if (targetMeta.isDirectory || (item.size >= 0 && targetMeta.size != item.size)) {
-            throw VfsException.ProtocolError(
-                "传输校验失败：${item.source.name} 大小 ${item.size}，目标大小 ${targetMeta.size}",
-            )
-        }
-        if (request.verify == VerifyMode.HASH) {
-            val sourceHash = digest(srcVfs, item.source)
-            val targetHash = digest(dstVfs, target)
+        try {
+            val srcVfs = locator.find(item.source) ?: throw VfsException.Unsupported("源会话已关闭")
+            val dstVfs = locator.find(target) ?: throw VfsException.Unsupported("目标会话已关闭")
+            val targetMeta = dstVfs.stat(target)
             gate.checkpoint()
-            if (!sourceHash.contentEquals(targetHash)) {
-                throw VfsException.ProtocolError("传输校验失败：${item.source.name} 内容不一致")
+            if (targetMeta.isDirectory || (item.size >= 0 && targetMeta.size != item.size)) {
+                throw VfsException.ProtocolError(
+                    "传输校验失败：${item.source.name} 大小 ${item.size}，目标大小 ${targetMeta.size}",
+                )
             }
+            if (request.verify == VerifyMode.HASH) {
+                val sourceHash = digest(srcVfs, item.source)
+                val targetHash = digest(dstVfs, target)
+                gate.checkpoint()
+                if (!sourceHash.contentEquals(targetHash)) {
+                    throw VfsException.ProtocolError("传输校验失败：${item.source.name} 内容不一致")
+                }
+            }
+            // A1：真正校验通过才计数；重试后通过要把之前的失败标记撤掉（见字段 KDoc）。
+            verifiedCount++
+            verifyFailedSources.remove(item.source)
+        } catch (c: VfsException.Cancelled) {
+            throw c
+        } catch (p: PauseSignal) {
+            throw p
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 校验本身失败 / 读目标失败：都算「该文件未通过校验」，最终结果如实显示。
+            verifyFailedSources += item.source
+            throw e
         }
     }
 

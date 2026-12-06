@@ -63,6 +63,9 @@ class TaskRecordBridge(private val dao: TaskRecordDao) {
                     skipped = done?.skipped ?: 0,
                     failed = done?.failureTotal ?: done?.failed ?: 0,
                     bytes = done?.bytes ?: 0,
+                    // Wave B · A1：校验配置与实际结果一起落盘，任务从列表收走后历史仍可回看。
+                    verifiedCount = done?.verifiedCount ?: 0,
+                    failedVerify = done?.failedVerify ?: 0,
                 )
                 dao.updateStatus(task.id, status, error = errorOf(state), endedAt = System.currentTimeMillis())
             } else {

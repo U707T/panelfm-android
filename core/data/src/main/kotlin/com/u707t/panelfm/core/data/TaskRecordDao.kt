@@ -36,12 +36,37 @@ data class TaskRecord(
     val okCount: Int,
     val skippedCount: Int,
     val failedCount: Int,
+    /**
+     * 本次任务**实际通过校验**的文件数与**最终仍未通过**的校验数（Wave B · A1，v2.8.0）。
+     *
+     * 只存配置（[verify]）不能证明校验执行过：服务端快路径 / `VerifyMode.NONE` 时
+     * 一个文件都没校验，历史里却和「校验通过」长得一样。老行默认 0 = 未记录。
+     */
+    val verifiedCount: Int = 0,
+    val failedVerify: Int = 0,
 ) {
     /** 进程被杀时仍在进行：冷启动应当提示「有未完成的任务」。 */
     val resumable: Boolean get() = status in TaskRecordStatus.UNFINISHED
 
     /** 列表一行：`复制 3 项 → /sdcard/Download`（拿不到目标时只写标题）。 */
     fun summary(): String = destDir?.let { "$title → ${it.displayPath}" } ?: title
+
+    /** 本次任务「校验结果」一行（Wave B · A1）：历史与任务详情共用同一口径。 */
+    fun verifyResultText(): String = verifyResultText(verify, verifiedCount, failedVerify)
+}
+
+/**
+ * 把「校验配置 + 实际执行结果」渲染成人话（Wave B · A1）。
+ *
+ * 关键约束：**没有校验过的文件不能显示成 0 失败**。开了 HASH 但走服务端快路径、
+ * 或设置里根本没开校验时，返回明确的「未校验」而不是「失败 0 个」。
+ */
+fun verifyResultText(mode: VerifyMode, verifiedCount: Int, failedVerify: Int): String = when {
+    mode == VerifyMode.NONE -> "未校验（未开启校验）"
+    failedVerify > 0 && verifiedCount > 0 -> "已校验 $verifiedCount 个，失败 $failedVerify 个"
+    failedVerify > 0 -> "校验失败 $failedVerify 个"
+    verifiedCount > 0 -> "已校验 $verifiedCount 个，全部通过"
+    else -> "未校验（本次没有经过校验的文件）"
 }
 
 object TaskRecordStatus {
@@ -96,6 +121,8 @@ class TaskRecordDao(private val db: PanelDb) {
             put("ok_count", record.okCount)
             put("skipped_count", record.skippedCount)
             put("failed_count", record.failedCount)
+            put("verified_count", record.verifiedCount)
+            put("failed_verify", record.failedVerify)
         }
         runCatching {
             db.writableDatabase.insertWithOnConflict(
@@ -134,13 +161,23 @@ class TaskRecordDao(private val db: PanelDb) {
         }
     }
 
-    /** 终态摘要（成功 / 跳过 / 失败 / 字节）。 */
-    fun updateOutcome(taskId: String, ok: Int, skipped: Int, failed: Int, bytes: Long) {
+    /** 终态摘要（成功 / 跳过 / 失败 / 字节 / 校验结果）。 */
+    fun updateOutcome(
+        taskId: String,
+        ok: Int,
+        skipped: Int,
+        failed: Int,
+        bytes: Long,
+        verifiedCount: Int = 0,
+        failedVerify: Int = 0,
+    ) {
         val values = ContentValues().apply {
             put("ok_count", ok)
             put("skipped_count", skipped)
             put("failed_count", failed)
             put("bytes", bytes)
+            put("verified_count", verifiedCount)
+            put("failed_verify", failedVerify)
         }
         runCatching {
             db.writableDatabase.update("task_record", values, "task_id = ?", arrayOf(taskId))
@@ -231,6 +268,8 @@ class TaskRecordDao(private val db: PanelDb) {
             okCount = getIntOrZero("ok_count"),
             skippedCount = getIntOrZero("skipped_count"),
             failedCount = getIntOrZero("failed_count"),
+            verifiedCount = getIntOrZero("verified_count"),
+            failedVerify = getIntOrZero("failed_verify"),
         )
     }
 

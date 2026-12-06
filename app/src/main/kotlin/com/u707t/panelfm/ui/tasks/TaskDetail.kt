@@ -54,6 +54,16 @@ fun taskDetailRows(snapshot: TransferTaskSnapshot): List<TaskDetailRow> {
         }
         is TaskState.Done -> {
             rows += TaskDetailRow("结果", snapshot.subtitle)
+            // Wave B · A1：配置了 SIZE/HASH 不等于真的校验过（服务端快路径 / NONE 都 0 个）。
+            // 这里显示**实际执行结果**；历史页用同一口径（TaskRecord.verifyResultText）。
+            rows += TaskDetailRow(
+                "校验",
+                com.u707t.panelfm.core.data.verifyResultText(
+                    snapshot.verify,
+                    state.verifiedCount,
+                    state.failedVerify,
+                ),
+            )
             // 失败明细：最多列 3 条，其余只给总数（任务页可以「重试失败项」）
             state.failures.take(3).forEach { f ->
                 rows += TaskDetailRow("失败", "${f.source.name}：${f.reason}", isError = true)
@@ -67,6 +77,14 @@ fun taskDetailRows(snapshot: TransferTaskSnapshot): List<TaskDetailRow> {
             // 暂停时把最后一帧的字节数留在「进度」行：否则卡片只剩「已暂停」，
             // 用户看不出停在哪（v2.2.x 的副标题里还有统计，重排成键值行后容易丢）。
             if (snapshot.retainedStats.isNotBlank()) rows += TaskDetailRow("进度", snapshot.retainedStats)
+            // Wave B · A3：🟡2 修好后恢复会跳过已完成文件，这里把数量如实告诉用户，
+            // 避免「暂停后不敢恢复、以为要重来」而直接取消删断点。
+            if (snapshot.completedCount > 0) {
+                rows += TaskDetailRow(
+                    "断点",
+                    "已完成 ${snapshot.completedCount} 项，继续时不会重传",
+                )
+            }
             rows += TaskDetailRow("状态", "已暂停 · 断点已保留，点「继续」接着传")
         }
         is TaskState.Cancelling -> {
@@ -77,11 +95,14 @@ fun taskDetailRows(snapshot: TransferTaskSnapshot): List<TaskDetailRow> {
         TaskState.Queued -> rows += TaskDetailRow("状态", "排队中，等待空闲传输位")
         is TaskState.Cancelled -> rows += TaskDetailRow("状态", snapshot.subtitle)
     }
-    // 校验档位：不校验时不出这一行，避免每张卡都多一条「未校验」噪音
-    when (snapshot.verify) {
-        VerifyMode.NONE -> {}
-        VerifyMode.SIZE -> rows += TaskDetailRow("校验", "仅大小")
-        VerifyMode.HASH -> rows += TaskDetailRow("校验", "SHA-256")
+    // 校验档位：不校验时不出这一行，避免每张卡都多一条「未校验」噪音。
+    // 已完成的任务改在 Done 分支显示**实际结果**（A1），这里只管仍在进行 / 中止的状态。
+    if (state !is TaskState.Done) {
+        when (snapshot.verify) {
+            VerifyMode.NONE -> {}
+            VerifyMode.SIZE -> rows += TaskDetailRow("校验", "仅大小")
+            VerifyMode.HASH -> rows += TaskDetailRow("校验", "SHA-256")
+        }
     }
     return rows
 }

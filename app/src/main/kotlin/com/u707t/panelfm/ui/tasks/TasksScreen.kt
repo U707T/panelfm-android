@@ -18,6 +18,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,11 +27,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.u707t.panelfm.AppContainer
+import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.Logx
+import com.u707t.panelfm.core.data.TaskRecord
+import com.u707t.panelfm.core.data.TaskRecordStatus
 import com.u707t.panelfm.core.transfer.TaskState
 import com.u707t.panelfm.core.transfer.TransferTaskSnapshot
 import com.u707t.panelfm.core.transfer.hasFailures
@@ -39,11 +45,14 @@ import com.u707t.panelfm.core.transfer.isFinished
 import com.u707t.panelfm.core.transfer.itemProgress
 import com.u707t.panelfm.core.transfer.overallProgress
 import com.u707t.panelfm.core.transfer.sortedForDisplay
+import com.u707t.panelfm.core.ui.FileIcon
+import com.u707t.panelfm.core.ui.MtListRow
 import com.u707t.panelfm.core.ui.MtScreenTopBar
 import com.u707t.panelfm.core.ui.MtSpec
 import com.u707t.panelfm.core.ui.safeAreaPadding
 import com.u707t.panelfm.core.ui.ThinProgressBar
 import com.u707t.panelfm.core.vfs.VfsUri
+import com.u707t.panelfm.ui.browser.enqueueChecked
 import com.u707t.panelfm.ui.browser.enqueueGuarded
 import com.u707t.panelfm.ui.browser.transferRequest
 import kotlinx.coroutines.Dispatchers
@@ -88,6 +97,19 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
     var unfinishedAtStartup by remember {
         mutableStateOf(container.unfinishedTasksAtStartup)
     }
+    // Wave B · A2：任务历史（`task_record`）。引擎只保留进行中/失败的任务，完成的任务
+    // 8 秒后从列表收走；没有这个区块，「再来一次」和「校验结果回看」都只能在那 8 秒里用。
+    val clipboard = LocalClipboardManager.current
+    var history by remember { mutableStateOf(emptyList<TaskRecord>()) }
+    var historyRefresh by remember { mutableStateOf(0) }
+    // 任务数变化（新入队 / 收走）时也重读：重跑是异步入队的，只靠点击后立刻刷新会读到旧表。
+    LaunchedEffect(historyRefresh, ordered.size) {
+        history = withContext(Dispatchers.IO) { container.taskRecordDao.all(limit = 30) }
+    }
+    // 仍在当前任务列表里的记录不再重复出现在历史区（同一个任务不该出现两次）。
+    val activeTaskIds = ordered.map { it.id }.toSet()
+    val visibleHistory = history.filterNot { it.taskId in activeTaskIds }
+    val showEmpty = ordered.isEmpty() && visibleHistory.isEmpty()
 
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
         MtScreenTopBar(
@@ -135,14 +157,15 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
             },
         )
 
-        if (ordered.isEmpty()) {
+        if (showEmpty) {
             Text(
                 "暂无任务。\n在双列页选中文件 → 复制 / 移动到对面窗格。\n完成的传输会自动消失，失败的会留下等待处理。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(16.dp),
             )
-        } else {            LazyColumn(
+        } else {
+            LazyColumn(
                 Modifier.fillMaxSize().padding(horizontal = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(vertical = 4.dp),
@@ -170,9 +193,9 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
                                             container.browser.showStatus("无法重试复制：目标目录未知（仍会补删源）")
                                         } else {
                                             // 走 enqueueGuarded：被「仅 Wi-Fi」门禁拒绝时不弹「已重试」
-                                        container.browser.enqueueGuarded(
-                                            container.browser.transferRequest(redo, dest, snapshot.op),
-                                        )
+                                            container.browser.enqueueGuarded(
+                                                container.browser.transferRequest(redo, dest, snapshot.op),
+                                            )
                                         }
                                     }
                                     if (deleteOnly.isNotEmpty()) {
@@ -195,7 +218,57 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
                                 }
                             }
                         },
+                        onCopyFailure = {
+                            // Wave B · B1：任务详情只显示截断的 3 条，这里给完整可复制文本。
+                            val text = when (val st = snapshot.state) {
+                                is TaskState.Done -> failureReportText(snapshot.title, st.failures, st.failureTotal)
+                                is TaskState.Failed -> failureReportText(snapshot.title, st.message)
+                                else -> null
+                            }
+                            if (text == null) {
+                                container.browser.showStatus("没有可复制的失败原因")
+                            } else {
+                                clipboard.setText(AnnotatedString(text))
+                                container.browser.showStatus("失败原因已复制")
+                            }
+                        },
                     )
+                }
+                // Wave B · A2：历史记录区块。完成的任务 8 秒后从上面的列表收走，
+                // 没有它，「再来一次」与 A1 的校验结果回看就只有那 8 秒的窗口。
+                if (visibleHistory.isNotEmpty()) {
+                    item(key = "history-header") {
+                        Column(Modifier.padding(start = 4.dp, top = 10.dp, bottom = 2.dp)) {
+                            Text(
+                                "历史记录",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                "最近 ${visibleHistory.size} 条（保留 30 天）：从列表收走的任务仍可在这里重跑、回看结果",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    items(visibleHistory, key = { "history-${it.id}" }) { record ->
+                        TaskHistoryRow(
+                            record = record,
+                            onRerun = {
+                                rerunTaskRecord(container, record)
+                                historyRefresh++
+                            },
+                            onCopyFailure = {
+                                val reason = record.error
+                                if (reason.isNullOrBlank()) {
+                                    container.browser.showStatus("这条记录没有保存失败原因")
+                                } else {
+                                    clipboard.setText(AnnotatedString(failureReportText(record.title, reason)))
+                                    container.browser.showStatus("失败原因已复制")
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -252,8 +325,16 @@ private fun UnfinishedTasksBanner(
             color = MaterialTheme.colorScheme.onSecondaryContainer,
         )
         Text(
-            tasks.take(3).joinToString("\n") { "· ${it.summary()}" } +
-                if (tasks.size > 3) "\n· …等 ${tasks.size} 项" else "",
+            // Wave B · B6：不止数量 —— 带上「开始于」与保存下来的失败原因，
+            // 用户才能判断是重跑还是先看断点。
+            tasks.take(3).joinToString("\n") { task ->
+                buildString {
+                    append("· ")
+                    append(task.summary())
+                    if (task.startedAt > 0) append("（开始于 ${Fmt.fullTime(task.startedAt)}）")
+                    task.error?.takeIf { it.isNotBlank() }?.let { append("\n  上次失败：$it") }
+                }
+            } + if (tasks.size > 3) "\n· …等 ${tasks.size} 项" else "",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSecondaryContainer,
         )
@@ -276,6 +357,7 @@ private fun TaskCard(
     onCancel: () -> Unit,
     onRemove: () -> Unit,
     onRetry: () -> Unit = {},
+    onCopyFailure: () -> Unit = {},
 ) {
     val state = snapshot.state
     val overall = snapshot.overallProgress()
@@ -346,6 +428,10 @@ private fun TaskCard(
             if (state is TaskState.Done && state.failures.isNotEmpty()) {
                 TextButton(onClick = onRetry) { Text("重试失败项") }
             }
+            // Wave B · B1：完整「源 + 原因」可复制（详情只显示截断的 3 条）。
+            if ((state is TaskState.Done && state.hasFailures) || state is TaskState.Failed) {
+                TextButton(onClick = onCopyFailure) { Text("复制失败原因") }
+            }
             when (state) {
                 is TaskState.Failed, is TaskState.Done, is TaskState.Cancelled ->
                     TextButton(onClick = onRemove) { Text("移除") }
@@ -354,6 +440,90 @@ private fun TaskCard(
             }
         }
     }
+}
+
+/**
+ * 历史记录的一行（Wave B · A2）：状态 / 计数 / 时间 / 校验实际结果 + 「再来一次」。
+ *
+ * 数据来自 `task_record`（30 天保留）。历史里没有失败明细（只存了 error 摘要），
+ * 所以「复制原因」只在这条记录保存了 error 时出现 —— 不给假按钮。
+ */
+@Composable
+private fun TaskHistoryRow(
+    record: TaskRecord,
+    onRerun: () -> Unit,
+    onCopyFailure: () -> Unit,
+) {
+    MtListRow(
+        title = record.title,
+        subtitle = historySubtitle(record),
+        icon = { FileIcon(name = record.title, isDirectory = false, size = 38.dp) },
+        // 行点击不做动作：重跑会覆盖目标，必须是显式点「再来一次」，不能是误触。
+        onClick = {},
+        trailing = {
+            Row {
+                // 不可重跑时干脆不出现按钮（例如已完整成功的移动：源已不在原处）。
+                if (rerunRequestOf(record) != null) {
+                    TextButton(onClick = onRerun) {
+                        Text("再来一次", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                if (!record.error.isNullOrBlank()) {
+                    TextButton(onClick = onCopyFailure) {
+                        Text("复制原因", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        },
+    )
+}
+
+/** 历史行的副标题（纯函数，任务页与将来其它入口共用同一口径）。 */
+internal fun historySubtitle(record: TaskRecord): String {
+    val status = when (record.status) {
+        TaskRecordStatus.DONE -> "已完成"
+        TaskRecordStatus.FAILED -> "失败"
+        TaskRecordStatus.CANCELLED -> "已取消"
+        TaskRecordStatus.RUNNING -> "上次中断（传输中）"
+        TaskRecordStatus.PAUSED -> "上次中断（已暂停）"
+        TaskRecordStatus.QUEUED -> "上次中断（排队中）"
+        TaskRecordStatus.WAITING -> "上次中断（等待冲突）"
+        else -> record.status
+    }
+    val result = buildList {
+        add(status)
+        if (record.okCount > 0) add("成功 ${record.okCount}")
+        if (record.failedCount > 0) add("失败 ${record.failedCount}")
+        if (record.skippedCount > 0) add("跳过 ${record.skippedCount}")
+        record.destDir?.let { add("→ ${it.displayPath}") }
+    }.joinToString(" · ")
+    val time = if (record.endedAt > 0) Fmt.fullTime(record.endedAt) else "开始于 ${Fmt.fullTime(record.startedAt)}"
+    return buildString {
+        append(result)
+        append("\n$time")
+        // A1：历史里同样回看「实际校验结果」，不是只显示配置档位。
+        append("\n校验：${record.verifyResultText()}")
+        record.error?.takeIf { it.isNotBlank() }?.let { append("\n上次失败：$it") }
+    }
+}
+
+/** 「再来一次」：按记录重建请求，并用**当前设置**注入限速 / 保留修改时间。 */
+private fun rerunTaskRecord(container: AppContainer, record: TaskRecord) {
+    val request = rerunRequestOf(record)
+    if (request == null) {
+        container.browser.showStatus("无法重跑：记录缺少源或目标目录")
+        return
+    }
+    val settings = container.settings.value
+    // 走 enqueueChecked：与手动复制共用「仅 Wi-Fi 门禁 + 空间预检 + 冲突策略」，
+    // 空间不足时会先让用户确认，不会闷头覆盖/塞满目标。
+    container.browser.enqueueChecked(
+        request.copy(
+            preserveModifiedTime = settings.preserveModifiedTime,
+            rateLimitBytesPerSec = settings.rateLimitBytesPerSec,
+        ),
+    )
+    // 结果反馈由任务列表（新任务出现）与门禁 / 空间提示承担；这里不提前宣布「已开始」。
 }
 
 /**
