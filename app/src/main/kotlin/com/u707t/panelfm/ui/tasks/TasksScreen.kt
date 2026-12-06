@@ -21,6 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -51,11 +52,13 @@ import com.u707t.panelfm.core.ui.MtScreenTopBar
 import com.u707t.panelfm.core.ui.MtSpec
 import com.u707t.panelfm.core.ui.safeAreaPadding
 import com.u707t.panelfm.core.ui.ThinProgressBar
+import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.ui.browser.enqueueChecked
 import com.u707t.panelfm.ui.browser.enqueueGuarded
 import com.u707t.panelfm.ui.browser.transferRequest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -110,6 +113,9 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
     val activeTaskIds = ordered.map { it.id }.toSet()
     val visibleHistory = history.filterNot { it.taskId in activeTaskIds }
     val showEmpty = ordered.isEmpty() && visibleHistory.isEmpty()
+    // QA F2：「再来一次」按历史记录 id 的入队中集合。入队本身是异步的（空间预检在协程里），
+    // 连点会为同一条记录并发创建多个任务、向同一目标重复写入；点一下后按钮至少禁用 1 秒。
+    val rerunInFlight = remember { mutableStateListOf<Long>() }
 
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
         MtScreenTopBar(
@@ -254,9 +260,22 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
                     items(visibleHistory, key = { "history-${it.id}" }) { record ->
                         TaskHistoryRow(
                             record = record,
+                            rerunning = record.id in rerunInFlight,
                             onRerun = {
-                                rerunTaskRecord(container, record)
-                                historyRefresh++
+                                // 同一条记录只允许一个在途重跑（QA F2）：连点不产生第二个任务。
+                                if (record.id !in rerunInFlight) {
+                                    rerunInFlight.add(record.id)
+                                    historyRefresh++
+                                    container.scope.launch(container.dispatchers.main) {
+                                        try {
+                                            rerunTaskRecord(container, record)
+                                        } finally {
+                                            // 入队是异步的（空间预检）：禁用至少 1 秒再放开。
+                                            delay(RERUN_DEDUPE_MS)
+                                            rerunInFlight.remove(record.id)
+                                        }
+                                    }
+                                }
                             },
                             onCopyFailure = {
                                 val reason = record.error
@@ -451,6 +470,7 @@ private fun TaskCard(
 @Composable
 private fun TaskHistoryRow(
     record: TaskRecord,
+    rerunning: Boolean,
     onRerun: () -> Unit,
     onCopyFailure: () -> Unit,
 ) {
@@ -464,8 +484,12 @@ private fun TaskHistoryRow(
             Row {
                 // 不可重跑时干脆不出现按钮（例如已完整成功的移动：源已不在原处）。
                 if (rerunRequestOf(record) != null) {
-                    TextButton(onClick = onRerun) {
-                        Text("再来一次", style = MaterialTheme.typography.labelSmall)
+                    // 在途重跑期间禁用（QA F2：同一记录不能并发重复入队）。
+                    TextButton(onClick = onRerun, enabled = !rerunning) {
+                        Text(
+                            if (rerunning) "正在入队…" else "再来一次",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
                     }
                 }
                 if (!record.error.isNullOrBlank()) {
@@ -507,24 +531,67 @@ internal fun historySubtitle(record: TaskRecord): String {
     }
 }
 
-/** 「再来一次」：按记录重建请求，并用**当前设置**注入限速 / 保留修改时间。 */
-private fun rerunTaskRecord(container: AppContainer, record: TaskRecord) {
+/**
+ * 「再来一次」：按记录重建请求，并用**当前设置**注入限速 / 保留修改时间。
+ *
+ * QA F2b：有失败项的 MOVE 重跑时，上次已经搬走的源会被重新入队，随后一排「源不存在」
+ * 失败把真正的失败原因淹掉。这里在入队前对**顶层源**做一次存在性预检：
+ * 不存在的源直接剔除并明确提示；一个都不剩时干脆不创建任务。
+ * 只预检顶层（目录内部交给引擎，与手动复制同口径）；stat 的其它异常（网络抖动 / 协议错误）
+ * 不当作「源丢失」，仍交给引擎如实报告。
+ */
+private suspend fun rerunTaskRecord(container: AppContainer, record: TaskRecord) {
     val request = rerunRequestOf(record)
     if (request == null) {
         container.browser.showStatus("无法重跑：记录缺少源或目标目录")
         return
+    }
+    val missing = withContext(Dispatchers.IO) { missingRerunSources(container, request.sources) }
+    val remaining = request.sources.filterNot { it in missing }
+    if (remaining.isEmpty()) {
+        container.browser.showStatus(
+            "无法重跑：${missing.size} 项源已不存在或连接不可用（已搬走的源不会再搬一次）",
+        )
+        return
+    }
+    if (missing.isNotEmpty()) {
+        container.browser.showStatus("已跳过 ${missing.size} 项不存在的源，重跑剩余 ${remaining.size} 项")
     }
     val settings = container.settings.value
     // 走 enqueueChecked：与手动复制共用「仅 Wi-Fi 门禁 + 空间预检 + 冲突策略」，
     // 空间不足时会先让用户确认，不会闷头覆盖/塞满目标。
     container.browser.enqueueChecked(
         request.copy(
+            sources = remaining,
             preserveModifiedTime = settings.preserveModifiedTime,
             rateLimitBytesPerSec = settings.rateLimitBytesPerSec,
         ),
     )
     // 结果反馈由任务列表（新任务出现）与门禁 / 空间提示承担；这里不提前宣布「已开始」。
 }
+
+/** 顶层源存在性预检：只把「确认不存在 / 连接不可用」算作丢失（QA F2b）。 */
+private suspend fun missingRerunSources(container: AppContainer, sources: List<VfsUri>): Set<VfsUri> {
+    val missing = linkedSetOf<VfsUri>()
+    for (uri in sources) {
+        val vfs = container.locator.find(uri)
+        if (vfs == null) {
+            missing += uri
+            continue
+        }
+        try {
+            vfs.stat(uri)
+        } catch (_: VfsException.NotFound) {
+            missing += uri
+        } catch (_: Exception) {
+            // 网络 / 协议异常不当作源丢失：入队后由引擎如实报错，避免把抖动误判成数据没了。
+        }
+    }
+    return missing
+}
+
+/** 「再来一次」按钮的最短禁用时长（QA F2 防连点：入队是异步的，不能点完立刻放开）。 */
+private const val RERUN_DEDUPE_MS = 1_000L
 
 /**
  * 只补「已复制但删源失败」的删除（MOVE 专用）。

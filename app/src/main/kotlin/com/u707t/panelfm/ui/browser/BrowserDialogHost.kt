@@ -645,7 +645,10 @@ internal fun BrowserDialogHost(
                         }
                         if (bigCount > 1000) {
                             Text(
-                                "该目录含 $bigCount+ 个文件：可用「极速删除」直接清理（不进回收站，秒级完成）",
+                                // QA F9：默认「删除」走回收站，只有「极速删除」不进回收站 ——
+                                // 旧文案与上一行的「可随时还原」同屏时像是自相矛盾，这里把两个按钮分开说清。
+                                "该目录含 $bigCount+ 个文件：点「极速删除」可直接清理（不进回收站，秒级完成）；" +
+                                    "点「删除」仍按上面说明处理。",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.padding(top = 6.dp),
