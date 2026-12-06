@@ -126,6 +126,7 @@ fun BrowserController.swapSelectedNames(side: PaneSide) {
 fun BrowserController.deleteSelected(
     side: PaneSide,
     fastDelete: Boolean = false,
+    moveToTrash: Boolean = true,
     /** 显式目标（长按菜单按「这一项」删除时传入）；null = 当前选择集 / 当前目录 */
     overrideSources: List<VfsUri>? = null,
 ) {
@@ -138,8 +139,8 @@ fun BrowserController.deleteSelected(
     container.scope.launch {
         try {
             // 本地文件优先进回收站（可还原）；网络位置或「极速删除」直接删除
-            val localOnly = if (fastDelete) emptyList() else sources.filter { it.scheme == "local" }
-            val remoteOnly = if (fastDelete) sources else sources.filter { it.scheme != "local" }
+            val localOnly = if (fastDelete || !moveToTrash) emptyList() else sources.filter { it.scheme == "local" }
+            val remoteOnly = if (fastDelete || !moveToTrash) sources else sources.filter { it.scheme != "local" }
             var trashed = 0
             var trashCleanupFailed = 0
             if (localOnly.isNotEmpty()) {

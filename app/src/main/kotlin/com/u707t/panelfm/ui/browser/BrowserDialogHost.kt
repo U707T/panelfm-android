@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -598,6 +599,7 @@ internal fun BrowserDialogHost(
             val inArchiveDelete = focused.uri.scheme == "archive"
             // Wave B · B2：本地删除进回收站，远端 / 网络位置直接删且不可恢复 ——
             // 旧文案两边共用，让用户以为远端也有回收站兜底。网络位置数量用于提示与按钮文案。
+            val localCount = targets.count { it.uri.scheme == "local" }
             val remoteCount = targets.count { it.uri.scheme != "local" && it.uri.scheme != "archive" }
             var bigCount by remember(first?.uri) { mutableStateOf(-1) }
             LaunchedEffect(first?.uri) {
@@ -606,6 +608,7 @@ internal fun BrowserDialogHost(
             // 目标列表由调用方给定：顶栏动作条 = 当前选择集；长按菜单 = 「这一项」（或包含它时=选择集）
             val delCount = targets.size
             val delSources = targets.map { it.uri }
+            var moveToTrash by remember(targets.map { it.uri }) { mutableStateOf(true) }
             AlertDialog(
                 onDismissRequest = { deleting = null },
                 title = { Text(if (inArchiveDelete) "从压缩包删除" else "删除") },
@@ -626,18 +629,44 @@ internal fun BrowserDialogHost(
                             )
                         } else if (remoteCount > 0) {
                             Text(
-                                if (remoteCount == delCount) {
-                                    "这是网络位置：删除不进回收站、无法还原。"
+                                if (localCount > 0) {
+                                    "所选含 $localCount 个本地项和 $remoteCount 个网络项；网络项直接删除、无法还原。"
                                 } else {
-                                    "所选含 $remoteCount 个网络位置：这些项删除不进回收站、无法还原。"
+                                    "这是网络位置：删除不进回收站、无法还原。"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.padding(top = 6.dp),
                             )
+                            if (localCount > 0) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Checkbox(checked = moveToTrash, onCheckedChange = { moveToTrash = it })
+                                    TextButton(onClick = { moveToTrash = !moveToTrash }) {
+                                        Text("移动本地项到回收站")
+                                    }
+                                }
+                            }
                         } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(checked = moveToTrash, onCheckedChange = { moveToTrash = it })
+                                TextButton(onClick = { moveToTrash = !moveToTrash }) {
+                                    Text("移动到回收站")
+                                }
+                            }
+                        }
+                        if (first?.isDirectory == true && first.uri.scheme == "local" && bigCount < 0) {
                             Text(
-                                "本地删除会移入回收站，可随时还原。",
+                                "正在统计目录内容；确认删除会按当前回收站选项处理。",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(top = 6.dp),
@@ -668,7 +697,7 @@ internal fun BrowserDialogHost(
                             if (inArchiveDelete) {
                                 controller.deleteInsideArchive(focusSide, targets)
                             } else {
-                                controller.deleteSelected(focusSide, overrideSources = delSources)
+                                controller.deleteSelected(focusSide, moveToTrash = moveToTrash, overrideSources = delSources)
                             }
                             deleting = null
                         }) {

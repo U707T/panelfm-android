@@ -23,6 +23,45 @@ class DavProtocolRegressionTest {
         PanelDispatchers(Dispatchers.IO, Dispatchers.IO, Dispatchers.Default, Dispatchers.Default),
     )
 
+    @Test fun probeUsesUniqueConditionalPathAndDeletesOnlyItsOwnCreatedResource() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val vfs = WebDavVfs(config(server.port), environment())
+            try {
+                server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"probe-v1\"")) // conditional probe PUT
+                server.enqueue(MockResponse().setResponseCode(204)) // delete only this probe
+                vfs.openWrite(VfsUri.of("dav", "127.0.0.1:${server.port}", "/dir/file.bin"), size = 1L)
+                    .abort()
+                val put = server.takeRequest()
+                val delete = server.takeRequest()
+                assertEquals("PUT", put.method)
+                assertEquals("*", put.getHeader("If-None-Match"))
+                assertTrue(put.path!!.matches(Regex("/dir/\\.panelfm-probe-[0-9a-f]{32}\\.tmp\\.panelfm\\.part")))
+                assertEquals("DELETE", delete.method)
+                assertEquals(put.path, delete.path)
+                assertEquals("\"probe-v1\"", delete.getHeader("If-Match"))
+            } finally { vfs.close() }
+        }
+    }
+
+    @Test fun probePreconditionFailuresRetryWithoutDeletingCollidingResource() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val vfs = WebDavVfs(config(server.port), environment())
+            try {
+                repeat(3) { server.enqueue(MockResponse().setResponseCode(412)) }
+                val failure = runCatching {
+                    vfs.openWrite(VfsUri.of("dav", "127.0.0.1:${server.port}", "/dir/file.bin"), size = 1L)
+                }.exceptionOrNull()
+                assertTrue(failure is com.u707t.panelfm.core.vfs.VfsException.ProtocolError)
+                val requests = List(3) { server.takeRequest() }
+                assertTrue(requests.all { it.method == "PUT" && it.getHeader("If-None-Match") == "*" })
+                assertEquals(3, requests.map { it.path }.toSet().size)
+                assertTrue(requests.none { it.method == "DELETE" })
+            } finally { vfs.close() }
+        }
+    }
+
     @Test fun rangeMetadataValidatesStartLengthAndStatus() {
         validateDavRangeResponse(206, "bytes 10-13/20", 10, 4)
         validateDavRangeResponse(206, "bytes 10-11/12", 10, 4)

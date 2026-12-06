@@ -244,9 +244,9 @@ class WebDavVfs(
      * 服务器接受哪种临时名（v2.7.5）。
      *
      * 探测方式：往目标目录 PUT 一个 0 字节探测文件，2xx 就算接受，随即删掉。
-     * 405 / 403 / 501 视为「这个名字不让写」，降级到下一档。
-     * 其它错误（网络 / 认证 / 父目录不存在）**不在这里下结论** —— 当作接受，
-     * 让真实上传去报准确错误，免得把网络抖动误判成「服务器不支持」而永久退化。
+     * 使用随机名与 If-None-Match:* 条件 PUT，避免探测覆盖目录中已有资源。
+     * 405 / 501 仅表示该临时名不接受，降级到另一命名档；403 与 412 单独处理。
+     * 网络、认证及其他不确定响应一律 fail closed，不推断模式、不触碰候选资源。
      *
      * 结果按目录缓存；缓存带时间戳，Direct 档会过期重探（v2.7.6，审计 🔵1），
      * 真实上传被 HTTP 拒绝时也会失效 —— 避免一次误判永久退化到 Direct。
@@ -281,43 +281,86 @@ class WebDavVfs(
     private suspend fun probeUploadMode(dir: String): ProbeOutcome {
         val base = if (dir.endsWith("/")) dir else "$dir/"
         var permissionDenied = false
+        var lastNameRejected = false
         for (mode in listOf(UploadMode.DotPart, UploadMode.PlainPart)) {
-            when (probeTempName(base + partNameOfFor("panelfm.probe", mode))) {
+            when (probeTempName(base, mode)) {
                 ProbeResult.Accepted -> return ProbeOutcome(mode, permissionDenied)
                 // 403 与 405/501 分开记：403 更像权限 / 只读，更可能被修复 → 更短 TTL
                 ProbeResult.PermissionDenied -> permissionDenied = true
-                ProbeResult.NameRejected -> Unit
+                ProbeResult.NameRejected -> lastNameRejected = true
+                // 条件 PUT 报 412 表示候选名已存在/条件不支持；不能误判为模式不支持。
+                // 有限次换随机名后仍冲突则停止本次上传探测，不降级到可能危险的策略。
+                ProbeResult.NameCollision -> throw VfsException.ProtocolError(
+                    "WebDAV 上传探测名称冲突过多，已停止以保护目录中的现有文件；请重试。",
+                )
             }
         }
-        return ProbeOutcome(UploadMode.Direct, permissionDenied)
+        if (lastNameRejected && !permissionDenied) {
+            throw VfsException.Unsupported(
+                "该 WebDAV 服务器拒绝安全临时文件名，无法保证上传失败时保留旧文件。请改用支持临时文件的目录/服务器。",
+            )
+        }
+        throw VfsException.ProtocolError(
+            "无法安全确认 WebDAV 临时文件名；为保护目录现有文件已停止上传。",
+        )
     }
 
-    private enum class ProbeResult { Accepted, NameRejected, PermissionDenied }
+    private enum class ProbeResult { Accepted, NameRejected, PermissionDenied, NameCollision }
 
-    /** @return 该临时名能否写；无法判断（网络 / 认证等）按可用处理，让真实上传报准确错误。 */
-    private suspend fun probeTempName(path: String): ProbeResult {
-        val url = DavHttp.url(cfg, path)
-        return try {
-            val result = execute(
-                Request.Builder().url(url)
-                    .put(ByteArray(0).toRequestBody("application/octet-stream".toMediaType()))
-                    .build(),
-            ).use { r ->
-                when {
-                    r.isSuccessful -> ProbeResult.Accepted
-                    r.code == 403 -> ProbeResult.PermissionDenied
-                    r.code == 405 || r.code == 501 -> ProbeResult.NameRejected
-                    else -> ProbeResult.Accepted
+    /**
+     * 随机候选名 + If-None-Match 防覆盖。仅删除本次成功创建的唯一随机路径；412 绝不删除。
+     * 如果 PUT 结果不确定（网络中断），保留随机候选而不是冒险 DELETE 可能被他人占用的路径。
+     */
+    private suspend fun probeTempName(base: String, mode: UploadMode): ProbeResult {
+        repeat(3) {
+            val path = base + probeNameFor(mode, java.util.UUID.randomUUID().toString().replace("-", ""))
+            val url = DavHttp.url(cfg, path)
+            var createdEtag: String? = null
+            val result = try {
+                execute(
+                    Request.Builder().url(url)
+                        .header("If-None-Match", "*")
+                        .put(ByteArray(0).toRequestBody("application/octet-stream".toMediaType()))
+                        .build(),
+                ).use { r ->
+                    when {
+                        r.code == 412 || r.code == 428 -> ProbeResult.NameCollision
+                        r.code == 403 -> ProbeResult.PermissionDenied
+                        r.code == 405 || r.code == 501 -> ProbeResult.NameRejected
+                        r.isSuccessful -> {
+                            createdEtag = r.header("ETag")
+                            ProbeResult.Accepted
+                        }
+                        else -> throw VfsException.ProtocolError(
+                            "无法安全确认 WebDAV 临时文件名（HTTP ${r.code}）；为避免覆盖目录现有文件，已停止上传探测。",
+                        )
+                    }
                 }
+            } catch (e: VfsException) {
+                throw e
+            } catch (e: Exception) {
+                Logx.w("WebDavVfs", "temp-name probe failed (${e.message}); stopping safely")
+                // 结果不确定时不清理候选路径，也不假定可用；否则可能把后续数据写到不安全路径。
+                throw VfsException.ProtocolError(
+                    "无法安全确认 WebDAV 临时文件名（${e.message ?: "网络错误"}）；为保护目录现有文件已停止上传。",
+                    e,
+                )
             }
-            if (result == ProbeResult.Accepted) runCatching {
-                execute(Request.Builder().url(url).delete().build()).close()
+            when (result) {
+                ProbeResult.NameCollision -> Unit // 换新随机路径重试；绝不 DELETE
+                ProbeResult.Accepted -> {
+                    // If server returns an entity tag, protect cleanup from deleting a resource
+                    // that replaced our probe between PUT and DELETE. Without ETag, unique nonce
+                    // remains the only ownership signal; do not claim cross-server atomic safety.
+                    val cleanup = Request.Builder().url(url)
+                    createdEtag?.let { cleanup.header("If-Match", it) }
+                    runCatching { execute(cleanup.delete().build()).close() }
+                    return result
+                }
+                else -> return result
             }
-            result
-        } catch (e: Exception) {
-            Logx.w("WebDavVfs", "temp-name probe failed (${e.message}); assuming usable")
-            ProbeResult.Accepted
         }
+        return ProbeResult.NameCollision
     }
 
     override fun openRead(uri: VfsUri, offset: Long, length: Long): VfsReader =
@@ -341,7 +384,7 @@ class WebDavVfs(
 
     override suspend fun openWrite(uri: VfsUri, size: Long?, offset: Long): VfsWriter {
         if (offset > 0L) throw VfsException.Unsupported("WebDAV 当前版本不支持按偏移续传上传")
-        // 先确认服务器接受哪种临时名，再决定写哪。
+        // 先用随机名 + If-None-Match:* 验证临时名可用；不确定时 fail closed。
         // 部分服务器（含某些反向代理 / 只放行白名单方法的网关）对**点开头文件**的 PUT 直接回
         // 405 Method Not Allowed —— 表现为「上传同名文件 100% 失败，选覆盖也没用」。
         // 按 点开头 → 不带点 → 直接写正式名 逐级降级，尽量保住原子替换。

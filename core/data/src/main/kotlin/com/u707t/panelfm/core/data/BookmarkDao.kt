@@ -112,14 +112,11 @@ class BookmarkDao(private val db: PanelDb) {
      *
      * 按 uri 精确匹配：`recordVisit` 对同一路径是 update，不会留重复行。
      */
-    fun forgetPath(uri: VfsUri) {
+    fun forgetPath(uri: VfsUri): Int =
         db.writableDatabase.delete("path_history", "uri = ?", arrayOf(uri.toString()))
-    }
 
     /** 清空路径历史（书签抽屉「最近」页 ⋮ →「清空最近记录」，MT `0x7f110120`） */
-    fun clearHistory() {
-        db.writableDatabase.delete("path_history", null, null)
-    }
+    fun clearHistory(): Int = db.writableDatabase.delete("path_history", null, null)
 
     private fun Cursor.toBookmark(): Bookmark {
         val connIndex = getColumnIndexOrThrow("connection_id")

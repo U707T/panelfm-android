@@ -217,7 +217,12 @@ fun BrowserController.removeBookmark(id: Long) {
 
 /** 书签拖动排序（MT 0x7f110140「长按后拖动排序」） */
 fun BrowserController.reorderBookmarks(orderedIds: List<Long>) {
-    runCatching { container.bookmarkDao.reorder(orderedIds) }
+    val reordered = runCatching { container.bookmarkDao.reorder(orderedIds) }
+    if (reordered.isFailure) {
+        showStatus("书签排序失败：${reordered.exceptionOrNull()?.message ?: "数据库不可写"}")
+    } else {
+        showStatus("书签顺序已更新")
+    }
 }
 
 /** 打开书签：网络路径若未挂载则自动重连 */
@@ -284,14 +289,22 @@ fun BrowserController.clearBookmarks() {
 
 /** 从「最近」里移除一条记录（书签抽屉长按行 →「从最近中移除」） */
 fun BrowserController.forgetRecentPath(uri: VfsUri) {
-    runCatching { container.bookmarkDao.forgetPath(uri) }
-    showStatus("已从最近中移除")
+    val removed = runCatching { container.bookmarkDao.forgetPath(uri) }
+    when {
+        removed.isFailure -> showStatus("从最近移除失败：${removed.exceptionOrNull()?.message ?: "数据库不可写"}")
+        (removed.getOrNull() ?: 0) <= 0 -> showStatus("最近记录已不存在")
+        else -> showStatus("已从最近中移除")
+    }
 }
 
 /** 清空「最近」记录（书签抽屉「最近」页 ⋮ →「清空最近记录」） */
 fun BrowserController.clearRecentPaths() {
-    runCatching { container.bookmarkDao.clearHistory() }
-    showStatus("已清空最近记录")
+    val cleared = runCatching { container.bookmarkDao.clearHistory() }
+    if (cleared.isFailure) {
+        showStatus("清空最近记录失败：${cleared.exceptionOrNull()?.message ?: "数据库不可写"}")
+    } else {
+        showStatus("已清空最近记录")
+    }
 }
 
 /** MT 的「设为首页」 */

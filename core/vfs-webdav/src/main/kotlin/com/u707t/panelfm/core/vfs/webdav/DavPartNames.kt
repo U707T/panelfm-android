@@ -38,6 +38,10 @@ internal fun partNameOfFor(name: String, mode: UploadMode): String = when (mode)
     UploadMode.Direct -> name
 }
 
+/** Use a high-entropy name for capability probes; never PUT a predictable user-collidable path. */
+internal fun probeNameFor(mode: UploadMode, nonce: String): String =
+    partNameOfFor("panelfm-probe-$nonce.tmp", mode)
+
 /**
  * 目标路径对应的临时路径（与目标同目录）。
  *

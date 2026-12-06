@@ -17,6 +17,14 @@ import org.junit.Test
 class DavPartTest {
 
     @Test
+    fun `探测路径使用不可预测nonce并保留模式差异`() {
+        val nonce = "0123456789abcdef0123456789abcdef"
+        assertEquals(".panelfm-probe-$nonce.tmp.panelfm.part", probeNameFor(UploadMode.DotPart, nonce))
+        assertEquals("panelfm-probe-$nonce.tmp.panelfm.part", probeNameFor(UploadMode.PlainPart, nonce))
+        assertTrue(probeNameFor(UploadMode.DotPart, "a") != probeNameFor(UploadMode.DotPart, "b"))
+    }
+
+    @Test
     fun `默认临时文件与目标同目录且隐藏`() {
         assertEquals("/a/.b.txt.panelfm.part", partPathOf("/a/b.txt"))
         assertEquals("/.a.txt.panelfm.part", partPathOf("/a.txt"))
