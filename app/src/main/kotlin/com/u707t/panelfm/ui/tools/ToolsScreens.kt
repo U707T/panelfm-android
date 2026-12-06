@@ -68,6 +68,10 @@ fun TrashScreen(container: AppContainer, onBack: () -> Unit) {
     val items by produceState(initialValue = emptyList<TrashService.Entry>(), version) {
         value = withContext(Dispatchers.IO) { container.trash.list() }
     }
+    // Wave B · A6：长期使用后回收站会有几百项，只有删除时间一列很难找。
+    // 排序 / 分组都是**纯 UI 状态**，不改索引格式（TrashService.Entry 已有 originalPath/size/deletedAt）。
+    var sortMode by remember { mutableStateOf(TrashSortMode.TIME) }
+    var groupByDir by remember { mutableStateOf(false) }
     // 破坏性操作二次确认：旧实现「清空 / 彻底删除」单击即执行，
     // 比普通删除（有确认框）还少一道确认，而这两处恰恰不可逆。
     var confirmPurgeAll by remember { mutableStateOf(false) }
@@ -76,7 +80,7 @@ fun TrashScreen(container: AppContainer, onBack: () -> Unit) {
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
         MtScreenTopBar(
             title = "回收站",
-            subtitle = "${items.size} 项",
+            subtitle = trashSummary(items),
             onBack = onBack,
         ) {
             TextButton(
@@ -85,35 +89,56 @@ fun TrashScreen(container: AppContainer, onBack: () -> Unit) {
             ) { Text("清空") }
         }
 
+        if (items.isNotEmpty()) {
+            // 排序 / 分组放在标题下的次级行：三个按钮塞进顶栏会在窄屏上与副标题互相挤。
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = { sortMode = sortMode.next() }) {
+                    Text("排序：${sortMode.label}", style = MaterialTheme.typography.labelSmall)
+                }
+                TextButton(onClick = { groupByDir = !groupByDir }) {
+                    Text(if (groupByDir) "分组：按目录" else "分组：关", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+
         if (items.isEmpty()) {
             EmptyState("回收站是空的", "删除本地文件会先进这里，可随时还原")
         } else {
+            val sorted = sortTrash(items, sortMode)
+            val groups: List<Pair<String?, List<TrashService.Entry>>> =
+                if (groupByDir) groupTrashByParent(sorted).map { it.first to it.second } else listOf(null to sorted)
             LazyColumn(Modifier.fillMaxSize()) {
-                items(items, key = { it.id }) { entry ->
-                    MtListRow(
-                        title = entry.name,
-                        subtitle = "原位置：${entry.originalPath} · ${Fmt.fullTime(entry.deletedAt)}" +
-                            if (entry.size > 0) " · ${Fmt.size(entry.size)}" else "",
-                        icon = { FileIcon(name = entry.name, isDirectory = entry.isDirectory, size = 38.dp) },
-                        onClick = {
-                            scope.launch {
-                                val ok = container.trash.restore(entry)
-                                container.browser.refreshAll()
-                                version++
-                                container.browser.showStatus(
-                                    if (ok) "已还原「${entry.name}」（原位置重名时自动改为「名称 (1)」）"
-                                    else "还原失败：原位置不可写"
-                                )
-                            }
-                        },
-                        trailing = {
-                            Row {
-                                TextButton(onClick = { purgeTarget = entry }) {
-                                    Text("彻底删除", style = MaterialTheme.typography.labelSmall)
+                groups.forEach { (dir, entries) ->
+                    if (dir != null) {
+                        item(key = "trash-group-$dir") {
+                            Text(
+                                dir,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 2.dp),
+                            )
+                        }
+                    }
+                    items(entries, key = { it.id }) { entry ->
+                        TrashRow(
+                            entry = entry,
+                            onRestore = {
+                                scope.launch {
+                                    val ok = container.trash.restore(entry)
+                                    container.browser.refreshAll()
+                                    version++
+                                    container.browser.showStatus(
+                                        if (ok) "已还原「${entry.name}」（原位置重名时自动改为「名称 (1)」）"
+                                        else "还原失败：原位置不可写"
+                                    )
                                 }
-                            }
-                        },
-                    )
+                            },
+                            onPurge = { purgeTarget = entry },
+                        )
+                    }
                 }
             }
         }
@@ -167,6 +192,78 @@ fun TrashScreen(container: AppContainer, onBack: () -> Unit) {
         )
     }
 }
+
+/** 回收站列表的一行（A6 重构出来：排序 / 分组只是换数据顺序，不改行内动作）。 */
+@Composable
+private fun TrashRow(
+    entry: TrashService.Entry,
+    onRestore: () -> Unit,
+    onPurge: () -> Unit,
+) {
+    MtListRow(
+        title = entry.name,
+        subtitle = "原位置：${entry.originalPath} · ${Fmt.fullTime(entry.deletedAt)}" +
+            if (entry.size > 0) " · ${Fmt.size(entry.size)}" else "",
+        icon = { FileIcon(name = entry.name, isDirectory = entry.isDirectory, size = 38.dp) },
+        onClick = onRestore,
+        trailing = {
+            Row {
+                TextButton(onClick = onPurge) {
+                    Text("彻底删除", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        },
+    )
+}
+
+/** 回收站排序方式（Wave B · A6；纯 UI 状态，本地生效、不落盘）。 */
+internal enum class TrashSortMode(val label: String) {
+    TIME("删除时间"),
+    SIZE("大小"),
+    PATH("原位置");
+
+    fun next(): TrashSortMode = TrashSortMode.entries[(ordinal + 1) % TrashSortMode.entries.size]
+}
+
+/** 排序：时间默认新→旧；大小大→小；原位置按目录路径。同值时用 id 兜底保证稳定。 */
+internal fun sortTrash(items: List<TrashService.Entry>, mode: TrashSortMode): List<TrashService.Entry> = when (mode) {
+    TrashSortMode.TIME -> items.sortedWith(
+        compareByDescending<TrashService.Entry> { it.deletedAt }.thenByDescending { it.id },
+    )
+    TrashSortMode.SIZE -> items.sortedWith(
+        compareByDescending<TrashService.Entry> { it.size }.thenBy { it.name },
+    )
+    TrashSortMode.PATH -> items.sortedWith(
+        compareBy<TrashService.Entry> { it.originalPath }.thenByDescending { it.deletedAt },
+    )
+}
+
+/** 顶部摘要：「共 N 项 · 合计 X · 最大 Y」（大小未知的项只计数，不参与合计）。 */
+internal fun trashSummary(items: List<TrashService.Entry>): String {
+    if (items.isEmpty()) return "0 项"
+    val total = items.sumOf { it.size.coerceAtLeast(0) }
+    val largest = items.maxByOrNull { it.size.coerceAtLeast(0) }
+    return buildString {
+        append("共 ${items.size} 项")
+        if (total > 0) append(" · 合计 ${Fmt.size(total)}")
+        if (largest != null && largest.size > 0) append(" · 最大 ${largest.name} ${Fmt.size(largest.size)}")
+    }
+}
+
+/** 原位置所在目录（分组用）：`/a/b/c.txt` → `/a/b`；路径异常时归到根。 */
+internal fun trashParentDir(originalPath: String): String {
+    val trimmed = originalPath.trimEnd('/')
+    val idx = trimmed.lastIndexOf('/')
+    return if (idx <= 0) "/" else trimmed.substring(0, idx)
+}
+
+/** 按原位置目录分组（组内保持传入顺序，组间按目录名排序）。 */
+internal fun groupTrashByParent(
+    items: List<TrashService.Entry>,
+): List<Pair<String, List<TrashService.Entry>>> =
+    items.groupBy { trashParentDir(it.originalPath) }
+        .toList()
+        .sortedBy { it.first }
 
 // ---------------------------------------------------------------------------
 // 远程管理（内置只读 HTTP 服务：电脑浏览器直接浏览/下载当前窗格目录）

@@ -596,6 +596,9 @@ internal fun BrowserDialogHost(
             // 压缩包内删除走的是「整包重写 + 原子替换」：旧包随即消失，没有回收站、
             // 也没有留痕。这里必须与列表删除共用同一个确认框，文案讲清楚不可还原。
             val inArchiveDelete = focused.uri.scheme == "archive"
+            // Wave B · B2：本地删除进回收站，远端 / 网络位置直接删且不可恢复 ——
+            // 旧文案两边共用，让用户以为远端也有回收站兜底。网络位置数量用于提示与按钮文案。
+            val remoteCount = targets.count { it.uri.scheme != "local" && it.uri.scheme != "archive" }
             var bigCount by remember(first?.uri) { mutableStateOf(-1) }
             LaunchedEffect(first?.uri) {
                 bigCount = if (first != null && first.isDirectory && first.uri.scheme == "local") controller.countLocalEntries(first.uri) else -1
@@ -614,9 +617,29 @@ internal fun BrowserDialogHost(
                         )
                         if (inArchiveDelete) {
                             Text(
-                                "压缩包内删除会重写整个压缩包，且不进回收站、无法还原。",
+                                // Wave B · A4：明示「临时副本 + commit」的保护语义。
+                                "压缩包内删除会重写整个压缩包（先在本地临时副本完成，失败或取消不会改动原包），" +
+                                    "且不进回收站、无法还原。",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        } else if (remoteCount > 0) {
+                            Text(
+                                if (remoteCount == delCount) {
+                                    "这是网络位置：删除不进回收站、无法还原。"
+                                } else {
+                                    "所选含 $remoteCount 个网络位置：这些项删除不进回收站、无法还原。"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        } else {
+                            Text(
+                                "本地删除会移入回收站，可随时还原。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(top = 6.dp),
                             )
                         }
@@ -645,7 +668,15 @@ internal fun BrowserDialogHost(
                                 controller.deleteSelected(focusSide, overrideSources = delSources)
                             }
                             deleting = null
-                        }) { Text(if (inArchiveDelete) "删除（不可还原）" else "删除") }
+                        }) {
+                            Text(
+                                when {
+                                    inArchiveDelete -> "删除（不可还原）"
+                                    remoteCount > 0 -> "删除（远端不可还原）"
+                                    else -> "删除"
+                                }
+                            )
+                        }
                     }
                 },
                 dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
