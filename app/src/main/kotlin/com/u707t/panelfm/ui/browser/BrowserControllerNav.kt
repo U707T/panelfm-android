@@ -103,7 +103,9 @@ fun BrowserController.cancelLoad(side: PaneSide) {
     val job = loadJobs.remove(side) ?: return
     job.cancel()
     updatePane(side) { it.copy(loading = false, loadProgress = null) }
-    showStatus("已取消加载")
+    // Wave B · B3：旧文案只有「已取消加载」，用户会以为目录打不开 / 数据丢了。
+    // 取消只是放弃这一次列举，列表仍是上一次成功加载的内容，可以刷新重试。
+    showStatus("已取消加载：列表保持上一个目录的内容，可下拉 / 刷新重试")
 }
 
 /**
@@ -561,6 +563,12 @@ fun BrowserController.swapPanes() {
 
 /** 同步按钮：把非激活窗格跳到激活窗格相同路径（压缩包内部则定位到压缩包所在目录） */
 fun BrowserController.syncPath() {
+    // Wave B · B3：加载中同步会让两侧的列举互相覆盖 / 结果被丢弃，先给出明确反馈。
+    // （交换窗口没有这道拦截：v2.7.6 的 swapPanes 已经会取消两侧作业并重载，行为是安全的。）
+    if (pane(PaneSide.LEFT).loading || pane(PaneSide.RIGHT).loading) {
+        showStatus("正在加载目录：请等加载完成（或点遮罩取消）后再同步")
+        return
+    }
     val st = _state.value
     val from = st.focusedPane
     val toSide = st.focused.other

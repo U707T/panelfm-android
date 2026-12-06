@@ -119,6 +119,9 @@ internal fun BrowserMoreMenu(
     val context = LocalContext.current
     val focused = ui.focusedPane
     val focusSide = ui.focused
+    // Wave B · B3：加载中禁用「交换窗口 / 同步」并显示原因。swapPanes() 本身在 v2.7.6
+    // 已能安全取消两侧加载，但用户在加载中点它多半是误触；同步则会互相覆盖列举结果。
+    val anyLoading = ui.left.loading || ui.right.loading
     // 订阅剪贴板：复制后「粘贴」两项要立刻出现在菜单里，移动粘贴后要立刻消失
     val clipboardItems by controller.clipboard.collectAsState()
     with(ds) {
@@ -156,7 +159,12 @@ internal fun BrowserMoreMenu(
                 MtMenuRow(MtIcon.EYE_OFF, "隐藏文件", trailing = MtIcon.CHEVRON_R) { hiddenSub = true }
                 MtMenuRow(MtIcon.BOOKMARK, "添加书签") { showMoreMenu = false; controller.addBookmark(focusSide) }
                 MtMenuRow(MtIcon.HOME, "设为首页") { showMoreMenu = false; controller.setAsHome(focusSide) }
-                MtMenuRow(MtIcon.SWAP, "交换窗口") {
+                MtMenuRow(
+                    MtIcon.SWAP,
+                    "交换窗口",
+                    trailingText = if (anyLoading) "加载中" else null,
+                    enabled = !anyLoading,
+                ) {
                     showMoreMenu = false
                     controller.swapPanes()
                     controller.showStatus("已交换窗口")
@@ -175,7 +183,12 @@ internal fun BrowserMoreMenu(
                         controller.setAsConnectionInitialPath(focusSide)
                     }
                 }
-                MtMenuRow(MtIcon.SYNC, "同步（另一窗格跟随本窗格）") { showMoreMenu = false; controller.syncPath() }
+                MtMenuRow(
+                    MtIcon.SYNC,
+                    "同步（另一窗格跟随本窗格）",
+                    trailingText = if (anyLoading) "加载中" else null,
+                    enabled = !anyLoading,
+                ) { showMoreMenu = false; controller.syncPath() }
                 MtMenuRow(MtIcon.VIEW_SIDEBAR, "新建标签页") { showMoreMenu = false; controller.newTab(focusSide) }
                 if (focused.uri.scheme == "archive") {
                     // MT：压缩包内时，右上角菜单提供「测试压缩包完整性」与解压

@@ -16,6 +16,14 @@ import org.apache.commons.compress.archivers.zip.ZipMethod
 import java.io.File
 
 /**
+ * 压缩包内部改写的两个阶段（Wave B · A4）。
+ *
+ *  - [LOCAL_REWRITE]：读原包、写本地临时副本。原包**未动**，进度总量未知（转圈 + 已处理字节）；
+ *  - [UPLOAD]：把临时副本回传并 commit。这一步失败 / 取消时原包保持不变。
+ */
+enum class ZipEditStage { LOCAL_REWRITE, UPLOAD }
+
+/**
  * ZIP 内部写操作（对齐 MT 的「压缩文件相关」）：
  *  - 添加新文件到 ZIP（和复制文件一样：从另一窗格选文件 → 加进当前 ZIP）
  *  - 删除 ZIP 内文件
@@ -25,6 +33,10 @@ import java.io.File
  * 大 ZIP 会 O(size) 重写；[rewrite] 的 `onProgress` 供 UI 接入「修改压缩包」长操作（进度 + 取消；
  * 取消只回滚临时区，原包不动 —— 第 5 批 🟡5）。重写保留条目的压缩方法（STORED 原样搬运）、
  * 外部属性（权限位）与注释（第 5 批 🔵6）。
+ *
+ * v2.8.0（Wave B · A4）：[rewrite] 增加 `onStage` 回调，把操作拆成
+ * [ZipEditStage.LOCAL_REWRITE]（本地临时副本）与 [ZipEditStage.UPLOAD]（回传 + commit）两段，
+ * UI 可以如实显示「本地完成 ≠ 整体完成」。**语义没变**：原包在 commit 之前一个字都没动。
  */
 class ZipEditor(
     private val archive: ArchiveVfs,
@@ -35,6 +47,11 @@ class ZipEditor(
         remove: Set<String> = emptySet(),
         additions: List<Pair<String, VfsUri>> = emptyList(),
         rename: Map<String, String> = emptyMap(),
+        /**
+         * 阶段切换回调（A4 两段进度）。放在 `onProgress` **之前**：既有调用点用
+         * 尾随 lambda 传 `onProgress`，参数顺序不能变。
+         */
+        onStage: ((ZipEditStage) -> Unit)? = null,
         onProgress: com.u707t.panelfm.core.vfs.ProgressCallback? = null,
     ) {
         val host = archive.host
@@ -54,6 +71,7 @@ class ZipEditor(
 
         val tmp = File.createTempFile("panelfm-zip-", ".zip")
         try {
+            onStage?.invoke(ZipEditStage.LOCAL_REWRITE)
             withContext(Dispatchers.IO) {
                 var done = 0L
                 ZipArchiveOutputStream(tmp).use { out ->
@@ -120,6 +138,7 @@ class ZipEditor(
                 }
             }
             // 回传：先写临时副本再原子替换（本地直接改名，网络走 VFS 写）
+            onStage?.invoke(ZipEditStage.UPLOAD)
             withContext(Dispatchers.IO) {
                 val writer = hostVfs.openWrite(host, size = tmp.length(), offset = 0L)
                 try {

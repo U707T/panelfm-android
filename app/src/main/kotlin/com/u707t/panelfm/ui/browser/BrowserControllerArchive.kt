@@ -30,6 +30,8 @@ import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsUris
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
+import com.u707t.panelfm.core.vfs.archive.ZipEditStage
+import com.u707t.panelfm.core.vfs.archive.ZipEditor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -363,6 +365,46 @@ private suspend fun BrowserController.archiveEditor(side: PaneSide): com.u707t.p
     return com.u707t.panelfm.core.vfs.archive.ZipEditor(vfs, container.locator)
 }
 
+/**
+ * 压缩包内部改写的统一执行器（Wave B · A4）。
+ *
+ * 把 [ZipEditor] 的两段如实映射到长操作状态条：
+ *  - ① 本地重写临时副本：进度总量未知（转圈 + 已处理字节），并明示**原包未动**；
+ *  - ② 回传并 commit：显示真实的 0..100%，失败/取消时原包保持不变。
+ *
+ * 本地阶段完成时**不会**把进度条推到 100%（那是「整体完成」的谎报），而是切到第二段从 0 开始。
+ */
+private suspend fun BrowserController.rewriteArchive(
+    report: BusyReporter,
+    editor: ZipEditor,
+    what: String,
+    remove: Set<String> = emptySet(),
+    additions: List<Pair<String, VfsUri>> = emptyList(),
+    rename: Map<String, String> = emptyMap(),
+) {
+    report.note("① 本地重写临时副本（$what）…（原包未动，失败/取消不影响原包）")
+    editor.rewrite(
+        remove = remove,
+        additions = additions,
+        rename = rename,
+        onStage = { stage ->
+            when (stage) {
+                ZipEditStage.LOCAL_REWRITE ->
+                    report.note("① 本地重写临时副本（$what）…（原包未动）")
+                ZipEditStage.UPLOAD ->
+                    report.note("② 回传并原子替换（$what）…（失败/取消时原包保持不变）")
+            }
+        },
+    ) { done, total ->
+        if (total > 0) {
+            report.report(done, total, "② 回传 " + Fmt.transferred(done, total))
+        } else {
+            // 本地阶段总量未知：保持不确定进度，只更新已处理字节。
+            report.report(0L, -1L, "① 本地重写已处理 " + Fmt.size(done))
+        }
+    }
+}
+
 internal suspend fun BrowserController.refreshArchive(side: PaneSide) {
     val pane = pane(side)
     val encoded = com.u707t.panelfm.core.vfs.archive.ArchiveVfs.parseEncodedHost(pane.uri.path)
@@ -386,10 +428,7 @@ fun BrowserController.deleteInsideArchive(side: PaneSide, items: List<FileMetada
     launchBusy("修改压缩包（删除 ${items.size} 项）") { report ->
         val editor = archiveEditor(side) ?: return@launchBusy
         val remove = items.map { entryPathOf(side, it) }.toSet()
-        report.note("正在重写压缩包（删除 ${items.size} 项）…")
-        editor.rewrite(remove = remove) { done, total ->
-            report.report(done, total, "重写中 " + Fmt.transferred(done, total))
-        }
+        rewriteArchive(report, editor, what = "删除 ${items.size} 项", remove = remove)
         showStatus("已从压缩包删除 ${items.size} 项")
         clearSelection(side)
         refreshArchive(side)
@@ -401,10 +440,7 @@ fun BrowserController.renameInsideArchive(side: PaneSide, item: FileMetadata, ne
     launchBusy("修改压缩包（重命名）") { report ->
         val editor = archiveEditor(side) ?: return@launchBusy
         val from = entryPathOf(side, item)
-        report.note("正在重写压缩包…")
-        editor.rewrite(rename = mapOf(from to newFullPath.trimStart('/'))) { done, total ->
-            report.report(done, total, "重写中 " + Fmt.transferred(done, total))
-        }
+        rewriteArchive(report, editor, what = "重命名", rename = mapOf(from to newFullPath.trimStart('/')))
         showStatus("已更新压缩包")
         refreshArchive(side)
     }
@@ -432,9 +468,7 @@ internal fun BrowserController.renameBatchInsideArchive(side: PaneSide, entries:
             renames["$prefix${entry.source.name}".trimStart('/')] = "$prefix${entry.newName}".trimStart('/')
         }
         report.note("正在重写压缩包（重命名 ${renames.size} 项）…")
-        editor.rewrite(rename = renames) { done, total ->
-            report.report(done, total, "重写中 " + Fmt.transferred(done, total))
-        }
+        rewriteArchive(report, editor, what = "重命名 ${renames.size} 项", rename = renames)
         showStatus("已更新压缩包（重命名 ${renames.size} 项）")
         clearSelection(side)
         refreshArchive(side)
@@ -463,9 +497,7 @@ fun BrowserController.addToArchive(side: PaneSide) {
             val name = (if (inner.isEmpty()) "" else "$inner/") + uri.name
             name to uri
         }
-        editor.rewrite(additions = additions) { done, total ->
-            report.report(done, total, "重写中 " + Fmt.transferred(done, total))
-        }
+        rewriteArchive(report, editor, what = "添加 ${sources.size} 项", additions = additions)
         showStatus("已添加 ${sources.size} 项到压缩包")
         refreshArchive(side)
     }
