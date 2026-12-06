@@ -126,11 +126,13 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
                 )
                 SettingsSwitchRow(
                     title = "显示隐藏文件",
+                    subtitle = "立即生效（两个窗格同时刷新）",
                     checked = settings.showHidden,
                     onCheckedChange = { on -> scope.launch { container.prefs.setShowHidden(on) } },
                 )
                 SettingsSwitchRow(
                     title = "时间显示到秒",
+                    subtitle = "立即生效",
                     checked = settings.showSeconds,
                     onCheckedChange = { on -> scope.launch { container.prefs.setShowSeconds(on) } },
                 )
@@ -142,7 +144,7 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
                 // v2.7.0：标签页持久化（放在「浏览」里，而不是另起一个同名分组）
                 SettingsSwitchRow(
                     title = "恢复上次的标签页",
-                    subtitle = "重启后还原每个窗格的全部标签与当前标签",
+                    subtitle = "下次启动生效",
                     checked = settings.restoreTabs,
                     onCheckedChange = { on -> scope.launch { container.prefs.setRestoreTabs(on) } },
                     divider = false,
@@ -166,23 +168,26 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
             SettingsGroup("文件") {
                 SettingsSwitchRow(
                     title = "启动时进入首页",
+                    subtitle = "下次启动生效",
                     checked = settings.startAtHome,
                     onCheckedChange = { on -> scope.launch { container.prefs.setStartAtHome(on) } },
                 )
                 SettingsSwitchRow(
                     title = "保留修改时间",
+                    subtitle = "对之后发起的传输生效",
                     checked = settings.preserveModifiedTime,
                     onCheckedChange = { on -> scope.launch { container.prefs.setPreserveModifiedTime(on) } },
                 )
                 SettingsSwitchRow(
                     title = "保存时生成 .bak",
+                    subtitle = "立即生效",
                     checked = settings.backupOnSave,
                     onCheckedChange = { on -> scope.launch { container.prefs.setBackupOnSave(on) } },
                 )
                 SettingsSwitchRow(
                     title = "外部打开时定位原文件",
                     // 说明放在副标题：用户需要知道「关掉会变成复制一份副本」
-                    subtitle = "能查到真实路径就直接定位，查不到仍会复制到「接收文件」",
+                    subtitle = "立即生效：能查到真实路径就直接定位，查不到仍会复制到「接收文件」",
                     checked = settings.locateIncomingOriginal,
                     onCheckedChange = { on ->
                         scope.launch { container.prefs.setLocateIncomingOriginal(on) }
@@ -190,6 +195,7 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
                 )
                 SettingsSwitchRow(
                     title = "退出前二次确认",
+                    subtitle = "立即生效",
                     checked = settings.confirmExit,
                     onCheckedChange = { on -> scope.launch { container.prefs.setConfirmExit(on) } },
                     divider = false,
@@ -199,11 +205,13 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
             SettingsGroup("媒体") {
                 SettingsSwitchRow(
                     title = "移动数据下加载缩略图",
+                    subtitle = "立即生效",
                     checked = settings.thumbnailsOnMobile,
                     onCheckedChange = { on -> scope.launch { container.prefs.setThumbsOnMobile(on) } },
                 )
                 SettingsRow(
                     title = "缩略图上限",
+                    subtitle = "立即生效",
                     value = if (settings.thumbnailMaxBytes <= 0L) "不限"
                     else Fmt.size(settings.thumbnailMaxBytes),
                     onClick = { sheet = SettingsSheet.THUMB_SIZE },
@@ -219,22 +227,26 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
             SettingsGroup("传输") {
                 SettingsSwitchRow(
                     title = "信任自签证书",
+                    subtitle = "对之后新建的连接生效",
                     checked = settings.trustSelfSigned,
                     onCheckedChange = { on -> scope.launch { container.prefs.setTrustSelfSigned(on) } },
                 )
                 SettingsRow(
                     title = "传输校验",
+                    subtitle = "对之后发起的传输生效；实际执行结果见任务详情 / 历史记录",
                     value = settings.verifyMode.label(),
                     onClick = { sheet = SettingsSheet.VERIFY },
                 )
                 SettingsRow(
                     title = "并发任务",
+                    subtitle = "立即生效（排队中的任务也会按新并发数调度）",
                     value = settings.maxConcurrentTasks.toString(),
                     onClick = { sheet = SettingsSheet.CONCURRENCY },
                 )
                 // v2.7.0：限速（0 = 不限速）
                 SettingsRow(
                     title = "限速",
+                    subtitle = "对之后发起的传输生效（已在传输的任务保持原限速）",
                     value = com.u707t.panelfm.core.common.RateLimitPresets.label(settings.rateLimitBytesPerSec),
                     onClick = { sheet = SettingsSheet.RATE_LIMIT },
                 )
@@ -244,9 +256,21 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
                     checked = settings.transferWifiOnly,
                     onCheckedChange = { on -> scope.launch { container.prefs.setTransferWifiOnly(on) } },
                 )
+                // Wave B · A5：VPN 的显式选择。只在「仅 Wi-Fi」开启时才有意义，
+                // 默认开 = 与既有「VPN 视为网络可用」的行为一致。
+                if (settings.transferWifiOnly) {
+                    SettingsSwitchRow(
+                        title = "VPN 下也允许传输",
+                        subtitle = "关闭后：VPN 走移动数据（或无法判断底层网络）时拒绝传输",
+                        checked = settings.transferAllowVpn,
+                        onCheckedChange = {
+                            on -> scope.launch { container.prefs.setTransferAllowVpn(on) }
+                        },
+                    )
+                }
                 SettingsSwitchRow(
                     title = "完成后通知",
-                    subtitle = "传完 / 失败时在通知栏留一条结果",
+                    subtitle = "立即生效：传完 / 失败时在通知栏留一条结果",
                     checked = settings.notifyOnTransferDone,
                     onCheckedChange = { on -> scope.launch { container.prefs.setNotifyOnTransferDone(on) } },
                 )
@@ -262,12 +286,14 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
             SettingsGroup("回收站") {
                 SettingsRow(
                     title = "保留天数",
+                    subtitle = "下次启动时清理（启动 5 秒后在后台执行）",
                     value = if (settings.trashRetentionDays == 0) "不清理"
                     else "${settings.trashRetentionDays} 天",
                     onClick = { sheet = SettingsSheet.TRASH_DAYS },
                 )
                 SettingsRow(
                     title = "容量上限",
+                    subtitle = "下次启动时清理（启动 5 秒后在后台执行）",
                     value = if (settings.trashMaxBytes <= 0L) "不限" else Fmt.size(settings.trashMaxBytes),
                     onClick = { sheet = SettingsSheet.TRASH_SIZE },
                     divider = false,
@@ -573,6 +599,8 @@ private fun SettingsRow(
     value: String? = null,
     onClick: (() -> Unit)? = null,
     divider: Boolean = true,
+    /** 可选说明行（v2.8.0 Wave B · B5「设置生效时机」标注）。 */
+    subtitle: String? = null,
 ) {
     Column {
         Row(
@@ -583,14 +611,23 @@ private fun SettingsRow(
                         Modifier.clickable(role = Role.Button, onClick = onClick)
                     } else Modifier
                 )
-                .height(48.dp),
+                .heightIn(min = 48.dp)
+                .padding(vertical = if (subtitle == null) 0.dp else 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                title,
-                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
-                modifier = Modifier.weight(1f),
-            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
+                )
+                if (subtitle != null) {
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, lineHeight = 14.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             if (value != null) {
                 Text(
                     value,

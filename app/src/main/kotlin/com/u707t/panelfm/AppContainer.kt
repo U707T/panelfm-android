@@ -141,6 +141,10 @@ class AppContainer(val app: Application) {
     @Volatile
     var transferWifiOnly: Boolean = false
 
+    /** 「仅 Wi-Fi」子开关（v2.8.0 Wave B · A5）：VPN 下也允许传输。默认开。 */
+    @Volatile
+    var transferAllowVpn: Boolean = true
+
     /** 传输完成后是否发系统通知（v2.7.0）。 */
     @Volatile
     var notifyOnTransferDone: Boolean = true
@@ -323,8 +327,15 @@ class AppContainer(val app: Application) {
         // （跨窗格 / 解压 / 目录对比 / 预览保存 / 失败重试 / 批量），
         // 挂在调用点必然漏掉裸 enqueue。
         engine.enqueueGate = { _ ->
-            if (transferWifiOnly && !LocalNetwork.isOnWifi(app)) {
-                "已开启「仅 Wi-Fi 传输」：当前网络不是 Wi-Fi/有线（或 VPN 底层为计费网络），已取消（可在设置里关闭）"
+            if (transferWifiOnly && !LocalNetwork.isOnWifi(app, allowVpn = transferAllowVpn)) {
+                // A5：写清当前网络类型（VPN 用户不再看到笼统的「不是 Wi-Fi」）
+                val kind = LocalNetwork.networkKindLabel(app)
+                val vpnHint = if (kind == "VPN" && !transferAllowVpn) {
+                    "；可在设置里打开「VPN 下也允许传输」"
+                } else {
+                    ""
+                }
+                "已开启「仅 Wi-Fi 传输」：当前网络是 $kind，已取消$vpnHint（可在设置里关闭）"
             } else null
         }
         // 「清空任务列表」才真删记录（自动收场不删，见 onRemoved 的 KDoc）
@@ -349,6 +360,7 @@ class AppContainer(val app: Application) {
                 // 冷启动不补的话用户设的限速会在重启后失效。
                 engine.rateLimitBytesPerSec = s.rateLimitBytesPerSec
                 transferWifiOnly = s.transferWifiOnly
+                transferAllowVpn = s.transferAllowVpn
                 notifyOnTransferDone = s.notifyOnTransferDone
             }
         }

@@ -158,6 +158,13 @@ data class AppSettings(
      */
     val transferWifiOnly: Boolean = false,
     /**
+     * 「仅 Wi-Fi 下传输」的子开关（v2.8.0 Wave B · A5）：VPN 下也允许传输。
+     *
+     * 默认 **true**：修复 🟡6 的判定本就以「VPN 视为网络可用」为目标，关掉它才会退回
+     * 「VPN 走计费网络时拒绝」的保守行为。用户显式关闭才改变既有体验。
+     */
+    val transferAllowVpn: Boolean = true,
+    /**
      * 传输完成后发系统通知（v2.7.0）。
      *
      * 默认 **true**：后台传输结束（尤其失败）时用户可能已经切走，
@@ -244,6 +251,8 @@ class PrefsStore(private val context: Context) {
         // v2.7.0 传输控制：限速（字节/秒，0 = 不限）· 仅 Wi-Fi · 完成通知
         val rateLimitBps = androidx.datastore.preferences.core.longPreferencesKey("rate_limit_bps")
         val transferWifiOnly = booleanPreferencesKey("transfer_wifi_only")
+        /** v2.8.0 Wave B · A5：「VPN 下也允许传输」子开关 */
+        val transferAllowVpn = booleanPreferencesKey("transfer_allow_vpn")
         val notifyTransferDone = booleanPreferencesKey("notify_transfer_done")
         // v2.7.0 标签页持久化开关
         val restoreTabs = booleanPreferencesKey("restore_tabs")
@@ -348,6 +357,7 @@ class PrefsStore(private val context: Context) {
                 p[Keys.rateLimitBps] ?: 0L,
             ),
             transferWifiOnly = p[Keys.transferWifiOnly] ?: false,
+            transferAllowVpn = p[Keys.transferAllowVpn] ?: true,
             notifyOnTransferDone = p[Keys.notifyTransferDone] ?: true,
             restoreTabs = p[Keys.restoreTabs] ?: true,
             inputHistory = (p[Keys.inputHistory] ?: emptySet())
@@ -469,6 +479,11 @@ class PrefsStore(private val context: Context) {
     /** 仅 Wi-Fi 下传输 */
     suspend fun setTransferWifiOnly(on: Boolean) = context.panelDataStore.edit {
         it[Keys.transferWifiOnly] = on
+    }
+
+    /** 「仅 Wi-Fi」子开关：VPN 下也允许传输（A5） */
+    suspend fun setTransferAllowVpn(on: Boolean) = context.panelDataStore.edit {
+        it[Keys.transferAllowVpn] = on
     }
 
     /** 传输完成后发系统通知 */
