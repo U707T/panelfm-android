@@ -1,6 +1,8 @@
 package com.u707t.panelfm.core.vfs.webdav
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -84,5 +86,61 @@ class DavPartTest {
     @Test
     fun `Direct 档无法确认目标是否存在时按存在处理`() {
         assertEquals(DirectWritePolicy.RefuseUnknown, directWritePolicy(UploadMode.Direct, null))
+    }
+
+    // ---------------------------------------------------------------- 探测缓存失效（审计 🔵1）
+
+    @Test
+    fun `临时名可用时不需要重复探测`() {
+        // 已经是最好的档（保留原子替换），反复探测只会平白多两次往返
+        listOf(UploadMode.DotPart, UploadMode.PlainPart).forEach { mode ->
+            assertEquals(
+                "mode=$mode",
+                false,
+                shouldReprobeUploadMode(mode, probedAt = 0L, now = Long.MAX_VALUE / 2),
+            )
+        }
+    }
+
+    @Test
+    fun `Direct 档探测结果过期后重探（避免一次误判永久退化）`() {
+        val now = 1_000_000_000L
+        assertFalse(shouldReprobeUploadMode(UploadMode.Direct, probedAt = now - 1_000, now = now))
+        assertEquals(
+            "405 类判定 5 分钟后重探",
+            true,
+            shouldReprobeUploadMode(
+                UploadMode.Direct,
+                probedAt = now - UPLOAD_MODE_REPROBE_MS,
+                now = now,
+            ),
+        )
+    }
+
+    @Test
+    fun `出现过 403 的 Direct 档更早重探`() {
+        val now = 1_000_000_000L
+        assertFalse(
+            shouldReprobeUploadMode(
+                UploadMode.Direct,
+                probedAt = now - UPLOAD_MODE_REPROBE_PERMISSION_MS + 1,
+                now = now,
+                permissionDenied = true,
+            ),
+        )
+        assertEquals(
+            "403 更像权限/只读，可能被修复：1 分钟即可重探",
+            true,
+            shouldReprobeUploadMode(
+                UploadMode.Direct,
+                probedAt = now - UPLOAD_MODE_REPROBE_PERMISSION_MS,
+                now = now,
+                permissionDenied = true,
+            ),
+        )
+        assertTrue(
+            "403 的 TTL 必须短于 405",
+            UPLOAD_MODE_REPROBE_PERMISSION_MS < UPLOAD_MODE_REPROBE_MS,
+        )
     }
 }

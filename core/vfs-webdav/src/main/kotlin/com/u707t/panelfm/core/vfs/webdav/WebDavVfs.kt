@@ -248,43 +248,75 @@ class WebDavVfs(
      * 其它错误（网络 / 认证 / 父目录不存在）**不在这里下结论** —— 当作接受，
      * 让真实上传去报准确错误，免得把网络抖动误判成「服务器不支持」而永久退化。
      *
-     * 结果按目录缓存：同一目录只探测一次，不会每个文件都多两次往返。
+     * 结果按目录缓存；缓存带时间戳，Direct 档会过期重探（v2.7.6，审计 🔵1），
+     * 真实上传被 HTTP 拒绝时也会失效 —— 避免一次误判永久退化到 Direct。
      */
-    private val uploadModes = java.util.concurrent.ConcurrentHashMap<String, UploadMode>()
+    private data class UploadModeCache(
+        val mode: UploadMode,
+        val probedAt: Long,
+        /** 探测时遇到过 403：更像权限 / 只读，可能是临时策略，用更短 TTL 重探。 */
+        val permissionDenied: Boolean,
+    )
 
-    private suspend fun uploadModeFor(dir: String): UploadMode =
-        uploadModes.getOrPut(dir) { probeUploadMode(dir) }
+    private val uploadModes = java.util.concurrent.ConcurrentHashMap<String, UploadModeCache>()
 
-    private suspend fun probeUploadMode(dir: String): UploadMode {
-        val base = if (dir.endsWith("/")) dir else "$dir/"
-        for (mode in listOf(UploadMode.DotPart, UploadMode.PlainPart)) {
-            if (probeTempName(base + partNameOfFor("panelfm.probe", mode))) return mode
+    private suspend fun uploadModeFor(dir: String): UploadMode {
+        val cached = uploadModes[dir]
+        if (cached != null && !shouldReprobeUploadMode(
+                cached.mode,
+                cached.probedAt,
+                System.currentTimeMillis(),
+                cached.permissionDenied,
+            )
+        ) {
+            return cached.mode
         }
-        return UploadMode.Direct
+        val probe = probeUploadMode(dir)
+        uploadModes[dir] = UploadModeCache(probe.mode, System.currentTimeMillis(), probe.permissionDenied)
+        return probe.mode
     }
 
-    /** @return true = 这个名字可以写（2xx），或无法判断（按可用处理）。 */
-    private suspend fun probeTempName(path: String): Boolean {
+    private data class ProbeOutcome(val mode: UploadMode, val permissionDenied: Boolean)
+
+    private suspend fun probeUploadMode(dir: String): ProbeOutcome {
+        val base = if (dir.endsWith("/")) dir else "$dir/"
+        var permissionDenied = false
+        for (mode in listOf(UploadMode.DotPart, UploadMode.PlainPart)) {
+            when (probeTempName(base + partNameOfFor("panelfm.probe", mode))) {
+                ProbeResult.Accepted -> return ProbeOutcome(mode, permissionDenied)
+                // 403 与 405/501 分开记：403 更像权限 / 只读，更可能被修复 → 更短 TTL
+                ProbeResult.PermissionDenied -> permissionDenied = true
+                ProbeResult.NameRejected -> Unit
+            }
+        }
+        return ProbeOutcome(UploadMode.Direct, permissionDenied)
+    }
+
+    private enum class ProbeResult { Accepted, NameRejected, PermissionDenied }
+
+    /** @return 该临时名能否写；无法判断（网络 / 认证等）按可用处理，让真实上传报准确错误。 */
+    private suspend fun probeTempName(path: String): ProbeResult {
         val url = DavHttp.url(cfg, path)
         return try {
-            val ok = execute(
+            val result = execute(
                 Request.Builder().url(url)
                     .put(ByteArray(0).toRequestBody("application/octet-stream".toMediaType()))
                     .build(),
             ).use { r ->
                 when {
-                    r.isSuccessful -> true
-                    r.code == 405 || r.code == 403 || r.code == 501 -> false
-                    else -> true
+                    r.isSuccessful -> ProbeResult.Accepted
+                    r.code == 403 -> ProbeResult.PermissionDenied
+                    r.code == 405 || r.code == 501 -> ProbeResult.NameRejected
+                    else -> ProbeResult.Accepted
                 }
             }
-            if (ok) runCatching {
+            if (result == ProbeResult.Accepted) runCatching {
                 execute(Request.Builder().url(url).delete().build()).close()
             }
-            ok
+            result
         } catch (e: Exception) {
             Logx.w("WebDavVfs", "temp-name probe failed (${e.message}); assuming usable")
-            true
+            ProbeResult.Accepted
         }
     }
 
@@ -340,6 +372,8 @@ class WebDavVfs(
             expectedSize = size,
             // Direct 档新建文件：失败时删掉半成品（路径本来是空的，删了不会丢用户数据）
             cleanUpFinalOnFailure = mode == UploadMode.Direct && targetExists == false,
+            // 真实上传被 HTTP 拒绝 → 清掉该目录的探测缓存，下次重新探测（v2.7.6，审计 🔵1）
+            onUploadRejected = { uploadModes.remove(dirOfPath(uri.path)) },
         )
     }
 
@@ -513,6 +547,9 @@ class WebDavVfs(
         private val expectedSize: Long?,
         /** Direct 档新建文件时为 true：失败清理可以直接删正式名（本次新建，删了不丢用户数据）。 */
         private val cleanUpFinalOnFailure: Boolean,
+        /** HTTP 拒绝上传时回调（清探测缓存，让下次重探）。
+         *  取消 / 用户 abort 不回调 —— 那不是「服务器行为变了」。 */
+        private val onUploadRejected: () -> Unit,
     ) : VfsWriter {
 
         /** 是否需要先写临时文件再 MOVE。 */
@@ -582,13 +619,17 @@ class WebDavVfs(
             val resp = try {
                 upload.await()
             } catch (e: Exception) {
-                // PUT 中途失败（网络断 / 取消）：清掉半成品再抛
+                // PUT 中途失败（网络断 / 取消）：清掉半成品再抛。
+                // 用户取消不算「服务器行为变了」，不失效探测缓存（v2.7.6，审计 🔵1）。
                 runCatching { cleanupAfterFailure() }
+                if (e !is kotlinx.coroutines.CancellationException) notifyUploadRejected()
                 throw e
             }
             resp.use { r ->
                 if (!r.isSuccessful) {
                     runCatching { cleanupAfterFailure() }
+                    // HTTP 拒绝：可能服务器配置 / 网关策略变了 → 让下次上传重新探测临时名
+                    notifyUploadRejected()
                     throw when (r.code) {
                         401, 403 -> VfsException.Auth("上传被拒绝（${r.code}）", r.code)
                         405 -> VfsException.ProtocolError(
@@ -638,6 +679,16 @@ class WebDavVfs(
             ).execute().use { it.isSuccessful }
         } catch (e: Exception) {
             false
+        }
+
+        /** 探测缓存失效回调只触发一次（commit 的失败路径不会重复通知）。 */
+        @Volatile
+        private var rejectedNotified = false
+
+        private fun notifyUploadRejected() {
+            if (rejectedNotified) return
+            rejectedNotified = true
+            runCatching { onUploadRejected() }
         }
 
         /**

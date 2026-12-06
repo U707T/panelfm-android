@@ -20,7 +20,9 @@ import com.u707t.panelfm.core.vfs.VfsState
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsWriter
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
+import com.u707t.panelfm.core.vfs.copyTreeNoFollow
 import com.u707t.panelfm.core.vfs.deleteTolerant
+import com.u707t.panelfm.core.vfs.deleteTreeNoFollow
 import com.u707t.panelfm.core.vfs.VfsFileIdentityResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -210,11 +212,9 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
     private fun deleteRecursively(f: File): Boolean {
         // 符号链接：只删链接本身，绝不递归进链接指向的目录
         // （旧实现用 File.isDirectory 会跟随链接，可能把链接目标里的文件删光——数据丢失）
-        val isLink = runCatching { Files.isSymbolicLink(f.toPath()) }.getOrDefault(false)
-        if (!isLink && f.isDirectory) {
-            f.listFiles()?.forEach { if (!deleteRecursively(it)) return false }
-        }
-        return f.delete()
+        // 实现收敛到 core:vfs-api 的 deleteTreeNoFollow：回收站跨卷删除用的是同一份语义
+        // （v2.7.6，审计 🔵2：以前 TrashService 用标准库 copyRecursively/deleteRecursively 会跟随链接）。
+        return f.deleteTreeNoFollow()
     }
 
     override suspend fun rename(from: VfsUri, to: VfsUri): Boolean = withContext(env.dispatchers.io) {
@@ -235,17 +235,8 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
      * 提升为 internal：跨卷环境在 CI 里难以稳定构造，单测直接调它覆盖这条路径。
      */
     internal fun copyAndDelete(src: File, dst: File): Boolean = runCatching {
-        if (src.isDirectory) {
-            java.nio.file.Files.walk(src.toPath()).use { stream ->
-                stream.forEach { p ->
-                    val target = dst.toPath().resolve(src.toPath().relativize(p))
-                    if (java.nio.file.Files.isDirectory(p)) java.nio.file.Files.createDirectories(target)
-                    else java.nio.file.Files.copy(p, target, StandardCopyOption.REPLACE_EXISTING)
-                }
-            }
-        } else {
-            java.nio.file.Files.copy(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        }
+        // 统一用不跟随符号链接的复制（v2.7.6，审计 🔵2）：旧实现 Files.copy 默认会跟随链接
+        if (!src.copyTreeNoFollow(dst, overwrite = true)) return false
         deleteRecursively(src)
         true
     }.getOrDefault(false)

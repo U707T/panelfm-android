@@ -527,6 +527,10 @@ fun BrowserController.swapPanes() {
     // 协程收尾时 updateLoad(LEFT, …) 因 pane(LEFT).uri 已变而被丢弃 —— 右窗格的 loading
     // 没人清，遮罩 + 转圈永久留在那里，那次加载结果也丢了。
     // 这里取消两侧作业、推进 generation（旧协程的结果一律作废）、清掉加载态，再交换。
+    // 被取消的加载不会再有结果：交换后对其内容已换到对面的那一侧重新 load()，
+    // 避免用户看到「交换瞬间的旧列表」还以为目录是空的（审计 🟡9 残留的一半）。
+    val leftWasLoading = pane(PaneSide.LEFT).loading
+    val rightWasLoading = pane(PaneSide.RIGHT).loading
     loadJobs[PaneSide.LEFT]?.cancel()
     loadJobs[PaneSide.RIGHT]?.cancel()
     loadJobs.clear()
@@ -549,6 +553,10 @@ fun BrowserController.swapPanes() {
         )
     }
     schedulePersistPaths()
+    // 交换前正在加载的那一侧，其目录内容现在在对面：重新加载一次拿正确列表。
+    // 两侧都没在加载时不额外发请求（普通交换只换显示位置，内容本来就是对的）。
+    if (leftWasLoading) load(PaneSide.RIGHT)
+    if (rightWasLoading) load(PaneSide.LEFT)
 }
 
 /** 同步按钮：把非激活窗格跳到激活窗格相同路径（压缩包内部则定位到压缩包所在目录） */

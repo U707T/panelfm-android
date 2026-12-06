@@ -91,3 +91,30 @@ internal fun directWritePolicy(mode: UploadMode, targetExists: Boolean?): Direct
     targetExists == false -> DirectWritePolicy.DirectNewFile
     else -> DirectWritePolicy.RefuseUnknown
 }
+
+/** Direct 档探测结果的有效期：「方法不支持」（405/501）类判定的再探测间隔。 */
+internal const val UPLOAD_MODE_REPROBE_MS: Long = 5 * 60_000L
+
+/** 探测里出现过 403（更像权限 / 只读，可能是临时策略）时的再探测间隔。 */
+internal const val UPLOAD_MODE_REPROBE_PERMISSION_MS: Long = 60_000L
+
+/**
+ * 缓存的探测结果是否需要重新探测（v2.7.6，审计 🔵1）。
+ *
+ * 旧实现 `ConcurrentHashMap.getOrPut` 一次探测管到进程结束：若首个上传时目录只读 /
+ * 网关临时拒绝 / 认证刚过期而误判成 Direct，该目录会被**永久**钉在「无原子替换」档；
+ * 服务器配置改好后应用也不会恢复。现在：
+ *  - 临时名可用（DotPart / PlainPart）→ 不重探（已经是最好档）；
+ *  - Direct → 按 TTL 重探：405/501 类 5 分钟，出现过 403 的 1 分钟（权限问题更可能被修复）；
+ *  - 真实上传被 HTTP 拒绝时缓存直接失效（见 `WebDavVfs.openWrite` 的回调），下次立即重探。
+ */
+internal fun shouldReprobeUploadMode(
+    mode: UploadMode,
+    probedAt: Long,
+    now: Long,
+    permissionDenied: Boolean = false,
+): Boolean {
+    if (mode != UploadMode.Direct) return false
+    val ttl = if (permissionDenied) UPLOAD_MODE_REPROBE_PERMISSION_MS else UPLOAD_MODE_REPROBE_MS
+    return now - probedAt >= ttl
+}

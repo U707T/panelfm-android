@@ -4,6 +4,9 @@ import com.u707t.panelfm.core.common.AppDirs
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.Logx
 import com.u707t.panelfm.core.vfs.VfsUri
+import com.u707t.panelfm.core.vfs.copyTreeNoFollow
+import com.u707t.panelfm.core.vfs.deleteTreeNoFollow
+import com.u707t.panelfm.core.vfs.isSymlinkNoFollow
 import com.u707t.panelfm.core.vfs.local.LocalVfs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.withLock
@@ -183,12 +186,14 @@ class TrashService(
                 if (uri.scheme != "local") return@forEach
                 val originalPath = localVfs.absolutePath(uri)
                 val src = File(originalPath)
-                if (!src.exists()) return@forEach
+                if (!src.exists() && !src.isSymlinkNoFollow()) return@forEach
                 val trashName = "${System.currentTimeMillis()}-${java.util.UUID.randomUUID()}"
                 val dest = File(dir, trashName)
                 val entry = Entry(
                     id = trashName, name = src.name, originalPath = originalPath, trashName = trashName,
-                    size = diskBytes(src), deletedAt = System.currentTimeMillis(), isDirectory = src.isDirectory,
+                    size = diskBytes(src), deletedAt = System.currentTimeMillis(),
+                    // 不跟随链接：链接本身按文件处理（v2.7.6，审计 🔵2）
+                    isDirectory = src.isDirectory && !src.isSymlinkNoFollow(),
                 )
                 if (!saveMetadata(entry, pending = true)) return@forEach
 
@@ -200,19 +205,19 @@ class TrashService(
                     return@forEach
                 }
 
-                val copied = runCatching { src.copyRecursively(dest, overwrite = false); true }.getOrDefault(false)
+                val copied = runCatching { src.copyTreeNoFollow(dest, overwrite = false) }.getOrDefault(false)
                 if (!copied) {
-                    runCatching { dest.deleteRecursively() }
+                    runCatching { dest.deleteTreeNoFollow() }
                     return@forEach
                 }
                 // Publish the complete copy before deleting any source child. If deletion is partial,
                 // the intact payload remains visible and can be restored without overwriting the source.
                 val finish = finishCompletedTrashCopy(
                     publishRecoverablePayload = { saveMetadata(entry, pending = false) },
-                    deleteSource = { runCatching { src.deleteRecursively() }.getOrDefault(false) },
+                    deleteSource = { runCatching { src.deleteTreeNoFollow() }.getOrDefault(false) },
                 )
                 if (finish == TrashCopyFinish.NOT_PUBLISHED) {
-                    runCatching { dest.deleteRecursively() }
+                    runCatching { dest.deleteTreeNoFollow() }
                     return@forEach
                 }
                 pending += entry
@@ -244,8 +249,8 @@ class TrashService(
     private fun moveFile(from: File, to: File): Boolean =
         runCatching { from.renameTo(to) }.getOrDefault(false) ||
             runCatching {
-                from.copyRecursively(to, overwrite = true)
-                if (!from.deleteRecursively()) error("删除源失败")
+                from.copyTreeNoFollow(to, overwrite = true)
+                if (!from.deleteTreeNoFollow()) error("删除源失败")
                 true
             }.getOrDefault(false)
 
