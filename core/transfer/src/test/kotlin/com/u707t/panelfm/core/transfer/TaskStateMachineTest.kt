@@ -370,11 +370,18 @@ class TaskStateMachineTest {
         task.run()
         assertEquals("第一次 run 应在 a.bin commit 后暂停让出", TaskState.Paused, task.state.value)
         assertEquals("暂停时只读过第一个文件", 1, srcVfs.openedReaders)
+        assertEquals(
+            "暂停快照的「已完成 M 项」只数当时已落盘的文件",
+            1,
+            task.toSnapshot().completedCount,
+        )
 
         task.resume()
         task.run()   // 模拟引擎重新入队（同一个 TransferTask 实例）
         val state = task.state.value as TaskState.Done
-        assertEquals("两个文件都应完成", 2, state.ok)
+        // QA F1：成功数必须包含暂停前完成的 a.bin（目录 /src 自身 + a.bin + b.bin = 3）；
+        // 旧实现每轮都从 ok=0 起算，这里会少算成 2。
+        assertEquals("暂停前完成的文件不能从成功数里丢掉", 3, state.ok)
         assertEquals(
             "已完整落盘的 a.bin 不该被重新读源（旧实现这里会是 3）",
             2,
@@ -382,6 +389,96 @@ class TaskStateMachineTest {
         )
         assertTrue(dstVfs.nodes.containsKey("/dst/src/a.bin"))
         assertTrue(dstVfs.nodes.containsKey("/dst/src/b.bin"))
+    }
+
+    @Test
+    fun `暂停恢复的 MOVE 成功数包含已搬走的顶层文件`() = runBlocking {
+        // QA F1（MOVE 分支）：顶层文件搬完会从 planRequest.sources 里剔除（movedSources），
+        // 只重置 ok 的话恢复后 Done.ok 只剩后一个文件。
+        val srcVfs = FakeVfs().dir("/src")
+            .file("/src/a.bin", 100_000)
+            .file("/src/b.bin", 100_000)
+        val dstVfs = FakeVfs().dir("/dst")
+        val locator = FakeLocator(mapOf("srcv" to srcVfs, "dstv" to dstVfs))
+        val task = TransferTask(
+            request = TransferRequest(
+                sources = listOf(uri("srcv", "/src/a.bin"), uri("srcv", "/src/b.bin")),
+                destDir = uri("dstv", "/dst"),
+                op = TransferOp.MOVE,
+                conflict = ConflictPolicy.OVERWRITE,
+            ),
+            planner = FileOperationPlanner(locator),
+            locator = locator,
+            resumeStore = InMemoryResumeStore(),
+        )
+        // 第一个文件的源删除成功后暂停：此后的 checkpoint 让 run() 让出槽位
+        var paused = false
+        srcVfs.afterDelete = {
+            if (!paused) {
+                paused = true
+                task.pause()
+            }
+        }
+        task.run()
+        assertEquals(TaskState.Paused, task.state.value)
+
+        task.resume()
+        task.run()
+        val state = task.state.value as TaskState.Done
+        assertEquals("两个顶层文件都应计入成功数（a.bin 在暂停前已完成）", 2, state.ok)
+        // 两轮各读一个文件：a.bin 没有被重新搬（重新搬会变成 3）。
+        assertEquals("a.bin 不该被重新搬一次", 2, srcVfs.openedReaders)
+        assertTrue(dstVfs.nodes.containsKey("/dst/a.bin"))
+        assertTrue(dstVfs.nodes.containsKey("/dst/b.bin"))
+        assertTrue("源已搬走", !srcVfs.nodes.containsKey("/src/a.bin"))
+    }
+
+    @Test
+    fun `暂停恢复后再取消，已完成项数包含暂停前完成的部分`() = runBlocking {
+        // QA F1：取消文案「已完成 N 项」同样要有跨轮累计，否则恢复后立刻取消会显示「已取消」
+        // 而看不到暂停前已经完成的文件。
+        val srcVfs = FakeVfs().dir("/src")
+            .file("/src/a.bin", 100_000)
+            .file("/src/b.bin", 100_000)
+        val dstVfs = FakeVfs().dir("/dst")
+        val locator = FakeLocator(mapOf("srcv" to srcVfs, "dstv" to dstVfs))
+        val task = TransferTask(
+            request = TransferRequest(
+                sources = listOf(uri("srcv", "/src/a.bin"), uri("srcv", "/src/b.bin")),
+                destDir = uri("dstv", "/dst"),
+                op = TransferOp.COPY,
+                conflict = ConflictPolicy.OVERWRITE,
+            ),
+            planner = FileOperationPlanner(locator),
+            locator = locator,
+            resumeStore = InMemoryResumeStore(),
+        )
+        var paused = false
+        dstVfs.afterCommit = {
+            if (!paused) {
+                paused = true
+                task.pause()
+            }
+        }
+        task.run()
+        assertEquals(TaskState.Paused, task.state.value)
+        task.resume()
+
+        // 恢复后卡在 b.bin 的读上，再取消：走「已完成 N 项」的收尾分支
+        val readGate = CompletableDeferred<Unit>()
+        srcVfs.readGate = readGate
+        val job = launch(Dispatchers.Default) { task.run() }
+        withTimeout(15_000) { while (srcVfs.readsStarted.get() == 0) delay(5) }
+        task.cancel()
+        readGate.complete(Unit)
+        withTimeout(15_000) { job.join() }
+
+        assertEquals(TaskState.Cancelled, task.state.value)
+        val subtitle = task.toSnapshot().subtitle
+        assertTrue(
+            "取消文案要包含暂停前已完成的部分：实际「$subtitle」",
+            subtitle.contains("已完成 1 项"),
+        )
     }
 
     @Test

@@ -105,6 +105,20 @@ class TransferTask internal constructor(
     private val completedCopyRoots = linkedSetOf<VfsUri>()
 
     /**
+     * 已计入 `Done.ok`、恢复后不会再被遍历的完成项数（QA F1）。
+     *
+     * 暂停会让出 worker 槽位，恢复时同一个 [TransferTask] 会重新 `run()`：`ok` 每次都从 0
+     * 开始，而上一轮已完成的文件要么被 [completedItems] 从计划里过滤掉（慢路径），要么
+     * 因为源已搬走而从 `planRequest.sources` 里剔除（MOVE 顶层源）、或整根走服务端快路径
+     * 后不再出现。只重置不补偿时，「暂停 → 继续 → 完成」的 `Done.ok`（以及历史 `ok_count`、
+     * 取消文案「已完成 N 项」）会少算暂停前完成的项，与 A3 的「已完成 M 项」口径不一致。
+     *
+     * 因此这里跨轮保存「不会再被重新计数」的项数，新一轮在它的基础上继续累加；目录项与
+     * 被跳过项没关系（每轮计划里仍在，最终轮只计一次）。
+     */
+    private var carriedOk = 0
+
+    /**
      * 校验结果（Wave B · A1）：最终通过校验的文件数，以及**重试后仍未通过**的源集合。
      *
      * 为什么不用「失败次数」：暂停恢复会把失败项重新传一遍，同一个文件第一次校验失败、
@@ -229,7 +243,9 @@ class TransferTask internal constructor(
         // 每次真正开跑都清一次：上一轮的「待重新入队」标记不能带进来
         requeuePending.set(false)
         val startedAt = System.currentTimeMillis()
-        var ok = 0
+        // 恢复时把「上一轮已完成、这一轮不会再遍历」的项先算进来（QA F1，见 [carriedOk]）：
+        // 目录项/跳过项每轮都会重新计数，不能预置。
+        var ok = carriedOk
         var skipped = 0
         val failed = mutableListOf<FailedItem>()
         // 快照只留 FAILURES_KEPT 条，但**计数**必须是全量：大任务失败几十万项时，
@@ -301,7 +317,10 @@ class TransferTask internal constructor(
                                     FastPath.SERVER_COPY -> completedCopyRoots += src
                                     FastPath.NONE -> Unit
                                 }
-                                ok += itemCountForRoot(plan, src)
+                                // 这个根之后不会再被规划（见 planRequest 的过滤），计数要跨轮保留。
+                                val rootItemsCount = itemCountForRoot(plan, src)
+                                ok += rootItemsCount
+                                carriedOk += rootItemsCount
                                 doneBytes += bytesForRoot(plan, src)
                                 // rename 天然保留 mtime；服务端复制则显式补回文件 mtime（支持时）。
                                 if (request.preserveModifiedTime) {
@@ -483,6 +502,8 @@ class TransferTask internal constructor(
                                         movedSources += item.source
                                         // 源删除成功才算 MOVE 完成；删除失败要继续重试，不能算已完成
                                         completedItems += item.source
+                                        // 恢复后它会被 completedItems / movedSources 过滤掉，计数要跨轮保留。
+                                        carriedOk++
                                     } catch (c: VfsException.Cancelled) {
                                         throw c
                                     } catch (p: PauseSignal) {
@@ -1083,7 +1104,11 @@ class TransferTask internal constructor(
             verifyFile(item, target)
             // v2.7.6（审计 🟡2）：COPY 已 commit + 校验成功即算完成。标记必须放在下面这次
             // checkpoint 之前 —— 用户在 commit 后瞬间按暂停时，恢复仍不应重传这个文件。
-            if (request.op == TransferOp.COPY) completedItems += item.source
+            if (request.op == TransferOp.COPY) {
+                completedItems += item.source
+                // 恢复后它会被 completedItems 过滤掉，本轮/跨轮的 ok 计数要保留（QA F1）。
+                carriedOk++
+            }
             gate.checkpoint()
             resumeStore.clearFor(item.source, target)
             return true
