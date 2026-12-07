@@ -12,7 +12,7 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,20 +31,25 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntSize
 import com.u707t.panelfm.core.ui.safeAreaPadding
 import com.u707t.panelfm.core.ui.MtScreenTopBar
 import com.u707t.panelfm.core.ui.MtIcon
 import com.u707t.panelfm.core.ui.MtIconButton
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.MimeTypes
+import com.u707t.panelfm.core.common.ImageTransform
+import com.u707t.panelfm.core.common.imageTransform
 import com.u707t.panelfm.core.common.RenderFormats
 import com.u707t.panelfm.core.common.SqliteFormats
 import com.u707t.panelfm.core.model.ConflictPolicy
@@ -111,8 +116,10 @@ private fun PreviewRequestContent(container: AppContainer, request: PreviewReque
         try {
             // resolveSession：会话被回收 / URI 丢过连接号时自动重连，避免整页变成
             // 「会话不可用」而用户什么都没法做
-            val vfs = container.resolveSession(uri) ?: throw IllegalStateException("会话不可用")
-            val loaded = vfs.stat(uri)
+            val loaded = kotlinx.coroutines.withContext(container.dispatchers.io) {
+                val vfs = container.resolveSession(uri) ?: throw IllegalStateException("会话不可用")
+                vfs.stat(uri)
+            }
             currentCoroutineContext().ensureActive()
             meta = loaded
         } catch (e: CancellationException) {
@@ -352,11 +359,14 @@ private fun ImagePreview(
     /** 当前页变化回调：把「正在看的那张」回传给外层，供顶栏标题与菜单动作用（审计 🟡10）。 */
     onPageChanged: (FileMetadata) -> Unit,
 ) {
-    // 同目录图片列表（左右滑动切图用；加载完成前不组装 Pager，避免初始页错位）
-    var siblings by remember(item.uri.parent) { mutableStateOf<List<FileMetadata>?>(null) }
-    var initialPage by remember(item.uri) { mutableStateOf(0) }
+    // 当前图片立即开始解码；目录列表在后台补齐，慢网络不挡住第一张。
+    var siblings by remember(item.uri) { mutableStateOf(listOf(item)) }
+    var initialImageReady by remember(item.uri) { mutableStateOf(false) }
+    val pagerState = androidx.compose.foundation.pager.rememberPagerState(pageCount = { siblings.size })
+    var zoomed by remember(item.uri) { mutableStateOf(false) }
 
-    LaunchedEffect(item.uri) {
+    LaunchedEffect(item.uri, initialImageReady) {
+        if (!initialImageReady) return@LaunchedEffect
         val parent = item.uri.parent
         val list = if (parent == null) emptyList() else try {
             val vfs = container.resolveSession(parent)
@@ -376,49 +386,35 @@ private fun ImagePreview(
         }
         val effective = if (list.any { it.uri == item.uri }) list else listOf(item)
         siblings = effective
-        initialPage = effective.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0)
-        effective.getOrNull(initialPage)?.let(onPageChanged)
+        // 同一帧把初始文件定位到新列表里的下标，避免先显示目录第一张再跳回。
+        pagerState.requestScrollToPage(effective.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0))
     }
 
     val list = siblings
-    if (list == null) {
-        LoadingState("正在加载同目录图片…")
-        return
-    }
-
-    val pagerState = androidx.compose.foundation.pager.rememberPagerState(
-        initialPage = initialPage.coerceIn(0, (list.size - 1).coerceAtLeast(0)),
-        pageCount = { list.size },
-    )
-    // 缩放状态按页重置（翻页后回到适应窗口）；同时把当前页回传给外层（审计 🟡10）
-    var scale by remember { mutableStateOf(1f) }
-    var offset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
-    LaunchedEffect(pagerState.currentPage) {
-        scale = 1f
-        offset = androidx.compose.ui.geometry.Offset.Zero
+    LaunchedEffect(pagerState.currentPage, list) {
         list.getOrNull(pagerState.currentPage)?.let(onPageChanged)
     }
 
-    Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black)) {
+    Box(Modifier.fillMaxSize().clipToBounds().background(androidx.compose.ui.graphics.Color.Black)) {
         androidx.compose.foundation.pager.HorizontalPager(
             state = pagerState,
             // 放大状态下禁止翻页（让双指平移 / 拖动查看细节优先）
-            userScrollEnabled = scale <= 1.01f,
+            userScrollEnabled = !zoomed,
+            key = { list[it].uri.toString() },
             modifier = Modifier.fillMaxSize(),
         ) { page ->
             ImagePage(
                 container = container,
                 item = list[page],
-                scale = scale,
-                offset = offset,
-                onScale = { scale = it },
-                onOffset = { offset = it },
+                active = page == pagerState.currentPage,
+                onZoomed = { zoomed = it },
+                onReady = { if (list[page].uri == item.uri) initialImageReady = true },
             )
         }
         // 页码 + 文件名（MT 观感：底部小字）
         if (list.size > 1) {
             Text(
-                "${pagerState.currentPage + 1} / ${list.size} · ${list[pagerState.currentPage].name}",
+                "${pagerState.currentPage + 1} / ${list.size} · ${list.getOrNull(pagerState.currentPage)?.name.orEmpty()}",
                 style = MaterialTheme.typography.labelSmall,
                 color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f),
                 maxLines = 1,
@@ -435,8 +431,6 @@ private fun ImagePreview(
 
 /** 双击放大的目标倍率 */
 private const val DOUBLE_TAP_SCALE = 2.5f
-private const val MIN_SCALE = 1f
-private const val MAX_SCALE = 5f
 
 /**
  * 图片查看手势：捏合缩放 + 平移，且**未放大时把单指拖动让给外层 Pager**。
@@ -447,7 +441,7 @@ private const val MAX_SCALE = 5f
  */
 private suspend fun PointerInputScope.detectZoomPan(
     isZoomed: () -> Boolean,
-    onGesture: (pan: Offset, zoom: Float) -> Unit,
+    onGesture: (pan: Offset, zoom: Float, centroid: Offset) -> Unit,
 ) = awaitEachGesture {
     awaitFirstDown(requireUnconsumed = false)
     do {
@@ -455,7 +449,7 @@ private suspend fun PointerInputScope.detectZoomPan(
         val zoom = event.calculateZoom()
         val pan = event.calculatePan()
         if (zoom != 1f || isZoomed()) {
-            onGesture(pan, zoom)
+            onGesture(pan, zoom, event.calculateCentroid(useCurrent = false))
             event.changes.forEach { if (it.positionChanged()) it.consume() }
         }
     } while (event.changes.any { it.pressed })
@@ -466,13 +460,23 @@ private suspend fun PointerInputScope.detectZoomPan(
 private fun ImagePage(
     container: AppContainer,
     item: FileMetadata,
-    scale: Float,
-    offset: androidx.compose.ui.geometry.Offset,
-    onScale: (Float) -> Unit,
-    onOffset: (androidx.compose.ui.geometry.Offset) -> Unit,
+    active: Boolean,
+    onZoomed: (Boolean) -> Unit,
+    onReady: () -> Unit,
 ) {
     var bitmap by remember(item.uri) { mutableStateOf<android.graphics.Bitmap?>(null) }
     var error by remember(item.uri) { mutableStateOf<String?>(null) }
+    var transform by remember(item.uri) { mutableStateOf(ImageTransform()) }
+    var viewport by remember { mutableStateOf(IntSize.Zero) }
+    LaunchedEffect(active, transform.scale) {
+        if (active) onZoomed(transform.scale > 1.01f)
+        else transform = ImageTransform()
+    }
+    LaunchedEffect(viewport, bitmap) {
+        bitmap?.let { bm ->
+            transform = imageTransform(bm.width, bm.height, viewport.width, viewport.height, transform)
+        }
+    }
 
     LaunchedEffect(item.uri) {
         try {
@@ -482,6 +486,7 @@ private fun ImagePage(
         } catch (e: Exception) {
             error = e.message ?: "解码失败"
         }
+        onReady()
     }
 
     when {
@@ -493,21 +498,21 @@ private fun ImagePage(
             // 直接捕获 scale/offset 参数会永远停在首次组合时的 `1f` / `Zero`。
             // 旧实现就是这个问题：每个缩放事件都拿「1f × 本帧增量」→ 放大看不到、
             // 一松手就弹回 1x（用户观感就是「图片无法放大」）。
-            val liveScale by rememberUpdatedState(scale)
-            val liveOffset by rememberUpdatedState(offset)
+            val liveTransform by rememberUpdatedState(transform)
             Box(
                 Modifier
                     .fillMaxSize()
+                    .clipToBounds()
+                    .background(if (bm.hasAlpha()) Color(0xFFB0B0B0) else Color.Black)
+                    .onSizeChanged { viewport = it }
                     // 双击：1x ↔ 2.5x
                     .pointerInput(bm) {
                         detectTapGestures(
-                            onDoubleTap = {
-                                if (liveScale > 1.01f) {
-                                    onScale(1f)
-                                    onOffset(androidx.compose.ui.geometry.Offset.Zero)
-                                } else {
-                                    onScale(DOUBLE_TAP_SCALE)
-                                }
+                            onDoubleTap = { point ->
+                                transform = if (liveTransform.scale > 1.01f) ImageTransform() else imageTransform(
+                                    bm.width, bm.height, size.width, size.height, liveTransform,
+                                    zoom = DOUBLE_TAP_SCALE, focusX = point.x, focusY = point.y,
+                                )
                             },
                         )
                     }
@@ -516,19 +521,13 @@ private fun ImagePage(
                     // 否则缩放和翻页互相抢事件，两个都会失灵。
                     .pointerInput(bm) {
                         detectZoomPan(
-                            isZoomed = { liveScale > 1.01f },
-                            onGesture = { pan, zoom ->
-                                val base = liveScale
-                                val next = (base * zoom).coerceIn(MIN_SCALE, MAX_SCALE)
-                                val maxX = (next - 1f) * size.width / 2f
-                                val maxY = (next - 1f) * size.height / 2f
-                                val moved = androidx.compose.ui.geometry.Offset(
-                                    (liveOffset.x + pan.x).coerceIn(-maxX, maxX),
-                                    (liveOffset.y + pan.y).coerceIn(-maxY, maxY),
+                            isZoomed = { liveTransform.scale > 1.01f },
+                            onGesture = { pan, zoom, centroid ->
+                                transform = imageTransform(
+                                    bm.width, bm.height, size.width, size.height, liveTransform,
+                                    zoom = zoom, panX = pan.x, panY = pan.y,
+                                    focusX = centroid.x, focusY = centroid.y,
                                 )
-                                onScale(next)
-                                // 回到适应窗口时把平移一并归零，避免「缩小后画面偏在角落」
-                                onOffset(if (next <= 1.01f) androidx.compose.ui.geometry.Offset.Zero else moved)
                             },
                         )
                     },
@@ -541,10 +540,10 @@ private fun ImagePage(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = offset.x
-                            translationY = offset.y
+                            scaleX = transform.scale
+                            scaleY = transform.scale
+                            translationX = transform.x
+                            translationY = transform.y
                         },
                 )
             }

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -41,6 +42,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.Fmt
@@ -51,6 +53,7 @@ import com.u707t.panelfm.core.transfer.TaskState
 import com.u707t.panelfm.core.transfer.isActive
 import com.u707t.panelfm.core.transfer.overallProgress
 import com.u707t.panelfm.core.ui.HSeparator
+import com.u707t.panelfm.core.ui.DividerPx
 import com.u707t.panelfm.core.ui.IconTextButton
 import com.u707t.panelfm.core.ui.MtFolderGlyph
 import com.u707t.panelfm.core.ui.MtGesture
@@ -86,6 +89,7 @@ import com.u707t.panelfm.core.ui.ClaudeMenuItem
 @Composable
 fun MtSideDrawer(
     container: AppContainer,
+    headerHeight: Dp? = null,
     volumes: List<LocalVolume>,
     spaces: Map<String, SpaceInfo>,
     connectingId: Long?,
@@ -162,15 +166,17 @@ fun MtSideDrawer(
             Modifier
                 .fillMaxWidth()
                 .background(drawerHeaderBg)
+                .then(headerHeight?.let { Modifier.height(it) } ?: Modifier)
                 // 先铺背景，再避让状态栏/顶部挖孔：颜色延伸到屏幕顶端，标题留在安全区内。
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
-                .padding(start = 18.dp, end = 6.dp, top = 14.dp, bottom = 12.dp),
+                .heightIn(min = MtSpec.TopBarHeight)
+                .padding(start = 18.dp, end = 6.dp, top = 3.dp, bottom = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // MT 截图：头部图标是**圆角方形**（应用图标形状），不是圆形
             Box(
                 Modifier
-                    .size(46.dp)
+                    .size(40.dp)
                     .clip(RoundedCornerShape(MtSpec.CornerMedium))
                     .background(if (drawerHeaderLight) MaterialTheme.colorScheme.surfaceVariant else Color.White),
                 contentAlignment = Alignment.Center,
@@ -184,7 +190,7 @@ fun MtSideDrawer(
             ) {
                 Text(
                     "PanelFM",
-                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 20.sp),
+                    style = MaterialTheme.typography.titleMedium.copy(fontSize = MtSpec.TopBarTitleSize),
                     color = drawerHeaderFg,
                 )
                 Text(
@@ -269,7 +275,7 @@ fun MtSideDrawer(
                 }
             }
         }
-        HSeparator()
+        DividerPx()
 
         // ---------------- 分组列表（可滚动）
         Column(

@@ -251,7 +251,7 @@ private fun Header(s: ApkSummary) {
                 contentAlignment = Alignment.Center,
             ) { Text(s.label.take(1), style = MaterialTheme.typography.titleLarge) }
         }
-        Column(Modifier.padding(start = 12.dp)) {
+        Column(Modifier.weight(1f).padding(start = 12.dp)) {
             Text(s.label, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(
                 s.packageName,

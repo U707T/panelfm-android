@@ -9,10 +9,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -36,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.createBitmap
@@ -43,7 +48,7 @@ import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.materializeToCache
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.nextPdfZoom
-import com.u707t.panelfm.core.common.pdfRenderSize
+import com.u707t.panelfm.core.common.pdfViewportRenderSize
 import com.u707t.panelfm.core.data.PrefsStore
 import com.u707t.panelfm.core.ui.ErrorState
 import com.u707t.panelfm.core.ui.LoadingState
@@ -60,6 +65,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -69,7 +75,7 @@ import kotlinx.coroutines.withContext
  *
  * v2.7.0 补齐 MT 的三件事（旧实现只有「逐页滚动」）：
  *  - **缩放**：1 / 1.5 / 2 / 3 / 4 五档，换档**重新光栅化**（不是拉伸位图，
- *    见 [pdfRenderSize] 的 zoom 重载）；档位持久化到设置，下次打开同一份 PDF 沿用；
+ *    见 [pdfViewportRenderSize]）；档位持久化到设置，下次打开沿用；
  *  - **跳页**：顶栏「页码」按钮 → 输入页码直接跳；底栏显示「第 N / M 页」并可前后翻；
  *  - **位置记忆**：离开时记下当前页 + 页内比例，下次打开回到原地（按文件 URI 记）。
  *
@@ -87,6 +93,7 @@ fun PdfScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) {
     var zoom by remember(item.uri) { mutableFloatStateOf(1f) }
     var nightMode by remember(item.uri) { mutableStateOf(false) }
     var restoredPosition by remember(item.uri) { mutableStateOf<PrefsStore.ReadingPosition?>(null) }
+    var positionLoaded by remember(item.uri) { mutableStateOf(false) }
     var jumpRequest by remember(item.uri) { mutableStateOf<Int?>(null) }
     // 用户是否已经手动改过视图。设置读回来是异步的（DataStore first()），
     // 若在读回来之前用户就点了「夜间」/「放大」，那次写入不能被随后到达的旧值覆盖 ——
@@ -103,6 +110,7 @@ fun PdfScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) {
             }
             restoredPosition = container.prefs.readingPosition(item.uri.toString())
         }
+        positionLoaded = true
     }
 
     // 2) 准备本地文件（本地直接引用；远程/压缩包先缓存）
@@ -154,6 +162,7 @@ fun PdfScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) {
                 zoom = zoom,
                 nightMode = nightMode,
                 restored = restoredPosition,
+                restorationReady = positionLoaded,
                 jumpRequest = jumpRequest,
                 onJumpConsumed = { jumpRequest = null },
                 onPageCount = { pageCount = it },
@@ -177,6 +186,7 @@ private fun PdfPager(
     zoom: Float,
     nightMode: Boolean,
     restored: PrefsStore.ReadingPosition?,
+    restorationReady: Boolean,
     jumpRequest: Int?,
     onJumpConsumed: () -> Unit,
     onPageCount: (Int) -> Unit,
@@ -243,10 +253,12 @@ private fun PdfPager(
     // 会在页数先到时就把标志置位，随后到达的位置被静默丢弃 —— 表现为「位置记忆时灵时不灵」。
     // 现在用 `restoreApplied` 记录「是否已经跳成功」，只在真的拿到非空位置并跳过后才置位。
     var restoreApplied by remember(file) { mutableStateOf(false) }
-    LaunchedEffect(pages, restored) {
-        if (restoreApplied || pages <= 0) return@LaunchedEffect
-        val target = restored?.index ?: return@LaunchedEffect   // 位置还没到：等下一次发射
-        if (target in 0 until pages) {
+    LaunchedEffect(pages, restored, restorationReady) {
+        if (restoreApplied || pages <= 0 || !restorationReady) return@LaunchedEffect
+        val target = restored?.index
+        if (target != null && target in 0 until pages && !listState.isScrollInProgress &&
+            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+        ) {
             restoreApplied = true
             listState.scrollToItem(target)
             currentPage = target
@@ -262,9 +274,9 @@ private fun PdfPager(
     LaunchedEffect(listState, pages, restoreApplied) {
         if (pages <= 0) return@LaunchedEffect
         // 位置还没恢复完就先不记录：否则初始的 (0,0) 会把记忆覆盖成第 1 页。
-        if (restored != null && !restoreApplied) return@LaunchedEffect
+        if (!restoreApplied) return@LaunchedEffect
         snapshotFlow { listState.firstVisibleItemIndex }
-            .collect { index ->
+            .collectLatest { index ->
                 currentPage = index.coerceIn(0, pages - 1)
                 kotlinx.coroutines.delay(600)
                 val fraction = if (pages > 1) currentPage.toFloat() / (pages - 1) else 0f
@@ -312,24 +324,30 @@ private fun PdfPager(
             // 放大后页面比屏幕宽：外层横向滚动承载「看右半边」的需求，
             // 纵向仍由 LazyColumn 翻页。zoom = 1 时横向滚动不会有可滚内容，无副作用。
             val hScroll = rememberScrollState()
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .horizontalScroll(hScroll)
-                    .background(if (nightMode) Color(0xFF101010) else Color(0xFF303030)),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(pages) { index ->
-                    PdfPage(
-                        renderer = renderer,
-                        lock = lock,
-                        index = index,
-                        total = pages,
-                        zoom = zoom,
-                        nightMode = nightMode,
-                    )
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val viewportWidth = with(LocalDensity.current) { maxWidth.roundToPx().coerceAtLeast(1) }
+                val pageWidth = maxWidth * zoom.coerceIn(1f, 4f)
+                Box(Modifier.fillMaxSize().horizontalScroll(hScroll)) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .width(pageWidth)
+                            .fillMaxHeight()
+                            .background(if (nightMode) Color(0xFF101010) else Color(0xFF303030)),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(pages) { index ->
+                            PdfPage(
+                                renderer = renderer,
+                                lock = lock,
+                                index = index,
+                                total = pages,
+                                zoom = zoom,
+                                viewportWidth = viewportWidth,
+                                nightMode = nightMode,
+                            )
+                        }
+                    }
                 }
             }
             PdfBottomBar(
@@ -374,7 +392,7 @@ private fun PdfBottomBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        TextButton(onClick = onPrev, enabled = currentPage > 0) { Text("上一页") }
+        MtIconButton(MtIcon.CHEVRON_L, "上一页", buttonSize = 40.dp, enabled = currentPage > 0, onClick = onPrev)
         Text(
             "第 ${currentPage + 1} / $total 页",
             style = MaterialTheme.typography.labelSmall,
@@ -390,7 +408,7 @@ private fun PdfBottomBar(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         TextButton(onClick = onZoomIn, enabled = zoom < PrefsStore.PDF_ZOOM_MAX - 0.01f) { Text("放大") }
-        TextButton(onClick = onNext, enabled = currentPage < total - 1) { Text("下一页") }
+        MtIconButton(MtIcon.CHEVRON_R, "下一页", buttonSize = 40.dp, enabled = currentPage < total - 1, onClick = onNext)
     }
 }
 
@@ -402,21 +420,24 @@ private fun PdfPage(
     index: Int,
     total: Int,
     zoom: Float,
+    viewportWidth: Int,
     nightMode: Boolean,
 ) {
-    var bitmap by remember(index, zoom, nightMode) { mutableStateOf<Bitmap?>(null) }
-    var failed by remember(index, zoom, nightMode) { mutableStateOf(false) }
+    // 重绘期间保留上一帧及纸张比例，缩放/旋转时不闪回矮小加载行。
+    var bitmap by remember(renderer, index) { mutableStateOf<Bitmap?>(null) }
+    var failed by remember(renderer, index) { mutableStateOf(false) }
 
-    LaunchedEffect(renderer, index, zoom, nightMode) {
+    LaunchedEffect(renderer, index, zoom, viewportWidth, nightMode) {
         val r = renderer ?: return@LaunchedEffect
+        failed = false
         var pending: Bitmap? = null
         try {
             val rendered = withContext(Dispatchers.IO) {
                 lock.withLock {
                     currentCoroutineContext().ensureActive()
                     r.openPage(index).use { page ->
-                        // 缩放是**按新尺寸重新光栅化**（不是拉伸），见 pdfRenderSize 的 zoom 重载
-                        val (w, h) = pdfRenderSize(page.width, page.height, zoom)
+                        // 以实际视口宽度和缩放档确定像素数，保留单页内存预算。
+                        val (w, h) = pdfViewportRenderSize(page.width, page.height, viewportWidth, zoom)
                         val bmp = createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         pending = bmp
                         bmp.eraseColor(AndroidColor.WHITE)
@@ -440,12 +461,12 @@ private fun PdfPage(
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         when {
             failed -> Box(
-                Modifier.fillMaxWidth().padding(24.dp),
+                Modifier.fillMaxWidth().aspectRatio(1f / 1.4142f).padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) { Text("第 ${index + 1} 页渲染失败", color = Color.White) }
 
             bitmap == null -> Box(
-                Modifier.fillMaxWidth().padding(24.dp),
+                Modifier.fillMaxWidth().aspectRatio(1f / 1.4142f).padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) { Text("正在渲染第 ${index + 1} 页…", color = Color.White.copy(alpha = 0.7f)) }
 
@@ -458,7 +479,7 @@ private fun PdfPage(
                     bitmap = bitmap!!.asImageBitmap(),
                     contentDescription = "PDF 第 ${index + 1} 页",
                     contentScale = ContentScale.FillWidth,
-                    modifier = Modifier.fillMaxWidth(zoom.coerceIn(1f, 4f)),
+                    modifier = Modifier.fillMaxWidth().aspectRatio(bitmap!!.width.toFloat() / bitmap!!.height),
                 )
             }
         }

@@ -37,6 +37,10 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import com.u707t.panelfm.core.ui.MtIcon
 import com.u707t.panelfm.core.ui.MtVectorIcon
 import kotlin.math.cos
@@ -50,14 +54,16 @@ internal fun IconButton(
     large: Boolean = false,
     /** 开关类按钮的「关闭态」：降不透明度（IRIS 同款视觉） */
     dim: Boolean = false,
+    buttonSize: Dp = if (large) 54.dp else 42.dp,
     onClick: () -> Unit,
     draw: DrawScope.() -> Unit,
 ) {
     Box(
         Modifier
-            .size(if (large) 54.dp else 42.dp)
+            .size(buttonSize)
             .clip(CircleShape)
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label }
             .padding(if (large) 11.dp else 8.dp),
     ) {
         Canvas(

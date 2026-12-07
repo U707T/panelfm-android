@@ -28,8 +28,14 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -222,7 +228,7 @@ internal fun MediaTopBar(
     Row(
         Modifier
             .fillMaxWidth()
-            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .padding(horizontal = 8.dp, vertical = 6.dp)
             .then(modifier),
         verticalAlignment = Alignment.CenterVertically,
@@ -319,7 +325,7 @@ internal fun MediaBottomBar(
     Column(
         Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
             .padding(horizontal = 14.dp, vertical = 4.dp)
             .then(modifier),
     ) {
@@ -343,6 +349,8 @@ internal fun MediaBottomBar(
         }
         // 7 键 SpaceEvenly：第 4 键（播放/暂停，large）**正好落在屏幕正中**，
         // 左右各 3 键对称（随机 … 播放列表），比旧版 6 键时播放键偏右更和谐。
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val smallButton = ((maxWidth - 54.dp) / 6).coerceIn(32.dp, 42.dp)
         Row(
             Modifier
                 .fillMaxWidth()
@@ -352,6 +360,7 @@ internal fun MediaBottomBar(
         ) {
             IconButton(
                 label = if (shuffle) "随机播放：开" else "随机播放：关",
+                buttonSize = smallButton,
                 // 打开态高亮（IRIS：未开启时颜色降到 60%）
                 enabled = playlistSize > 0,
                 onClick = onToggleShuffle,
@@ -359,20 +368,21 @@ internal fun MediaBottomBar(
             ) {
                 drawShuffle()
             }
-            IconButton("上一集", enabled = playingIndex > 0, onClick = onPrev) {
+            IconButton("上一集", buttonSize = smallButton, enabled = playingIndex > 0, onClick = onPrev) {
                 drawSkip(next = false)
             }
-            IconButton("后退 10 秒", onClick = onSeekBack) {
+            IconButton("后退 10 秒", buttonSize = smallButton, onClick = onSeekBack) {
                 drawReplay(forward = false, seconds = "10")
             }
             IconButton(if (showPause) "暂停" else "播放", large = true, onClick = onTogglePlay) {
                 if (showPause) drawPause() else drawPlay()
             }
-            IconButton("前进 15 秒", onClick = onSeekForward) {
+            IconButton("前进 15 秒", buttonSize = smallButton, onClick = onSeekForward) {
                 drawReplay(forward = true, seconds = "15")
             }
             IconButton(
                 "下一集",
+                buttonSize = smallButton,
                 enabled = playingIndex >= 0 && playingIndex < playlistSize - 1,
                 onClick = onNext,
             ) {
@@ -381,11 +391,13 @@ internal fun MediaBottomBar(
             // 播放列表（最右）：右侧滑出面板（当前项高亮，点按切换）
             IconButton(
                 "播放列表",
+                buttonSize = smallButton,
                 enabled = playlistSize > 0,
                 onClick = onTogglePlaylist,
             ) {
                 drawPlaylist()
             }
+        }
         }
     }
 }
@@ -412,7 +424,7 @@ internal fun MediaMiniProgress(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .statusBarsPadding()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                 .padding(start = 16.dp, top = 12.dp)
                 .fillMaxWidth(0.72f),
         )

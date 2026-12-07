@@ -7,6 +7,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -684,7 +690,8 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                 if (view.player !== player) view.player = player
                 if (view.resizeMode != resizeMode) view.resizeMode = resizeMode
             },
-            modifier = Modifier.fillMaxSize(),
+            onRelease = { view -> view.player = null },
+            modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout),
         )
         if (isAudioOnly) {
             Column(
@@ -783,6 +790,7 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
             Box(
                 Modifier
                     .align(Alignment.CenterStart)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                     .padding(start = 14.dp)
                     .size(40.dp)
                     .clip(CircleShape)
@@ -802,6 +810,7 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
             Box(
                 Modifier
                     .align(Alignment.CenterEnd)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                     .padding(end = 14.dp)
                     .size(40.dp)
                     .clip(CircleShape)

@@ -34,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -59,6 +60,7 @@ internal fun BrowserTopBar(
     ui: BrowserUiState,
     ds: BrowserDialogsState,
     onOpenDrawer: () -> Unit,
+    onHeaderHeightChanged: (Int) -> Unit = {},
 ) {
     val context = LocalContext.current
     val focused = ui.focusedPane
@@ -69,9 +71,15 @@ internal fun BrowserTopBar(
         Column(
             Modifier
                 .fillMaxWidth()
-                .background(LocalTopBarBackground.current)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
+                .background(LocalTopBarBackground.current),
         ) {
+            // 将彩色区的实际高度交给抽屉：状态栏、大字体和标签页都计入，
+            // 下方使用白色/表面色的多选操作栏不计入。
+            Column(
+                Modifier.fillMaxWidth()
+                    .onSizeChanged { onHeaderHeightChanged(it.height) }
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
+            ) {
             // 路径始终享有完整中间列；标签和操作不再挤占它的宽度。
             CompositionLocalProvider(LocalContentColor provides foreground) {
                 Row(
@@ -130,6 +138,7 @@ internal fun BrowserTopBar(
                         )
                     }
                 }
+            }
             }
             if (focused.hasSelection) {
                 DividerPx(color = MaterialTheme.colorScheme.outlineVariant)

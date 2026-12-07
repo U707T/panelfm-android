@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -32,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.SqliteFormats
@@ -45,6 +47,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.u707t.panelfm.core.common.previewColumnWidths
+import com.u707t.panelfm.core.ui.EmptyState
 import java.io.File
 
 /**
@@ -114,6 +118,7 @@ fun SqliteScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit
     LaunchedEffect(selectedTable) {
         val table = selectedTable ?: return@LaunchedEffect
         val db = handle?.db ?: return@LaunchedEffect
+        error = null
         rows = null
         try {
             rows = withContext(Dispatchers.IO) { readRows(db, table, ROW_LIMIT) }
@@ -134,6 +139,7 @@ fun SqliteScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit
                 if (selectedTable != null) {
                     selectedTable = null
                     rows = null
+                    error = null
                 } else {
                     onBack()
                 }
@@ -171,7 +177,7 @@ fun SqliteScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit
 @Composable
 private fun TableList(tables: List<SqliteTable>, onOpen: (String) -> Unit) {
     if (tables.isEmpty()) {
-        LoadingState("数据库里没有表")
+        EmptyState("数据库里没有表")
         return
     }
     LazyColumn(Modifier.fillMaxSize()) {
@@ -203,39 +209,45 @@ private fun TableList(tables: List<SqliteTable>, onOpen: (String) -> Unit) {
 @Composable
 private fun RowTable(data: SqliteRows, onCellClick: (String, String) -> Unit) {
     val hScroll = rememberScrollState()
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val availableWidth = maxWidth.value
+        val widths = remember(data, availableWidth) {
+            previewColumnWidths(data.columns, data.rows, availableWidth).map { it.dp }
+        }
     Box(Modifier.fillMaxSize().horizontalScroll(hScroll)) {
         Column(
             Modifier
-                .width(CELL_WIDTH_DP.dp * data.columns.size.coerceAtLeast(1))
+                .width(widths.sumOf { it.value.toDouble() }.toFloat().dp.coerceAtLeast(maxWidth))
                 .fillMaxHeight(),
         ) {
             Row(Modifier.background(MaterialTheme.colorScheme.surfaceVariant)) {
-                data.columns.forEach { name -> CellText(name, header = true) }
+                data.columns.forEachIndexed { i, name -> CellText(name, width = widths[i], header = true) }
             }
-            LazyColumn(Modifier.fillMaxSize()) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                 items(data.rows.size) { index ->
                     val row = data.rows[index]
                     Row {
                         row.forEachIndexed { i, value ->
                             val column = data.columns.getOrElse(i) { "?" }
-                            CellText(value) { onCellClick(column, value) }
+                            CellText(value, width = widths.getOrElse(i) { CELL_WIDTH_DP.dp }) { onCellClick(column, value) }
                         }
                     }
                 }
             }
         }
     }
+    }
 }
 
 @Composable
-private fun CellText(text: String, header: Boolean = false, onClick: (() -> Unit)? = null) {
+private fun CellText(text: String, width: Dp, header: Boolean = false, onClick: (() -> Unit)? = null) {
     Text(
         text,
         style = if (header) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodySmall,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier
-            .width(CELL_WIDTH_DP.dp)
+            .width(width)
             .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
             .padding(horizontal = 8.dp, vertical = 6.dp),
     )

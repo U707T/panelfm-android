@@ -26,7 +26,46 @@
     var finished = false;
 
     /** 粘合层版本（跟着 App 版本走；诊断时一眼看出页面脚本是不是旧缓存） */
-    var VIEWER_VERSION = '2.5.9';
+    var VIEWER_VERSION = '2.8.5';
+    document.documentElement.classList.toggle('dark', params.get('theme') === 'dark');
+
+    function loadLibrary(globalName, file) {
+        if (window[globalName]) return Promise.resolve();
+        return new Promise(function (resolve, reject) {
+            var script = document.createElement('script');
+            script.src = '/office/vendor/' + file;
+            script.onload = resolve;
+            script.onerror = function () { reject(new Error('无法加载预览组件：' + file)); };
+            document.head.appendChild(script);
+        });
+    }
+
+    async function prepareRenderer() {
+        if (kind === 'docx') {
+            await loadLibrary('JSZip', 'jszip.min.js');
+            if (mode !== 'text') await loadLibrary('docx', 'docx-preview.min.js');
+        } else if (kind === 'xlsx' || kind === 'csv') {
+            await Promise.all([loadLibrary('XLSX', 'xlsx.full.min.js'), loadLibrary('DOMPurify', 'purify.min.js')]);
+        } else if (kind === 'markdown' && mode !== 'text') {
+            await Promise.all([loadLibrary('marked', 'marked.min.js'), loadLibrary('DOMPurify', 'purify.min.js')]);
+        }
+    }
+
+    function fitDocument() {
+        var wrapper = content.querySelector('.docx-wrapper');
+        if (!wrapper) return;
+        var pages = wrapper.querySelectorAll('section.docx');
+        var width = 0;
+        Array.prototype.forEach.call(pages, function (page) { width = Math.max(width, page.offsetWidth); });
+        if (width > 0 && content.clientWidth > 16) {
+            wrapper.style.zoom = Math.min(1, (content.clientWidth - 16) / width);
+        }
+    }
+    var resizeTimer;
+    window.addEventListener('resize', function () {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(fitDocument, 100);
+    });
 
     /** 单次 docx 渲染的最长等待（ms）：挂住时不再无限等，直接走兼容排版/纯文本兜底 */
     var DOCX_RENDER_TIMEOUT_MS = 8000;
@@ -137,6 +176,8 @@
         content.innerHTML = '';
         while (holder.firstChild) content.appendChild(holder.firstChild);
         removeNode(holder);
+        fitDocument();
+        if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitDocument);
     }
 
     /** 在离屏台里渲染一次 docx（compat = 兼容排版），返回体检结果；超时返回 ok=false */
@@ -348,9 +389,47 @@
         content.className = 'xlsx-host';
         toolbar.innerHTML = '';
         toolbar.style.display = 'flex';
+        var pageSize = 200;
+        var columnPageSize = 32;
+        var activeIndex = 0;
+        var page = 0;
+        var columnPage = 0;
+        var tabButtons = [];
+        var previous = document.createElement('button');
+        previous.textContent = '上一批';
+        var pageLabel = document.createElement('span');
+        pageLabel.className = 'sheet-page-label';
+        var next = document.createElement('button');
+        next.textContent = '下一批';
+        var previousColumns = document.createElement('button');
+        previousColumns.textContent = '前列';
+        var columnLabel = document.createElement('span');
+        columnLabel.className = 'sheet-page-label';
+        var nextColumns = document.createElement('button');
+        nextColumns.textContent = '后列';
 
         function show(index) {
-            var html = window.XLSX.utils.sheet_to_html(wb.Sheets[names[index]], { header: '', footer: '' });
+            activeIndex = index;
+            var sheet = wb.Sheets[names[index]];
+            var range = window.XLSX.utils.decode_range(sheet['!ref'] || 'A1');
+            var pages = Math.max(1, Math.ceil((range.e.r - range.s.r + 1) / pageSize));
+            page = Math.min(page, pages - 1);
+            var first = range.s.r + page * pageSize;
+            var last = Math.min(range.e.r, first + pageSize - 1);
+            var columnPages = Math.max(1, Math.ceil((range.e.c - range.s.c + 1) / columnPageSize));
+            columnPage = Math.min(columnPage, columnPages - 1);
+            var firstColumn = range.s.c + columnPage * columnPageSize;
+            var lastColumn = Math.min(range.e.c, firstColumn + columnPageSize - 1);
+            // 继承单元格，无须复制整张工作表；只把当前窗口交给 HTML 生成器。
+            var windowSheet = Object.create(sheet);
+            windowSheet['!ref'] = window.XLSX.utils.encode_range({
+                s: { r: first, c: firstColumn }, e: { r: last, c: lastColumn }
+            });
+            windowSheet['!merges'] = (sheet['!merges'] || []).filter(function (merge) {
+                return merge.s.r >= first && merge.e.r <= last &&
+                    merge.s.c >= firstColumn && merge.e.c <= lastColumn;
+            });
+            var html = window.XLSX.utils.sheet_to_html(windowSheet, { header: '', footer: '' });
             if (!window.DOMPurify) throw new Error('DOMPurify 未加载');
             content.innerHTML = window.DOMPurify.sanitize(html, {
                 USE_PROFILES: { html: true },
@@ -358,9 +437,16 @@
                 FORBID_ATTR: ['href', 'xlink:href', 'srcset', 'ping', 'formaction'],
                 ALLOW_DATA_ATTR: false
             });
-            Array.prototype.forEach.call(toolbar.querySelectorAll('button'), function (btn, i) {
+            tabButtons.forEach(function (btn, i) {
                 btn.classList.toggle('active', i === index);
             });
+            previous.disabled = page === 0;
+            next.disabled = page >= pages - 1;
+            pageLabel.textContent = (first + 1) + '–' + (last + 1) + ' 行';
+            previousColumns.disabled = columnPage === 0;
+            nextColumns.disabled = columnPage >= columnPages - 1;
+            columnLabel.textContent = window.XLSX.utils.encode_col(firstColumn) + '–' + window.XLSX.utils.encode_col(lastColumn) + ' 列';
+            previousColumns.hidden = nextColumns.hidden = columnLabel.hidden = columnPages <= 1;
             content.scrollTop = 0;
             content.scrollLeft = 0;
             log('工作表「' + names[index] + '」渲染完成');
@@ -369,9 +455,20 @@
         names.forEach(function (name, i) {
             var btn = document.createElement('button');
             btn.textContent = name;
-            btn.addEventListener('click', function () { show(i); });
+            btn.addEventListener('click', function () { page = 0; columnPage = 0; show(i); });
             toolbar.appendChild(btn);
+            tabButtons.push(btn);
         });
+        previous.addEventListener('click', function () { if (page > 0) { page--; show(activeIndex); } });
+        next.addEventListener('click', function () { page++; show(activeIndex); });
+        toolbar.appendChild(previous);
+        toolbar.appendChild(pageLabel);
+        toolbar.appendChild(next);
+        previousColumns.addEventListener('click', function () { if (columnPage > 0) { columnPage--; show(activeIndex); } });
+        nextColumns.addEventListener('click', function () { columnPage++; show(activeIndex); });
+        toolbar.appendChild(previousColumns);
+        toolbar.appendChild(columnLabel);
+        toolbar.appendChild(nextColumns);
         show(0);
         if (!content.querySelector('table')) throw new Error('工作表内容为空');
     }
@@ -409,10 +506,17 @@
         var mod = await import('/office/vendor/pptx-renderer.es.js');
         if (!mod || !mod.PptxViewer) throw new Error('pptx-renderer 未加载');
         content.className = 'pptx-host';
-        await mod.PptxViewer.open(buf, content, {
+        var pages = document.createElement('div');
+        content.appendChild(pages);
+        var viewer = await mod.PptxViewer.open(buf, pages, {
             zipLimits: mod.RECOMMENDED_ZIP_LIMITS,
+            scrollContainer: content,
+            fitMode: 'contain',
+            lazyMedia: true,
+            lazySlides: true,
             listOptions: { windowed: true }
         });
+        window.addEventListener('pagehide', function () { viewer.destroy(); }, { once: true });
         log('幻灯片渲染完成');
     }
 
@@ -421,7 +525,8 @@
     (async function main() {
         try {
             setStatus('正在读取文件…');
-            var buf = await fetchBytes();
+            var prepared = await Promise.all([fetchBytes(), prepareRenderer()]);
+            var buf = prepared[0];
             if (kind === 'docx') {
                 if (mode === 'text') {
                     // 诊断弹窗里手动切的「纯文本预览」：跳过排版渲染，直接抽文字

@@ -1,6 +1,8 @@
 package com.u707t.panelfm.ui.editor
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -8,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.Modifier
 import com.u707t.panelfm.core.ui.MtIcon
 import com.u707t.panelfm.core.ui.MtIconButton
 import com.u707t.panelfm.core.ui.MtScreenTopBar
@@ -38,7 +41,11 @@ internal fun EditorTopBar(
     onMenuAction: (EditorMenuAction) -> Unit,
 ) {
     var showMenu by remember { mutableStateOf(false) }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+    // 窄屏保留查找/保存，撤销与重做仍可从「编辑」菜单访问，让文件名有足够空间。
+    val compact = maxWidth < 380.dp
     MtScreenTopBar(title = title, onBack = onBack) {
+        if (!compact) {
         MtIconButton(
             icon = MtIcon.UNDO,
             contentDescription = "撤销",
@@ -55,6 +62,7 @@ internal fun EditorTopBar(
             tint = if (canRedo) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
             onClick = onRedo,
         )
+        }
         MtIconButton(
             icon = MtIcon.SEARCH,
             contentDescription = "查找 / 替换",
@@ -82,5 +90,6 @@ internal fun EditorTopBar(
                 onAction = onMenuAction,
             )
         }
+    }
     }
 }

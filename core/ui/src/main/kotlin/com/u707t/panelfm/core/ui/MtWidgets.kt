@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -564,7 +565,7 @@ fun MtScreenTopBar(
         androidx.compose.foundation.layout.Row(
             Modifier
                 .fillMaxWidth()
-                .height(MtSpec.ScreenBarHeight)
+                .heightIn(min = MtSpec.ScreenBarHeight)
                 .padding(start = 4.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

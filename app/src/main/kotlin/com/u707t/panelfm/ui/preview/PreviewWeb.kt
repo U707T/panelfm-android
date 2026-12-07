@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.u707t.panelfm.AppContainer
+import com.u707t.panelfm.core.ui.LocalPanelDarkTheme
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.definitelyExceeds
 import com.u707t.panelfm.core.common.readBounded
@@ -156,6 +157,7 @@ internal fun PreviewWebView(
     logs: MutableList<String>,
     onPageError: (String) -> Unit,
 ) {
+    val dark = LocalPanelDarkTheme.current
     AndroidView(
         factory = { ctx ->
             WebView(ctx).apply {
@@ -173,7 +175,9 @@ internal fun PreviewWebView(
                 settings.builtInZoomControls = true
                 settings.displayZoomControls = false
                 settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
+                // 布局由页面按文件类型适配，概览缩放会把表格/长段落缩成小字。
+                settings.loadWithOverviewMode = false
+                setBackgroundColor(if (dark) 0xFF17191C.toInt() else 0xFFF2F2F2.toInt())
                 webViewClient = PreviewWebViewClient(ctx, bytes, kind, onPageError)
                 webChromeClient = object : WebChromeClient() {
                     override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
@@ -190,6 +194,7 @@ internal fun PreviewWebView(
                 // 导致「新版逻辑根本没执行」（拦截器侧同时补了 Cache-Control: no-store）。
                 val url = PREVIEW_BASE_URL + "index.html?kind=" + kind +
                     "&v=" + com.u707t.panelfm.BuildConfig.VERSION_NAME +
+                    "&theme=" + (if (dark) "dark" else "light") +
                     (if (forceText) "&mode=text" else "")
                 loadUrl(url)
             }

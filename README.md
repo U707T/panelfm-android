@@ -8,7 +8,7 @@ MT 管理器风格的**双窗格文件管理器**，Kotlin + Jetpack Compose 原
 
 ```
 包名      com.u707t.panelfm
-版本      2.8.4 (152)
+版本      2.8.5 (153)
 minSdk    26（Android 8.0）
 targetSdk 37
 产物      PanelFM-release-{arm64-v8a, armeabi-v7a, x86_64}.apk
@@ -71,6 +71,8 @@ targetSdk 37
 | 压缩包 | zip / tar / tar.gz / tar.bz2 / tar.xz / 7z / rar 只读挂载；zip 可读写编辑 |
 
 ### 预览与阅读（全部只读、不联网、不写回原文件）
+
+v2.8.5 按查看器优化首屏加载、缩放边界和屏幕适配，并让抽屉与主页顶栏分界对齐；实测范围与设备验收见 [`docs/PREVIEW-UX-2026-12-07.md`](docs/PREVIEW-UX-2026-12-07.md)。
 
 | 后缀 | 能力 |
 |---|---|

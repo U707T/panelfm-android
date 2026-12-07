@@ -120,6 +120,7 @@ fun DualPaneScreen(
 
     // ---------------- 侧边栏（MT：≡ 打开抽屉）
     val drawerState = rememberDrawerState(DrawerValue.Closed)
+    var browserHeaderHeightPx by remember { mutableIntStateOf(0) }
 
     // 顶栏和抽屉头部都把同一主题底色铺到状态栏；开关抽屉时沿用其亮度规则。
     // MT 等深色顶栏用浅图标，Linear 浅色顶栏用深图标。
@@ -257,6 +258,7 @@ fun DualPaneScreen(
                         .fillMaxWidth(0.84f)
                         // 实测抽屉宽度：下面「遮罩点击区」要靠它精确贴住抽屉右缘
                         .onSizeChanged { drawerWidthPx = it.width },
+                    drawerContainerColor = MaterialTheme.colorScheme.surface,
                     // 顶部安全区交给彩色头部绘制；这里保留左右和底部避让。
                     windowInsets = WindowInsets.safeDrawing.only(
                         WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom,
@@ -264,6 +266,9 @@ fun DualPaneScreen(
                 ) {
                     MtSideDrawer(
                         container = container,
+                        headerHeight = browserHeaderHeightPx.takeIf { it > 0 }?.let {
+                            with(LocalDensity.current) { it.toDp() }
+                        },
                         volumes = volumes,
                         spaces = spaces,
                         connectingId = connecting,
@@ -306,7 +311,11 @@ fun DualPaneScreen(
                         WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
                     ),
             ) {
-                BrowserTopBar(container, controller, ui, ds, onOpenDrawer = { scope.launch { drawerState.open() } })
+                BrowserTopBar(
+                    container, controller, ui, ds,
+                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                    onHeaderHeightChanged = { browserHeaderHeightPx = it },
+                )
 
                 // MT：顶栏底部分割线 1px（0903F8）
                 DividerPx()

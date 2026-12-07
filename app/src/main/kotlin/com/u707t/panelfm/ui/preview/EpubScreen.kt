@@ -105,6 +105,12 @@ internal fun epubStyleCss(style: PrefsStore.EpubStyle): String {
           color: $fg !important;
           font-size: 1rem !important;
           line-height: $line !important;
+          box-sizing: border-box !important;
+          width: auto !important;
+          max-width: 48rem !important;
+          margin: 0 auto !important;
+          padding: 16px !important;
+          overflow-wrap: anywhere !important;
         }
         body, p, div, span, li, td, th {
           color: $fg !important;
@@ -112,6 +118,8 @@ internal fun epubStyleCss(style: PrefsStore.EpubStyle): String {
         }
         a { color: ${if (style.theme == "night") "#7FB2E5" else "#1A5FB4"} !important; }
         img, svg { max-width: 100% !important; height: auto !important; }
+        pre { white-space: pre-wrap !important; overflow-wrap: anywhere !important; }
+        table { display: block; max-width: 100%; overflow-x: auto; }
         * { -webkit-text-size-adjust: none !important; }
     """.trimIndent()
 }
@@ -398,8 +406,10 @@ private fun EpubWebView(
                 settings.setSupportZoom(true)
                 settings.builtInZoomControls = true
                 settings.displayZoomControls = false
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
+                // 阅读正文按设备宽度排版，避免无 viewport 的章节按桌面宽度缩成小字。
+                settings.useWideViewPort = false
+                settings.loadWithOverviewMode = false
+                setBackgroundColor(android.graphics.Color.parseColor(epubColors(style.theme).first))
                 webViewClient = EpubWebViewClient(
                     archive = archive,
                     host = host,
