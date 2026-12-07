@@ -26,6 +26,14 @@ class PreviewResumePolicyTest {
         assertFalse(PreviewResumeAttempt(initial).isCurrent(initial, hasExplicitRequest = true))
     }
 
+    @Test fun `consumed incoming request still invalidates restore while a batch picker stays open`() {
+        val initial = listOf("Browser")
+        val attempt = PreviewResumeAttempt(initial)
+        attempt.invalidate()
+        // Incoming 已被消费回 Idle，但用户还在挑文件或压缩包仍在挂载，导航栈未改变。
+        assertFalse(attempt.isCurrent(initial, hasExplicitRequest = false))
+    }
+
     @get:Rule val temporary = TemporaryFolder()
     private val openedAt = 1_800_000_000_000L
 

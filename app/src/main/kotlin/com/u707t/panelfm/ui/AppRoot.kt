@@ -231,6 +231,8 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
         val approvedLoc = approvedLocate
         approvedIncoming = null
         approvedLocate = null
+        // consume() 会立即回到 Idle；批量选择/压缩包挂载尚未导航时也不能恢复旧预览。
+        if (incomingTerminal != null || approved != null || approvedLoc != null) resumeAttempt.invalidate()
         when (val s = approved ?: approvedLoc ?: incomingTerminal) {
             // 反查到原文件：直接定位，不复制、不开预览。
             // 与 Ready 同样要先保护「当前预览里可能有未保存修改」——定位会切走窗格，
