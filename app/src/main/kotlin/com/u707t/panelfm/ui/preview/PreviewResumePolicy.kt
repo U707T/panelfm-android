@@ -44,3 +44,14 @@ internal fun previewLeaseBlocksResume(leaseAt: Long?): Boolean = leaseAt != null
 /** 文本文件（含未识别格式）超过 [RESUME_TEXT_MAX_BYTES] 时不做自动恢复。 */
 internal fun resumeTextTooHeavy(isText: Boolean, size: Long): Boolean =
     isText && size > RESUME_TEXT_MAX_BYTES
+
+/**
+ * 压缩包内文件（`archive://`）不参与启动自动恢复。
+ *
+ * 原因：重启后宿主压缩包要先重新挂载（远程包还要整包下载）才能 `stat`，挂载时序不确定；
+ * 而压缩包内的文本往往很大，自动恢复 = 解压副本 + 编辑器整篇文档 + 之后的格式化副本
+ * 再叠一遍内存峰值 —— 等于把上次的闪退条件重演一次（2026-12-08 压缩包内格式化闪退修复）。
+ *
+ * 不写恢复记录就不会自动恢复；用户仍可从列表手动打开该文件。
+ */
+internal fun resumeBlockedForScheme(scheme: String): Boolean = scheme == "archive"

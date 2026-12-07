@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.CodeFormatter
+import com.u707t.panelfm.core.common.CrashLog
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.LineOps
 import com.u707t.panelfm.core.data.PrefsStore
@@ -113,6 +114,28 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
     var canRedo by remember { mutableStateOf(false) }
     /** 「流畅模式」自动档的结论（文件大于阈值 → 开）；用户显式设置优先（见 [fluent]）。 */
     var autoFluent by remember { mutableStateOf(false) }
+    /**
+     * 压缩包内（archive://）文本更保守的体积口径（见 `EditorTextOps` 的 ARCHIVE_* 常量）：
+     * 解压副本与包本地副本会和编辑器文档同时驻留，同样的字符数在包内内存峰值更高
+     * （2026-12-08 压缩包内格式化闪退修复）。
+     */
+    val inArchive = uri.scheme == "archive"
+    val readLimitBytes = editorReadLimitBytes(OPEN_LIMIT_BYTES, inArchive)
+
+    /**
+     * 编辑器边界兜底记录：release 看不到 logcat，落一份**带上下文**的日志
+     * （当前操作 / 字符数 / 是否压缩包内 / 文件大小），用户可在「设置 → 关于 → 崩溃日志」贴回来。
+     */
+    fun recordEditorFailure(op: String, t: Throwable, chars: Int) {
+        runCatching {
+            CrashLog.record(
+                "editor",
+                t,
+                thread = Thread.currentThread().name,
+                extra = editorFailureExtra(op, chars, inArchive, meta?.size ?: -1L),
+            )
+        }
+    }
 
     // 对话框 / 确认框
     var confirmDiscard by remember { mutableStateOf(false) }
@@ -171,8 +194,15 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
     val fluent = settings.editorFluentMode ?: autoFluent
     val effectiveScope = if (fluent || !highlightActive) null else scopeName
 
-    /** 让编辑器整体换一份文本（初次装载 / 重新加载）。 */
-    fun pushText(text: String) {
+    /**
+     * 让编辑器整体换一份文本（初次装载 / 重新加载）。
+     *
+     * `setText` 会重建整篇文档（行索引 + 撤销栈）：大文本 / 压缩包解压条目在这里
+     * OOM 是 `Error`，`catch (Exception)` 接不住 —— 必须收成可见错误，而不是闪退。
+     *
+     * @return null = 已交给编辑器（或等待 update 落地）；否则是可直接展示的失败原因。
+     */
+    fun pushText(text: String): String? {
         // 整篇替换也推进修订号：后台的格式化 / 保存在此之后不能再把旧内容写回来
         documentOperations.changed()
         textVersion += 1
@@ -183,12 +213,19 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
         canUndo = false
         canRedo = false
         // 重载与版本检查在同一个 UI turn 应用。首次没有 View，仍由 update 落地。
-        editorHolder[0]?.let { editor ->
-            appliedVersion[0] = textVersion
+        val editor = editorHolder[0] ?: return null
+        val applied = runEditorSafe {
             editor.setText(text)
             editor.setSelection(0, 0, true)
-            applyText[0] = null
         }
+        appliedVersion[0] = textVersion
+        applyText[0] = null
+        val failure = applied.exceptionOrNull() ?: return null
+        // 灌入失败：编辑器仍是旧内容，计数按旧文档回收，避免底栏显示与实际不一致。
+        charCount = editor.text.length
+        lineTotal = editor.lineCount
+        recordEditorFailure("pushText", failure, text.length)
+        return editorFailureText("装载文本", failure, text.length, inArchive)
     }
 
     /** 撤销 / 重做按钮的可用态（编辑器事件与各动作后都要同步）。 */
@@ -201,10 +238,31 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
     fun autoFluentNotice(): String =
         "文件较大（> ${Fmt.size(AUTO_FLUENT_BYTES)}），已自动开启流畅模式（⋮ → 视图可关）"
 
-    /** 读取整篇并灌入编辑器（首次打开 / 确认后打开 / 重新加载共用）；超过上限返回 false。 */
-    suspend fun openWhole(vfs: VirtualFileSystem, charsetOverride: String?): Boolean {
-        val decoded = readWholeText(vfs, uri, charsetOverride) ?: return false
-        charset = decoded.charset
+    /**
+     * 读取整篇并灌入编辑器（首次打开 / 确认后打开 / 重新加载共用）。
+     *
+     * 整条链路（解压条目 → 整篇字节 → 解码字符串 → setText 建文档）都可能抛
+     * `OutOfMemoryError`；它是 `Error`，从 `LaunchedEffect` / 协程冒出去就是闪退。
+     * 这里收成结果由调用方展示：压缩包内文件超限直接建议「先解压」。
+     *
+     * @param blocked 读取完成、真正灌入之前的检查（重载用它判断「期间有没有新修改」）；
+     *                返回非 null 表示放弃本次灌入并展示该提示。
+     * @return null = 成功；否则是可展示的失败原因。
+     */
+    suspend fun openWhole(
+        vfs: VirtualFileSystem,
+        charsetOverride: String?,
+        blocked: () -> String? = { null },
+    ): String? {
+        val decoded = try {
+            readWholeText(vfs, uri, charsetOverride, max = readLimitBytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            recordEditorFailure("openWhole", t, 0)
+            return editorFailureText("打开文件", t, 0, inArchive)
+        } ?: return openTooLargeText(inArchive, readLimitBytes)
+        blocked()?.let { return it }
         // 大文本的 setText 会占住主线程数秒：先把「正在装载」这一帧画出来，
         // 否则用户看到的是一块空白/冻结的界面，以为应用卡死了。
         val notice = decoded.text.length > LOADING_NOTICE_CHARS
@@ -212,11 +270,13 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
             status = "正在装载 ${decoded.text.length} 字符…"
             delay(48)
         }
-        pushText(decoded.text)
+        val failure = pushText(decoded.text)
+        if (failure != null) return failure
+        charset = decoded.charset
         dirty = false
         // 装载提示只服务于这一次 setText；调用方随后会写自己的状态（已重新加载 / 流畅模式…）
         if (notice && status?.startsWith("正在装载") == true) status = null
-        return true
+        return null
     }
 
     /** 「语法」选择：null = 自动识别；空串 = 纯文本；其余 = scope。按扩展名记忆。 */
@@ -260,7 +320,8 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
      *  - LineOps / 格式化都以 `\n` 为行分隔，而文档可能是 CRLF —— 计算前归一成 LF，
      *    写回前再还原，避免「做一次行操作，整个文件的换行符被改掉」；
      *  - 计算期间用户继续输入时（修订号变化）丢弃结果，不覆盖新内容；
-     *  - 超过 [WHOLE_TEXT_OP_LIMIT_CHARS] 直接拒绝：最后那一次替换搬不到后台。
+     *  - 超过整篇操作上限直接拒绝（压缩包内是 [ARCHIVE_WHOLE_TEXT_OP_LIMIT_CHARS]，
+     *    普通文档是 [WHOLE_TEXT_OP_LIMIT_CHARS]）：最后那一次替换搬不到后台。
      */
     fun runWholeTextOp(
         action: String,
@@ -274,38 +335,43 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
             status = "正在处理上一个操作，请稍候"
             return
         }
-        val refusal = wholeTextOpRefusal(ed.text.length, action)
+        val chars = ed.text.length
+        val refusal = wholeTextOpRefusal(chars, action, inArchive)
         if (refusal != null) {
             status = refusal
             return
         }
-        val cursorLine = ed.cursor.leftLine
-        // 主线程快照：之后的读取全部基于这份不可变字符串，不再碰 sora 的文档
-        val before = ed.text.toString()
+        // 主线程这一段也在分配（光标行 + 整篇快照）：OOM 是 Error，同样要收成提示，不能闪退。
+        val snapshot = runEditorSafe { ed.cursor.leftLine to ed.text.toString() }
+        val snapshotFailure = snapshot.exceptionOrNull()
+        if (snapshotFailure != null) {
+            recordEditorFailure(action, snapshotFailure, chars)
+            status = editorFailureText(action, snapshotFailure, chars, inArchive)
+            return
+        }
+        val (cursorLine, before) = snapshot.getOrThrow()
         val revision = documentOperations.revision()
         textOpBusy = true
         status = "正在$action…"
         scope.launch {
             try {
-                val computed = withContext(Dispatchers.Default) {
-                    val crlf = before.contains("\r\n")
-                    val source = if (crlf) before.replace("\r\n", "\n") else before
-                    val result = try {
-                        op(source, cursorLine)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: OutOfMemoryError) {
-                        // 超大文档的格式化会分配「输入 + 输出 + 还原」几份副本：
-                        // 失败要收成一句可读的提示，不能让 OOM 继续冒到进程级
-                        null
-                    } catch (e: Exception) {
-                        null
-                    }
-                    result?.let { if (crlf) it.replace("\n", "\r\n") else it }
+                // 后台阶段：CRLF 归一 / 计算 / 还原都在 wholeTextOutcome 里，OOM 也收成结果
+                // （旧实现只把 op 包在 catch 里，归一与还原的两次整篇分配在 catch 之外 → 闪退）。
+                val outcome = withContext(Dispatchers.Default) {
+                    wholeTextOutcome(before) { source -> op(source, cursorLine) }
                 }
-                if (computed == null) {
-                    status = failure
-                    return@launch
+                val computed = when (outcome) {
+                    is WholeTextOutcome.Computed -> outcome.text
+                    is WholeTextOutcome.OutOfMemory -> {
+                        recordEditorFailure(action, outcome.error, before.length)
+                        status = editorFailureText(action, outcome.error, before.length, inArchive)
+                        return@launch
+                    }
+                    is WholeTextOutcome.Failed -> {
+                        status = outcome.error?.let { editorFailureText(action, it, before.length, inArchive) }
+                            ?: failure
+                        return@launch
+                    }
                 }
                 if (computed == before) {
                     status = unchanged
@@ -316,11 +382,27 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
                     return@launch
                 }
                 val target = editorHolder[0] ?: return@launch
-                val lastLine = target.lineCount - 1
-                target.text.replace(0, 0, lastLine, target.text.getColumnCount(lastLine), computed)
-                target.setSelection(cursorLine.coerceIn(0, (target.lineCount - 1).coerceAtLeast(0)), 0, true)
-                syncUndoState(target)
-                status = done
+                // 主线程替换也要兜住：sora 重建整篇文档 / 撤销栈时的 OOM 同样会闪退。
+                val applied = runEditorSafe {
+                    val lastLine = target.lineCount - 1
+                    target.text.replace(0, 0, lastLine, target.text.getColumnCount(lastLine), computed)
+                    target.setSelection(cursorLine.coerceIn(0, (target.lineCount - 1).coerceAtLeast(0)), 0, true)
+                    syncUndoState(target)
+                }
+                val applyFailure = applied.exceptionOrNull()
+                if (applyFailure != null) {
+                    recordEditorFailure(action, applyFailure, computed.length)
+                    status = editorFailureText(action, applyFailure, computed.length, inArchive)
+                } else {
+                    status = done
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                // 兜底：上面的每一段都已收口，这里防的是「还没预料到的分配/库异常」——
+                // 协程未捕获异常在 rememberCoroutineScope 里没有 handler，会直接闪退。
+                recordEditorFailure(action, t, before.length)
+                status = editorFailureText(action, t, before.length, inArchive)
             } finally {
                 textOpBusy = false
             }
@@ -335,14 +417,26 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
      */
     fun applyEol(crlf: Boolean) {
         val ed = editorHolder[0] ?: return
-        val refusal = wholeTextOpRefusal(ed.text.length, "转换换行符")
+        val chars = ed.text.length
+        val refusal = wholeTextOpRefusal(chars, "转换换行符", inArchive)
         if (refusal != null) {
             status = refusal
             return
         }
-        val before = ed.text.toString()
-        val hadCrlf = before.contains("\r\n")
-        val hadCr = !hadCrlf && before.contains('\r')
+        // 先用一份快照判断「当前是什么换行符」；这份整篇分配同样可能 OOM。
+        val probe = runEditorSafe {
+            val before = ed.text.toString()
+            val hadCrlf = before.contains("\r\n")
+            val hadCr = !hadCrlf && before.contains('\r')
+            Triple(hadCrlf, hadCr, before.length)
+        }
+        val probeFailure = probe.exceptionOrNull()
+        if (probeFailure != null) {
+            recordEditorFailure("eol", probeFailure, chars)
+            status = editorFailureText("转换换行符", probeFailure, chars, inArchive)
+            return
+        }
+        val (hadCrlf, hadCr, _) = probe.getOrThrow()
         val target = if (crlf) "CRLF" else "LF"
         if ((crlf && hadCrlf && !hadCr) || (!crlf && !hadCrlf && !hadCr)) {
             status = "换行符已经是 $target"
@@ -380,6 +474,14 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 block(revision)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                // 保存 / 重载链路的兜底：Error（OOM）不会走 saveText 的 catch (e: Exception)，
+                // 漏出协程就是主线程未捕获异常 = 闪退。这里收成状态栏提示。
+                val chars = editorHolder[0]?.text?.length ?: 0
+                recordEditorFailure("documentOp", t, chars)
+                status = editorFailureText("文件操作", t, chars, inArchive)
             } finally {
                 documentOperations.end()
                 diskOperationBusy = false
@@ -391,8 +493,16 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
     fun requestSave(useCharset: String? = null, overwrite: Boolean = false, onSaved: () -> Unit = {}) {
         val ed = editorHolder[0] ?: return
         if (confirmOverwrite) return
+        // 整篇快照同样是一次大分配：OOM 从点击回调冒出去就是闪退，这里先收成提示。
+        val snapshot = runEditorSafe { ed.text.toString() }
+        val snapshotFailure = snapshot.exceptionOrNull()
+        if (snapshotFailure != null) {
+            recordEditorFailure("save", snapshotFailure, ed.text.length)
+            status = editorFailureText("保存", snapshotFailure, ed.text.length, inArchive)
+            return
+        }
+        val text = snapshot.getOrThrow()
         launchDocumentOperation { revision ->
-            val text = ed.text.toString()
             if (!overwrite) {
                 val before = meta
                 val now = statQuietly(container, uri)
@@ -433,32 +543,41 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
             try {
                 val vfs = container.resolveSession(uri) ?: throw IllegalStateException("会话不可用")
                 val info = withContext(Dispatchers.IO) { vfs.stat(uri) }
+                currentCoroutineContext().ensureActive()
+                // 压缩包内用更保守的上限；普通文件沿用 2/16/64 MB 三档
+                val refusal = editorOpenRefusal(info.size, inArchive, OPEN_LIMIT_BYTES)
+                if (refusal != null) {
+                    status = refusal
+                    return@launchDocumentOperation
+                }
                 val plan = editorOpenPlan(info.size)
                 if (plan.decision == EditorOpenDecision.REFUSE) {
                     status = "文件已超过 ${Fmt.size(OPEN_LIMIT_BYTES)}，已取消重新加载"
                     return@launchDocumentOperation
                 }
-                val decoded = readWholeText(vfs, uri, override)
+                // 读取 / 解码 / setText 的 OOM 都在 openWhole 里收成文案；这里只负责展示
+                val failure = openWhole(vfs, override, blocked = {
+                    if (!documentOperations.isCurrent(revision)) {
+                        "重新加载期间有新修改，已保留当前内容"
+                    } else {
+                        null
+                    }
+                })
                 currentCoroutineContext().ensureActive()
-                if (!documentOperations.isCurrent(revision)) {
-                    status = "重新加载期间有新修改，已保留当前内容"
-                    return@launchDocumentOperation
-                }
-                if (decoded == null) {
-                    status = "文件过大（超过 ${Fmt.size(OPEN_LIMIT_BYTES)}），已取消重新加载"
+                if (failure != null) {
+                    status = failure
                     return@launchDocumentOperation
                 }
                 meta = info
                 originalMode = info.permissions
                 autoFluent = plan.autoFluent
-                charset = decoded.charset
-                pushText(decoded.text)
                 dirty = false
                 status = "已重新加载（$charset）"
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                status = "重新加载失败：${e.message ?: "会话不可用"}"
+            } catch (t: Throwable) {
+                recordEditorFailure("reload", t, 0)
+                status = editorFailureText("重新加载", t, 0, inArchive)
             }
         }
     }
@@ -615,18 +734,25 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
             EditorMenuAction.FORMAT -> {
                 val language = formatName
                 if (ed != null && language != null) {
-                    // 大文件的格式化挪到后台算（旧实现整个在主线程跑，几 MB JSON 会卡住/ANR）
-                    runWholeTextOp(
-                        action = "格式化代码",
-                        failure = "格式化失败：内容不是有效的 ${language.uppercase()}，" +
-                            "或超过格式化体积上限（${FORMAT_INPUT_LIMIT_CHARS} 字符）",
-                    ) { text, _ ->
-                        CodeFormatter.format(
-                            text,
-                            language,
-                            maxInputChars = FORMAT_INPUT_LIMIT_CHARS,
-                            maxOutputChars = FORMAT_OUTPUT_LIMIT_CHARS,
-                        )
+                    val inputLimit = formatInputLimitChars(inArchive)
+                    if (ed.text.length > inputLimit) {
+                        // 先按格式化自己的输入预算拒绝：否则格式化的 null 会被文案说成
+                        // 「不是有效的 JSON」，压缩包内还少一句「先解压」的出路。
+                        status = tooLargeText("格式化代码", ed.text.length, inputLimit, inArchive)
+                    } else {
+                        // 大文件的格式化挪到后台算（旧实现整个在主线程跑，几 MB JSON 会卡住/ANR）
+                        runWholeTextOp(
+                            action = "格式化代码",
+                            failure = "格式化失败：内容不是有效的 ${language.uppercase()}，" +
+                                "或超过格式化体积上限（$inputLimit 字符）",
+                        ) { text, _ ->
+                            CodeFormatter.format(
+                                text,
+                                language,
+                                maxInputChars = inputLimit,
+                                maxOutputChars = formatOutputLimitChars(inArchive),
+                            )
+                        }
                     }
                 }
             }
@@ -644,19 +770,34 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
                     editor == null -> Unit
                     else -> {
                         // 先按字符数拒绝，再复制全文（给超大文档做 toString 本身就是一次大分配）
-                        val refusal = wholeTextOpRefusal(editor.text.length, "校验语法")
+                        val chars = editor.text.length
+                        val refusal = wholeTextOpRefusal(chars, "校验语法", inArchive)
                         if (refusal != null) {
                             status = refusal
                         } else {
-                            val text = editor.text.toString()
-                            scope.launch {
-                                status = "正在校验 ${EditorValidate.labelOf(kind)}…"
-                                // 逐字符扫描 O(n)，大文档同样不能占主线程
-                                val problem = withContext(Dispatchers.Default) {
-                                    EditorValidate.validate(text, kind)
+                            val snapshot = runEditorSafe { editor.text.toString() }
+                            val snapshotFailure = snapshot.exceptionOrNull()
+                            if (snapshotFailure != null) {
+                                recordEditorFailure("validate", snapshotFailure, chars)
+                                status = editorFailureText("校验语法", snapshotFailure, chars, inArchive)
+                            } else {
+                                val text = snapshot.getOrThrow()
+                                scope.launch {
+                                    status = "正在校验 ${EditorValidate.labelOf(kind)}…"
+                                    // 逐字符扫描 O(n)，大文档同样不能占主线程
+                                    val checked = withContext(Dispatchers.Default) {
+                                        runEditorSafe { EditorValidate.validate(text, kind) }
+                                    }
+                                    val failure = checked.exceptionOrNull()
+                                    status = if (failure != null) {
+                                        recordEditorFailure("validate", failure, chars)
+                                        editorFailureText("校验语法", failure, chars, inArchive)
+                                    } else {
+                                        checked.getOrNull()?.let {
+                                            "校验失败（${EditorValidate.labelOf(kind)}）：$it"
+                                        } ?: "校验通过：${EditorValidate.labelOf(kind)} 语法正确"
+                                    }
                                 }
-                                status = problem?.let { "校验失败（${EditorValidate.labelOf(kind)}）：$it" }
-                                    ?: "校验通过：${EditorValidate.labelOf(kind)} 语法正确"
                             }
                         }
                     }
@@ -692,31 +833,42 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
             scopeName = override ?: auto
             // 「自动换行」：用户显式设过就以用户为准，否则按语言默认
             wordwrap = settings.editorWordwrap ?: defaultWordwrap(override ?: auto)
-            val plan = editorOpenPlan(info.size)
-            when (plan.decision) {
-                EditorOpenDecision.REFUSE -> {
-                    error = "文件过大（${Fmt.size(info.size)}），编辑器最多打开 ${Fmt.size(OPEN_LIMIT_BYTES)} 的文本文件"
-                    loading = false
-                }
-                EditorOpenDecision.CONFIRM -> {
-                    // 保持 loading：用户确认后再读，取消就退出本页
-                    pendingOpenSize = info.size
-                    confirmLargeOpen = true
-                }
-                EditorOpenDecision.OPEN -> {
-                    autoFluent = plan.autoFluent
-                    // 读的时候可能已经涨过上限（stat 之后文件变大 / 远端 size 不准）→ 明确拒绝
-                    if (!openWhole(vfs, null)) {
-                        error = "文件过大（读取时超过 ${Fmt.size(OPEN_LIMIT_BYTES)}）"
-                    } else if (plan.autoFluent) {
-                        // 放在装载之后：openWhole 会清掉自己的「正在装载」提示，避免覆盖它
-                        status = autoFluentNotice()
+            // 压缩包内更保守：先按包内上限拒绝（> 16 MB 建议先解压），普通文件仍走 2/16/64 MB 三档
+            val openRefusal = editorOpenRefusal(info.size, inArchive, OPEN_LIMIT_BYTES)
+            if (openRefusal != null) {
+                error = openRefusal
+                loading = false
+            } else {
+                val plan = editorOpenPlan(info.size)
+                when (plan.decision) {
+                    EditorOpenDecision.REFUSE -> {
+                        error = "文件过大（${Fmt.size(info.size)}），编辑器最多打开 ${Fmt.size(OPEN_LIMIT_BYTES)} 的文本文件"
+                        loading = false
                     }
-                    loading = false
+                    EditorOpenDecision.CONFIRM -> {
+                        // 保持 loading：用户确认后再读，取消就退出本页
+                        pendingOpenSize = info.size
+                        confirmLargeOpen = true
+                    }
+                    EditorOpenDecision.OPEN -> {
+                        autoFluent = plan.autoFluent
+                        // 读取 / 解码 / setText 的 OOM 由 openWhole 收成文案（Error 不能冒到进程级）
+                        val failure = openWhole(vfs, null)
+                        if (failure != null) {
+                            error = failure
+                        } else if (plan.autoFluent) {
+                            // 放在装载之后：openWhole 会清掉自己的「正在装载」提示，避免覆盖它
+                            status = autoFluentNotice()
+                        }
+                        loading = false
+                    }
                 }
             }
-        } catch (e: Exception) {
-            error = e.message ?: "读取失败"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            recordEditorFailure("open", t, 0)
+            error = editorFailureText("打开文件", t, 0, inArchive)
             loading = false
         }
     }
@@ -859,10 +1011,19 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
                             applyText[0]?.let { (version, text) ->
                                 if (version == versionToApply && appliedVersion[0] != version) {
                                     appliedVersion[0] = version
-                                    ed.setText(text)
-                                    ed.setSelection(0, 0, true)
+                                    // setText 在布局阶段重建整篇文档：OOM 是 Error，不兜住就是闪退。
+                                    val applied = runEditorSafe {
+                                        ed.setText(text)
+                                        ed.setSelection(0, 0, true)
+                                    }
                                     // 撤销 / 重做按钮态由 ContentChangeEvent 回调同步（这里不写 Compose 状态）
                                     applyText[0] = null
+                                    applied.exceptionOrNull()?.let { failure ->
+                                        recordEditorFailure("setText", failure, text.length)
+                                        val message = editorFailureText("装载文本", failure, text.length, inArchive)
+                                        // update 在布局阶段，不能直接写 Compose 状态：延后到下一个主线程消息
+                                        ed.post { error = message }
+                                    }
                                 }
                             }
                         },
@@ -1027,13 +1188,18 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
                 scope.launch {
                     try {
                         val vfs = container.resolveSession(uri) ?: throw IllegalStateException("会话不可用")
-                        if (!openWhole(vfs, null)) {
-                            error = "文件过大（读取时超过 ${Fmt.size(OPEN_LIMIT_BYTES)}）"
+                        // 确认之后文件也可能变大 / 远端 size 不准：openWhole 用实际上限兜底并把 OOM 收成文案
+                        val failure = openWhole(vfs, null)
+                        if (failure != null) {
+                            error = failure
                         } else {
                             status = autoFluentNotice()
                         }
-                    } catch (e: Exception) {
-                        error = e.message ?: "读取失败"
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        recordEditorFailure("openConfirmed", t, 0)
+                        error = editorFailureText("打开文件", t, 0, inArchive)
                     } finally {
                         loading = false
                     }

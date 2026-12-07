@@ -92,4 +92,13 @@ class PreviewResumePolicyTest {
         // 视频 / 图片不受这条限制：自动恢复本来就是为了它们
         assertFalse(resumeTextTooHeavy(isText = false, size = 200L * 1024 * 1024))
     }
+
+    @Test fun `archive inner files are not auto-restored at startup`() {
+        // 重启后宿主包要先重新挂载（远程包还要整包下载）才能 stat；包内文本又大，
+        // 自动恢复会把「解压 + 整篇装载」的内存峰值再演一遍 → 不记录、不恢复
+        assertTrue(resumeBlockedForScheme("archive"))
+        assertFalse(resumeBlockedForScheme("local"))
+        assertFalse(resumeBlockedForScheme("sftp"))
+        assertFalse(resumeBlockedForScheme("smb"))
+    }
 }

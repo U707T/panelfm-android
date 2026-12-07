@@ -1,12 +1,13 @@
 package com.u707t.panelfm.tools
 
-import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.Logx
+import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.VfsLocator
 import com.u707t.panelfm.core.vfs.VfsReader
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
 import com.u707t.panelfm.core.vfs.local.LocalVfs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import java.io.BufferedInputStream
@@ -164,44 +165,88 @@ class RemoteHttpServer(
         client.progressAt = System.nanoTime()
         requireActive(session, client)
         val path = authorizedRemotePath(parts[1], session.token)
+        // 授权在路径解析之前完成：未授权请求既不读 VFS，也不返回任何资源内容。
         if (path == null) { respond(out, 403, "text/plain", ByteArray(0)); return }
+        // 内置 UI 资源只在 token 校验通过后下发；不触碰 VFS。
+        val asset = RemoteUi.asset(path)
+        if (asset != null) {
+            requireActive(session, client)
+            respond(out, 200, asset.contentType, asset.body.toByteArray())
+            return
+        }
+        if (RemoteUi.isReservedPath(path)) { respond(out, 404, "text/plain", ByteArray(0)); return }
+        val query = parts[1].substringAfter('?', "")
         val target = if (path == "/") session.root else session.root.resolve(path.trimStart('/'))
-        val vfs = locator.find(target) ?: return
-        val meta = runBlocking(client.job) {
-            checkBoundary(session, vfs, target)
-            vfs.stat(target)
+        val vfs = locator.find(target)
+        if (vfs == null) {
+            if (!session.active) return
+            respondRemoteError(out, session, path, 503, "共享暂不可用", "当前分享的存储已断开，请回到 PanelFM 重新启动远程管理。")
+            return
+        }
+        val meta = try {
+            runBlocking(client.job) {
+                checkBoundary(session, vfs, target)
+                vfs.stat(target)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (!session.active) return
+            // 只区分「没权限」与「不存在/其它读取失败」，不向浏览器暴露异常原文或 VFS 绝对路径。
+            val denied = failure is VfsException.Permission || failure is SecurityException
+            respondRemoteError(
+                out,
+                session,
+                path,
+                if (denied) 403 else 404,
+                if (denied) "没有权限访问" else "无法打开此位置",
+                if (denied) "该位置的访问被拒绝。" else "路径不存在，或已被移动。",
+            )
+            return
         }
         requireActive(session, client)
         if (meta.isSymlink) { respond(out, 403, "text/plain", ByteArray(0)); return }
         if (meta.isDirectory) {
-            val items = runBlocking(client.job) { vfs.list(target) }
-            requireActive(session, client)
-            val html = buildString {
-                append("<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>PanelFM</title>")
-                append("<h3>PanelFM · ${escapeHtml(path)}</h3>")
-                if (path != "/") {
-                    val parent = path.trimEnd('/').substringBeforeLast('/', "").ifEmpty { "/" }
-                    append("<p><a href=\"/${session.token}${urlEncodePath(parent)}\">..</a></p>")
-                }
-                items.filterNot { it.isSymlink }.forEach { item ->
-                    val relative = path.trimEnd('/') + "/" + item.name + if (item.isDirectory) "/" else ""
-                    append("<p><a href=\"/${session.token}${escapeHtml(urlEncodePath(relative))}\">${escapeHtml(item.name)}</a>")
-                    if (!item.isDirectory) append(" · ${Fmt.size(item.size)}")
-                    append("</p>")
-                }
+            val items = try {
+                runBlocking(client.job) { vfs.list(target) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (!session.active) return
+                respondRemoteError(out, session, path, 500, "读取目录失败", "存储返回了错误，请稍后重试。")
+                return
             }
+            requireActive(session, client)
+            val visible = items.filterNot { it.isSymlink }
+            val sort = parseRemoteSort(query)
+            val rows = remoteDirectoryRows(visible, sort)
+            val html = RemoteUi.directoryPage(session.token, path, rows, visible.size, sort)
             respond(out, 200, "text/html; charset=utf-8", html.toByteArray())
         } else {
-            val reader = runBlocking(client.job) {
-                checkBoundary(session, vfs, target)
-                vfs.openRead(target)
+            // 只有白名单扩展名 inline；`?download=1` 或其它类型一律 attachment。
+            val forceDownload = hasRemoteDownloadFlag(query)
+            val previewType = if (forceDownload) null else previewContentType(meta.name)
+            val reader = try {
+                runBlocking(client.job) {
+                    checkBoundary(session, vfs, target)
+                    vfs.openRead(target)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (!session.active) return
+                respondRemoteError(out, session, path, 500, "无法读取文件", "存储返回了错误，请稍后重试。")
+                return
             }
             client.reader = reader
             try {
                 requireActive(session, client)
-                out.write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n".toByteArray())
+                val contentType = previewType ?: "application/octet-stream"
+                out.write("HTTP/1.1 200 OK\r\nContent-Type: $contentType\r\n".toByteArray())
                 if (meta.size >= 0) out.write("Content-Length: ${meta.size}\r\n".toByteArray())
-                out.write("Content-Disposition: attachment\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n".toByteArray())
+                out.write(("Content-Disposition: ${remoteContentDisposition(meta.name, previewType != null)}\r\n").toByteArray())
+                out.write(("Content-Security-Policy: ${RemoteUi.CSP}\r\n").toByteArray())
+                out.write("Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n".toByteArray())
                 val buffer = ByteArray(64 * 1024)
                 var emptyReads = 0
                 while (true) {
@@ -240,9 +285,21 @@ class RemoteHttpServer(
         }
     }
 
+    private fun respondRemoteError(
+        out: BufferedOutputStream,
+        session: Share,
+        path: String,
+        code: Int,
+        title: String,
+        message: String,
+    ) {
+        if (!session.active) return
+        respond(out, code, "text/html; charset=utf-8", RemoteUi.errorPage(session.token, path, title, message).toByteArray())
+    }
+
     private fun respond(out: BufferedOutputStream, code: Int, mime: String, bytes: ByteArray) {
         out.write(("HTTP/1.1 $code\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\n" +
-            "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n" +
+            "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: ${RemoteUi.CSP}\r\n" +
             "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n").toByteArray())
         out.write(bytes)
         out.flush()
@@ -307,10 +364,4 @@ internal fun normalizeRemotePath(raw: String): String? {
         }
     }
     return "/" + segments.joinToString("/")
-}
-
-private fun escapeHtml(s: String): String = s.replace("&", "&amp;").replace("<", "&lt;")
-    .replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
-private fun urlEncodePath(path: String): String = path.split('/').joinToString("/") {
-    java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20")
 }

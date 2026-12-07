@@ -92,6 +92,11 @@ fun PreviewScreen(container: AppContainer, request: PreviewRequest, onBack: () -
     // 用户主动返回（onDispose）会清掉这条记录与租约，所以「看完返回列表再退出」不会自动跳回。
     val leaseAt = remember { arrayOfNulls<Long>(1) }
     LaunchedEffect(request) {
+        // 压缩包内文件不写自动恢复记录 / 加载租约：重启后宿主包要先重新挂载（远程包还要整包下载）
+        // 才能 stat，挂载时序不确定；而包内文本往往很大，自动恢复会把「解压 + 整篇装载 +
+        // 格式化副本」的内存峰值再演一遍（2026-12-08 压缩包内格式化闪退修复）。
+        // 不记录就不会自动恢复；用户仍可从列表手动打开。
+        if (resumeBlockedForScheme(uri.scheme)) return@LaunchedEffect
         val at = runCatching { container.prefs.saveLastOpenedPreview(request.mode.name, uri.toString()) }
             .getOrNull() ?: return@LaunchedEffect
         leaseAt[0] = at

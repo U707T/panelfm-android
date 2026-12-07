@@ -94,6 +94,10 @@
    主线程只取一次文本快照，计算放后台，回来做一次替换；同时按 `WHOLE_TEXT_OP_LIMIT_CHARS`
    （8M 字符）与格式化预算（4M 输入 / 8M 输出字符）拒绝超大文档并说明原因，见
    [`FIX-2026-12-07-LARGE-TEXT-AND-IMAGE-ZOOM.md`](FIX-2026-12-07-LARGE-TEXT-AND-IMAGE-ZOOM.md)。
+   **v2.8.9 起压缩包内（`archive://`）单独收紧**：打开 16 MB、整篇 4M 字符、格式化 2M/4M 字符，
+   超限提示「先解压到本地」；同时所有整篇分配边界（快照 / CRLF 归一 / 还原 / `setText` /
+   替换 / 保存 / 校验）都收 `Throwable`（含 `OutOfMemoryError`），把闪退变成可见提示，见
+   [`FIX-2026-12-08-ARCHIVE-EDIT-CRASH.md`](FIX-2026-12-08-ARCHIVE-EDIT-CRASH.md)。
 7. **菜单只描述状态，不做事**（v2.0.15）：`editorMenuSections(EditorMenuInput)` 产出
    「分组 + 条目 + 启用 / 勾选 / 标签」，`EditorMenu` 只负责画与点，动作在 `EditorScreen.onMenuAction`
    里分发。**v2.0.18 起一级只留常用项**（查找 / 查找·替换 / 保存 / 重新加载）与分组入口

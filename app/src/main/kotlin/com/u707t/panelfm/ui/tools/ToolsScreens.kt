@@ -5,20 +5,30 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,8 +42,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.u707t.panelfm.core.ui.safeAreaPadding
 import com.u707t.panelfm.core.ui.MtScreenTopBar
+import com.u707t.panelfm.core.ui.MtSpec
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.ui.EmptyState
@@ -269,77 +283,314 @@ internal fun groupTrashByParent(
 // 远程管理（内置只读 HTTP 服务：电脑浏览器直接浏览/下载当前窗格目录）
 // ---------------------------------------------------------------------------
 
+/**
+ * 远程管理页（精细化布局）。
+ *
+ * 自上而下：状态卡（是否运行 / 服务目录 / 授权链接）→ 主动作（启动 / 停止）
+ * → 次级动作（复制链接 / 在浏览器打开）→ 即时反馈 → 分享边界说明卡。
+ *
+ * 业务行为与旧版一致：启停在 IO 线程执行、链接是本次启动的一次性能力 URL、
+ * 停止后旧链接失效、复制走系统剪贴板。
+ */
 @Composable
 fun RemoteScreen(container: AppContainer, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val remote = container.remote
+
     // 第 8 批 🔵4：状态从服务真实值初始化 —— 服务不随本页销毁（启动后切走再回来），
     // 旧实现每次进页都显示「启动服务」+空 URL，与「服务仍在跑」的事实脱节。
-    val remote = container.remote
     var running by remember { mutableStateOf(remote.running) }
     var url by remember { mutableStateOf(remote.url) }
-    var log by remember {
-        mutableStateOf(
-            if (remote.running) {
-                "服务运行中：${remote.url}（目录：${remote.servedRoot?.displayPath ?: "?"}）"
-            } else ""
-        )
+    var servedRoot by remember { mutableStateOf(remote.servedRoot?.displayPath) }
+    // 启动失败原因留在状态卡里用 error 色展示；复制 / 停止 / 打不开浏览器这类即时反馈走底部一行。
+    var startError by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf("") }
+    var noticeIsError by remember { mutableStateOf(false) }
+    // 启停要切 IO 线程，期间禁用按钮；旧实现连点会并发 start/stop，界面状态容易前后矛盾。
+    var busy by remember { mutableStateOf(false) }
+
+    fun syncState() {
+        running = remote.running
+        url = remote.url
+        servedRoot = remote.servedRoot?.displayPath
     }
 
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
         MtScreenTopBar(title = "远程管理", onBack = onBack)
-        Text(
-            "使用下方完整授权链接浏览/下载当前目录（只读）。链接持有人均可访问；请勿转发，只在可信网络使用。应用私有目录及无法验证链接边界的存储不支持分享。",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp),
-        )
-        Row(
+
+        // 内容整体可滚：窄屏 + 大字体 + 超长链接时，底部的说明卡不会被顶出屏幕。
+        Column(
             Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            TextButton(onClick = {
-                scope.launch {
-                    if (running) {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { remote.stop() }
-                        running = false
-                        url = ""
-                        log = "已停止，旧授权链接已失效"
-                    } else {
-                        val started = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            remote.start(container.browser.state.value.focusedPane.uri)
-                        }
-                        running = started != null
-                        url = started ?: ""
-                        log = if (started == null) "启动失败：请检查目录权限；私有目录和无法验证符号链接边界的存储不支持分享"
-                        else "已启动（目录：${remote.servedRoot?.displayPath ?: "?"}）"
-                    }
-                }
-            }) { Text(if (running) "停止服务" else "启动服务") }
-            Text(
-                url,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.weight(1f),
+            RemoteStatusCard(
+                running = running,
+                url = url,
+                servedRoot = servedRoot,
+                startError = startError,
             )
-            // U11：地址可一键复制（旧实现只能肉眼抄）
-            if (url.isNotBlank()) {
-                TextButton(onClick = {
-                    clipboard.setText(androidx.compose.ui.text.AnnotatedString(url))
-                    log = "已复制到剪贴板：$url"
-                }) { Text("复制") }
+
+            // 主动作：未运行时用填充按钮（本页唯一主操作）；运行中降为文字按钮并标错误色 ——
+            // 停止只是撤销本次分享、可随时重启，不做二次确认，旧链接失效的后果已写在卡片和说明里。
+            if (running) {
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) { remote.stop() }
+                                syncState()
+                                startError = null
+                                noticeIsError = false
+                                notice = "已停止，旧授权链接已失效"
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                ) {
+                    Text(
+                        if (busy) "停止中…" else "停止服务",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            } else {
+                Button(
+                    enabled = !busy,
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            try {
+                                val started = withContext(Dispatchers.IO) {
+                                    remote.start(container.browser.state.value.focusedPane.uri)
+                                }
+                                syncState()
+                                startError = if (started == null) {
+                                    "启动失败：请检查目录权限；应用私有目录与无法验证符号链接边界的存储不可分享。"
+                                } else null
+                                noticeIsError = false
+                                notice = ""
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                ) {
+                    Text(if (busy) "启动中…" else "启动服务")
+                }
             }
+
+            // 次级动作只在运行中出现：FlowRow 在窄屏 / 大字体下自动换行，不把按钮挤出屏幕。
+            if (running && url.isNotBlank()) {
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    // U11：地址可一键复制（旧实现只能肉眼抄）
+                    TextButton(onClick = {
+                        clipboard.setText(AnnotatedString(url))
+                        noticeIsError = false
+                        notice = "已复制授权链接"
+                    }) { Text("复制链接") }
+                    TextButton(onClick = {
+                        // 打不开浏览器时给一句 error 提示，不静默失败。
+                        val opened = runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }.isSuccess
+                        noticeIsError = !opened
+                        notice = if (opened) "" else "无法打开浏览器：本机没有可处理 http 链接的应用"
+                    }) { Text("在浏览器打开") }
+                }
+            }
+
+            if (notice.isNotEmpty()) {
+                Text(
+                    notice,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (noticeIsError) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
+
+            RemoteShareBoundaryCard()
         }
-        Text(log, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 16.dp))
-        Text(
-            "提示：完整链接包含本次授权。停止或重启服务后旧链接失效；仅绑定一个本地接口，未找到局域网地址时只允许本机访问。",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontWeight = FontWeight.Normal,
-            modifier = Modifier.padding(16.dp),
-        )
     }
 }
+
+/**
+ * 状态卡：状态点 + 「运行中 / 未运行」；运行中给出服务目录、完整授权链接与仅本机提示，
+ * 未运行时给一句说明，启动失败原因用 error 色展示。颜色全部取自 [MaterialTheme.colorScheme]。
+ */
+@Composable
+private fun RemoteStatusCard(
+    running: Boolean,
+    url: String,
+    servedRoot: String?,
+    startError: String?,
+) {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(MtSpec.CornerLarge),
+        color = cs.surfaceVariant.copy(alpha = 0.32f),
+        border = BorderStroke(1.dp, cs.outlineVariant),
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (running) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.4f)),
+                )
+                Text(
+                    if (running) "运行中" else "未运行",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (running) cs.primary else cs.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+
+            if (running) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                ) {
+                    Text(
+                        "服务目录",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                    Text(
+                        servedRoot ?: "?",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 10.dp),
+                    )
+                }
+                if (url.isNotBlank()) {
+                    Text(
+                        "授权链接",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 10.dp),
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        shape = RoundedCornerShape(MtSpec.CornerSmall),
+                        color = cs.surface,
+                        border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.5f)),
+                    ) {
+                        Box(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            // 完整授权链接：等宽 + 可选中；整段是无空格长串，允许折行且始终受卡片宽度约束。
+                            SelectionContainer(Modifier.fillMaxWidth()) {
+                                Text(
+                                    url,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = cs.onSurface,
+                                )
+                            }
+                        }
+                    }
+                }
+                // 服务找不到局域网地址时只绑回环地址（见 RemoteHttpServer.lanAddress），提示只在本机可用。
+                if (isLocalOnlyRemoteUrl(url)) {
+                    Text(
+                        "仅本机可访问：未发现可用的局域网地址。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+            } else {
+                Text(
+                    "启动后会把当前窗格目录以只读网页分享到网络，并生成一次性授权链接。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                startError?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.error,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 分享边界说明卡：弱化底色 + 要点列表，替代旧版两段叠在一起的小字说明。 */
+@Composable
+private fun RemoteShareBoundaryCard() {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(MtSpec.CornerMedium),
+        color = cs.surfaceVariant.copy(alpha = 0.28f),
+        border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.6f)),
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+            Text(
+                "分享边界",
+                style = MaterialTheme.typography.titleSmall,
+                color = cs.onSurfaceVariant,
+            )
+            Column(
+                Modifier.padding(top = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                RemoteShareBoundaryPoints.forEach { point ->
+                    Text(
+                        "· $point",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 授权链接是否只绑回环地址：此时只有本机浏览器能打开。
+ *
+ * 只做字符串判断，不解析 InetAddress（避免在主线程做地址解析）；
+ * 服务端找不到局域网地址时会退回 `InetAddress.getLoopbackAddress()`，IPv4 下即 127.0.0.1。
+ */
+private fun isLocalOnlyRemoteUrl(url: String): Boolean {
+    if (!url.startsWith("http://")) return false
+    val authority = url.removePrefix("http://").substringBefore('/')
+    val host = if (authority.startsWith("[")) {
+        authority.substringAfter('[', "").substringBefore(']')
+    } else {
+        authority.substringBefore(':')
+    }
+    return host == "localhost" || host == "::1" || host.startsWith("127.")
+}
+
+/** 分享边界要点（只讲能分享什么 / 谁能访问 / 何时失效 / 哪些目录不行）。 */
+private val RemoteShareBoundaryPoints = listOf(
+    "只读访问：可浏览、下载当前目录，不能修改。",
+    "链接即授权：拿到完整链接的人都能访问，请勿转发，只在可信网络中使用。",
+    "旧链接会失效：停止或重启服务后需重新生成；一次只绑定一个本地接口。",
+    "不支持的目录：应用私有目录、系统根目录，以及无法验证符号链接边界的存储。",
+)

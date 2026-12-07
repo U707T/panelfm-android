@@ -5,6 +5,7 @@ import com.u707t.panelfm.core.common.TextEncodings
 import com.u707t.panelfm.core.vfs.FileMetadata
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -144,8 +145,11 @@ internal suspend fun saveText(
             backupName = backupName,
             backupFailed = backupEnabled && backupName == null,
         )
-    } catch (e: Exception) {
-        SaveOutcome(ok = false, error = e.message ?: "未知错误")
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        // 整篇编码 / 写盘也可能 OOM（Error）：保存失败要变成状态栏提示，而不是闪退
+        SaveOutcome(ok = false, error = saveFailureReason(t, text.length))
     }
 }
 
