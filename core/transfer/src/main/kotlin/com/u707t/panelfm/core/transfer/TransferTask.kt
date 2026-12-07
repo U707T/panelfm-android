@@ -94,6 +94,9 @@ class TransferTask internal constructor(
      * 注意：这是**进程内**状态，进程被杀后的冷启动恢复仍依赖单文件 `.part` 断点。
      */
     private val completedItems = linkedSetOf<VfsUri>()
+    private val retainedDirectoryMappings = linkedMapOf<VfsUri, VfsUri>()
+    private val retainedSkippedRoots = linkedSetOf<VfsUri>()
+    private val retainedFileTargets = linkedMapOf<VfsUri, VfsUri?>()
 
     /**
      * 已整体完成的服务端快路径 COPY 根（v2.7.6，审计 🟡2）。
@@ -225,19 +228,7 @@ class TransferTask internal constructor(
         _state.value = state
     }
 
-    internal suspend fun run() = destinationLocks.withLock(destinationIdentity()) { runLocked() }
-
-    private fun destinationIdentity(): DestinationIdentity {
-        val uri = request.destDir
-        val vfs = locator.find(uri)
-        val resolver = vfs as? VfsFileIdentityResolver
-        val canonical = resolver?.fileIdentityPath(uri)
-        return if (canonical != null) {
-            DestinationIdentity(if (uri.scheme == "local") "local" else "${uri.scheme}://${uri.authority}", canonical)
-        } else {
-            DestinationIdentity("${uri.scheme}://${uri.authority}", uri.path)
-        }
-    }
+    internal suspend fun run() = destinationLocks.withLock(destinationIdentity(locator, request.destDir)) { runLocked() }
 
     private suspend fun runLocked() {
         // 每次真正开跑都清一次：上一轮的「待重新入队」标记不能带进来
@@ -251,9 +242,9 @@ class TransferTask internal constructor(
         // 快照只留 FAILURES_KEPT 条，但**计数**必须是全量：大任务失败几十万项时，
         // 既不能让内存跟着涨，也不能让「失败 N 项」变成「失败 200 项」。
         var failedCount = 0
-        fun recordFailure(source: VfsUri, reason: String, sourceCopied: Boolean = false) {
+        fun recordFailure(source: VfsUri, reason: String, sourceCopied: Boolean = false, dest: VfsUri? = null) {
             failedCount++
-            if (failed.size < FAILURES_KEPT) failed += FailedItem(source, reason, sourceCopied)
+            if (failed.size < FAILURES_KEPT) failed += FailedItem(source, reason, sourceCopied, dest)
         }
         var doneBytes = 0L
         val progressThrottle = Throttle(200)
@@ -306,10 +297,15 @@ class TransferTask internal constructor(
                             fallbackRoots += FallbackRoot(src, decision.target)
                         }
                         is FastPathTarget.Execute -> {
-                            val success = when (plan.fastPath) {
-                                FastPath.SERVER_MOVE -> vfs.rename(src, decision.target)
-                                FastPath.SERVER_COPY -> vfs.serverSideCopy(src, decision.target)
-                                FastPath.NONE -> false
+                            val success = try {
+                                when (plan.fastPath) {
+                                    FastPath.SERVER_MOVE -> vfs.rename(src, decision.target)
+                                    FastPath.SERVER_COPY -> vfs.serverSideCopy(src, decision.target)
+                                    FastPath.NONE -> false
+                                }
+                            } catch (e: VfsException.SourceCleanupFailed) {
+                                recordFailure(src, e.userMessage, sourceCopied = true, dest = e.target)
+                                return@forEachIndexed
                             }
                             if (success) {
                                 when (plan.fastPath) {
@@ -429,8 +425,9 @@ class TransferTask internal constructor(
                     return@forEachIndexed
                 }
                 gate.checkpoint()
+                var attemptedDestination = mappedDestination(item, directoryMappings)
                 try {
-                    val destination = mappedDestination(item, directoryMappings)
+                    val destination = attemptedDestination
                     if (item.isDirectory) {
                         val vfs = locator.find(destination) ?: throw VfsException.Unsupported("会话已关闭")
                         val existing = existingOrNull(vfs, destination)
@@ -447,11 +444,13 @@ class TransferTask internal constructor(
                                 when (decideConflict(item.source, destination, existing, item, item.isDirectory)) {
                                     ConflictPolicy.SKIP -> {
                                         skippedRoots += item.source
+                                        retainedSkippedRoots += item.source
                                         skipped++
                                     }
                                     ConflictPolicy.KEEP_BOTH -> {
                                         val target = keepBoth(vfs, destination)
                                         directoryMappings += DirectoryMapping(item.source, target)
+                                        retainedDirectoryMappings[item.source] = target
                                         vfs.mkdir(target, parents = true)
                                         ok++
                                     }
@@ -467,10 +466,17 @@ class TransferTask internal constructor(
                     } else {
                         val vfsDst = locator.find(destination) ?: throw VfsException.Unsupported("目标会话已关闭")
                         val vfsSrc = locator.find(item.source) ?: throw VfsException.Unsupported("源会话已关闭")
-                        val target = resolveDest(item, destination, vfsDst)
+                        val target = if (retainedFileTargets.containsKey(item.source)) retainedFileTargets[item.source]
+                            else resolveDest(item, destination, vfsDst).also { retainedFileTargets[item.source] = it }
                         if (target == null) {
                             skipped++
                         } else {
+                            attemptedDestination = target
+                            if (request.destinations.isNotEmpty()) target.parent?.let {
+                                val parent = existingOrNull(vfsDst, it)
+                                if (parent == null) vfsDst.mkdir(it, parents = true)
+                                else if (!parent.isDirectory) throw VfsException.Conflict(it)
+                            }
                             // 「当前文件」进度的基准：字节回调只给增量，记下本文件开始前的全局计数，
                             // 相减即得当前文件已完成字节（含续传起点）。
                             val itemBaseBytes = doneBytes
@@ -509,7 +515,7 @@ class TransferTask internal constructor(
                                     } catch (p: PauseSignal) {
                                         throw p
                                     } catch (e: Exception) {
-                                        recordFailure(item.source, "已复制但删除源失败：${e.message}", sourceCopied = true)
+                                        recordFailure(item.source, "已复制但删除源失败：${e.message}", sourceCopied = true, dest = target)
                                     }
                                 }
                                 // COPY 的完成标记在 transferFile 里 commit+校验成功后加（见该方法）
@@ -525,7 +531,7 @@ class TransferTask internal constructor(
                     throw e
                 } catch (e: Exception) {
                     Logx.w("TransferTask", "item failed ${item.source}: ${e.message}", e)
-                    recordFailure(item.source, (e as? VfsException)?.userMessage ?: e.message ?: "未知错误")
+                    recordFailure(item.source, (e as? VfsException)?.userMessage ?: e.message ?: "未知错误", dest = attemptedDestination)
                 }
             }
 
@@ -719,7 +725,7 @@ class TransferTask internal constructor(
         for (src in sources) {
             val vfs = locator.find(src) ?: throw VfsException.Unsupported("源位置不可用：${src.authority}")
             val meta = vfs.stat(src)
-            result += src to request.destDir.child(meta.name)
+            result += src to (request.destinations[src] ?: request.destDir.child(meta.name))
         }
         return result
     }
@@ -733,37 +739,45 @@ class TransferTask internal constructor(
     private suspend fun resolveDirectoryRoots(plan: OperationPlan): DirectoryResolution {
         val destVfs = locator.find(request.destDir)
             ?: throw VfsException.Unsupported("目标位置不可用（会话已关闭？）")
-        val mappings = mutableListOf<DirectoryMapping>()
-        val skipped = linkedSetOf<VfsUri>()
+        val mappings = retainedDirectoryMappings.map { DirectoryMapping(it.key, it.value) }.toMutableList()
+        val skipped = retainedSkippedRoots.toMutableSet()
 
         plan.items
             .filter { it.isDirectory && request.sources.contains(it.source) }
             .forEach { root ->
                 gate.checkpoint()
+                if (root.source in retainedDirectoryMappings || root.source in retainedSkippedRoots) return@forEach
                 val desired = root.dest
                 val existing = existingOrNull(destVfs, desired)
                 if (existing == null) {
                     mappings += DirectoryMapping(root.source, desired)
+                    retainedDirectoryMappings[root.source] = desired
                     return@forEach
                 }
 
                 val sameAsSource = sameEntity(root.source, desired, destVfs)
                 if (sameAsSource) {
                     skipped += root.source
+                    retainedSkippedRoots += root.source
                     return@forEach
                 }
 
                 when (decideConflict(root.source, desired, existing, root, root.isDirectory)) {
-                    ConflictPolicy.SKIP -> skipped += root.source
+                    ConflictPolicy.SKIP -> {
+                        skipped += root.source
+                        retainedSkippedRoots += root.source
+                    }
                     ConflictPolicy.KEEP_BOTH -> {
                         val target = keepBoth(destVfs, desired)
                         mappings += DirectoryMapping(root.source, target)
+                        retainedDirectoryMappings[root.source] = target
                     }
                     ConflictPolicy.OVERWRITE -> {
                         // 同类型目录按 MT/文件管理器惯例合并，子文件再逐项覆盖/跳过；
                         // 只有「目录 vs 文件」才先删除目标。
                         if (!existing.isDirectory) deleteForOverwrite(destVfs, desired)
                         mappings += DirectoryMapping(root.source, desired)
+                        retainedDirectoryMappings[root.source] = desired
                     }
                     ConflictPolicy.ASK -> error("未解析的冲突策略")
                 }
@@ -1019,23 +1033,23 @@ class TransferTask internal constructor(
         val srcVfs = locator.find(item.source) ?: throw VfsException.Unsupported("源会话已关闭")
         val dstVfs = locator.find(target) ?: throw VfsException.Unsupported("目标会话已关闭")
 
-        // 续传查找：按 (source → dest) 路径匹配，并校验源 mtime。
-        val srcMeta = runCatching { srcVfs.stat(item.source) }.getOrNull()
-        val validator = srcMeta?.lastModified?.takeIf { it > 0 }?.toString()
+        val srcMeta = srcVfs.stat(item.source)
+        val validator = srcMeta.etag?.takeIf { it.isNotBlank() }?.let { "etag:$it" }
+            ?: srcMeta.lastModified.takeIf { it > 0 }?.toString()
+        val resumable = dstVfs.capabilities.resumable != Resumability.NONE
         var startOffset = 0L
-        if (dstVfs.capabilities.resumable != Resumability.NONE && item.size > 0) {
+        var staging = if (resumable) com.u707t.panelfm.core.vfs.newResumePart(target) else null
+        if (resumable && item.size > 0) {
             val entry = resumeStore.findFor(item.source, target)
-            if (entry != null && entry.total == item.size && entry.offset in 1 until item.size &&
-                (validator == null || entry.validator == null || entry.validator == validator)
+            if (entry != null && entry.total == item.size && entry.offset in 1..item.size &&
+                validator != null && entry.validator == validator &&
+                com.u707t.panelfm.core.vfs.isOwnedResumePart(target, entry.tempUri)
             ) {
-                // .part 不存在/长度不足时不能盲目按偏移写，否则会拼出损坏文件。
-                val partUri = target.parent?.child(partNameOf(target.name))
-                val partSize = partUri?.let { runCatching { dstVfs.stat(it).size }.getOrNull() } ?: -1L
-                if (partSize >= entry.offset) {
+                val part = checkNotNull(entry.tempUri)
+                val partMeta = existingOrNull(dstVfs, part)
+                if (partMeta != null && !partMeta.isDirectory && !partMeta.isSymlink && partMeta.size >= entry.offset) {
+                    staging = part
                     startOffset = entry.offset
-                    Logx.i("TransferTask", "resume ${target.name} @${startOffset}/${item.size}")
-                } else {
-                    Logx.w("TransferTask", "part missing/short (${partSize} < ${entry.offset}) → restart ${target.name}")
                 }
             }
         }
@@ -1053,7 +1067,7 @@ class TransferTask internal constructor(
 
         var writer: VfsWriter? = null
         var readerClosed = false
-        val resumable = dstVfs.capabilities.resumable != Resumability.NONE
+        var committed = false
         var written = startOffset
         // 断点落盘节流：旧实现**每 256 KB** 写一次 SQLite（1 GB 文件 ≈ 4096 次 INSERT，
         // 全部发生在传输关键路径上）。改为 ≥1 s 落一次，并在失败/取消时补记最终偏移。
@@ -1061,7 +1075,9 @@ class TransferTask internal constructor(
         // 限速用任务级的 [rateLimiter]（跨文件共享预算），不能在这里 new —— 见其 KDoc。
         try {
             // openWrite 失败时 writer 仍为 null，但 finally 仍会关闭已经打开的 reader。
-            writer = dstVfs.openWrite(target, size = if (item.size > 0) item.size else null, offset = startOffset)
+            val size = item.size.takeIf { it >= 0 }
+            writer = if (staging != null) dstVfs.openWriteStaged(target, size, startOffset, staging)
+                else dstVfs.openWrite(target, size, startOffset)
             val out = writer
             var emptyReads = 0
             val buffer = ByteArray(BUFFER_SIZE)
@@ -1088,11 +1104,17 @@ class TransferTask internal constructor(
                     gate.checkpoint()
                 }
                 if (resumable && resumeThrottle.shouldReport()) {
-                    saveResumePoint(item, target, index, written, validator)
+                    saveResumePoint(item, target, staging, index, written, validator)
                 }
             }
+            if (item.size >= 0 && written != item.size) {
+                throw VfsException.ProtocolError("源文件长度发生变化：预期 ${item.size}，实际 $written")
+            }
+            gate.checkpoint()
             out.flush()
             out.commit()
+            committed = true
+            resumeStore.clearFor(item.source, target)
             // 先释放源流再做校验：FTP 等协议的控制/数据通道不能嵌套占用。
             closeReaderIfOwned(reader)
             readerClosed = true
@@ -1101,7 +1123,7 @@ class TransferTask internal constructor(
             if (preserveModifiedTime && item.lastModified > 0) {
                 runCatching { dstVfs.setModified(target, item.lastModified) }
             }
-            verifyFile(item, target)
+            verifyFile(if (item.size < 0) item.copy(size = written) else item, target)
             // v2.7.6（审计 🟡2）：COPY 已 commit + 校验成功即算完成。标记必须放在下面这次
             // checkpoint 之前 —— 用户在 commit 后瞬间按暂停时，恢复仍不应重传这个文件。
             if (request.op == TransferOp.COPY) {
@@ -1116,15 +1138,17 @@ class TransferTask internal constructor(
             withContext(NonCancellable) {
                 val activeWriter = writer
                 if (activeWriter != null) {
-                    if (resumable) {
+                    if (resumable && !committed) {
                         // 可续传目标（本地 / SFTP / SMB）：保留 .part 与断点记录。
                         runCatching { activeWriter.close() }
                         // 节流后可能少记最后不到 1 秒的偏移 → 这里补一次最终进度，
                         // 下次续传从正确位置接上（写失败也不应影响原始异常）。
                         if (written > startOffset) {
-                            saveResumePoint(item, target, index, written, validator)
+                            saveResumePoint(item, target, staging, index, written, validator)
+                        } else if (startOffset == 0L) {
+                            runCatching { activeWriter.abort() }
                         }
-                    } else {
+                    } else if (!committed) {
                         // 不可续传目标（FTP / WebDAV / S3 / 压缩包）：清理半成品。
                         runCatching { activeWriter.abort() }
                     }
@@ -1147,6 +1171,7 @@ class TransferTask internal constructor(
     private suspend fun saveResumePoint(
         item: PlanItem,
         target: VfsUri,
+        tempUri: VfsUri?,
         index: Int,
         offset: Long,
         validator: String?,
@@ -1155,7 +1180,7 @@ class TransferTask internal constructor(
             resumeStore.save(
                 ResumeEntry(
                     taskId = id, itemIndex = index, source = item.source, dest = target,
-                    tempUri = null, offset = offset, total = item.size,
+                    tempUri = tempUri, offset = offset, total = item.size,
                     validator = validator, updatedAt = System.currentTimeMillis(),
                 )
             )

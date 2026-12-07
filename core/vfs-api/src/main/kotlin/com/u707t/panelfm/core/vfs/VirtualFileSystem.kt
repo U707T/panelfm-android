@@ -31,6 +31,7 @@ interface VirtualFileSystem : AutoCloseable {
 
     suspend fun mkdir(uri: VfsUri, parents: Boolean = true)
 
+    /** Create a new empty file. Existing resources must be preserved and reported as conflicts. */
     suspend fun touch(uri: VfsUri) {
         throw VfsException.Unsupported("$scheme 不支持创建空文件")
     }
@@ -46,6 +47,11 @@ interface VirtualFileSystem : AutoCloseable {
     fun openRead(uri: VfsUri, offset: Long = 0L, length: Long = -1L): VfsReader
 
     suspend fun openWrite(uri: VfsUri, size: Long?, offset: Long = 0L): VfsWriter
+
+    /** Resume-capable backends write only to the caller-owned sibling, committing to [uri] at the end. */
+    suspend fun openWriteStaged(uri: VfsUri, size: Long?, offset: Long, tempUri: VfsUri): VfsWriter {
+        throw VfsException.Unsupported("$scheme 不支持独立断点文件")
+    }
 
     suspend fun space(uri: VfsUri): SpaceInfo? = null
 

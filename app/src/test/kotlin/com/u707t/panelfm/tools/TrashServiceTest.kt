@@ -23,6 +23,19 @@ import java.io.File
  * 还原重名不覆盖（(1) 后缀）/ 彻底删除。
  */
 class TrashServiceTest {
+    @Test fun purgeDirectoryPreservesExternalSymlinkTarget() = runTest {
+        val svc = newService()
+        val external = tmp.newFolder("external")
+        File(external, "keep").writeText("keep")
+        val source = tmp.newFolder("linked-source")
+        val link = File(source, "link").toPath()
+        org.junit.Assume.assumeTrue(runCatching {
+            java.nio.file.Files.createSymbolicLink(link, external.toPath()); true
+        }.getOrDefault(false))
+        assertEquals(1, svc.moveToTrash(listOf(localUri(source))))
+        assertTrue(svc.purge(svc.list().single()))
+        assertEquals("keep", File(external, "keep").readText())
+    }
 
     @get:Rule
     val tmp = TemporaryFolder()

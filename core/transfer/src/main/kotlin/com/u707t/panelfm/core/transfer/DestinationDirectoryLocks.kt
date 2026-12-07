@@ -10,6 +10,18 @@ import java.util.concurrent.atomic.AtomicLong
 /** A path namespace plus normalized directory path; local paths share a namespace across URI aliases. */
 data class DestinationIdentity(val namespace: String, val path: String)
 
+internal fun destinationIdentity(
+    locator: com.u707t.panelfm.core.vfs.VfsLocator,
+    uri: com.u707t.panelfm.core.vfs.VfsUri,
+): DestinationIdentity {
+    val resolver = locator.find(uri) as? com.u707t.panelfm.core.vfs.VfsFileIdentityResolver
+    val canonical = resolver?.fileIdentityPath(uri)
+    return DestinationIdentity(
+        if (uri.scheme == "local" && canonical != null) "local" else "${uri.scheme}://${uri.authority}",
+        canonical ?: uri.path,
+    )
+}
+
 /**
  * Serializes tasks whose destination directories are equal or ancestor/descendant paths, without
  * holding a global execution mutex. Disjoint trees can execute concurrently.

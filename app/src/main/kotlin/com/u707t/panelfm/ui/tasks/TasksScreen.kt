@@ -188,7 +188,8 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
                             val dest = snapshot.destDir
                             // MOVE 的失败分两种：没搬的可以重投；「已复制但删源失败」的只能补删源
                             // （重跑复制会二次覆盖目标）。
-                            val redo = done?.failures?.filterNot { it.sourceCopied }?.map { it.source }.orEmpty()
+                            val redoItems = done?.failures?.filterNot { it.sourceCopied }.orEmpty()
+                            val redo = redoItems.map { it.source }
                             val deleteOnly = done?.failures?.filter { it.sourceCopied }?.map { it.source }.orEmpty()
                             when {
                                 done == null || (redo.isEmpty() && deleteOnly.isEmpty()) ->
@@ -200,7 +201,11 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
                                         } else {
                                             // 走 enqueueGuarded：被「仅 Wi-Fi」门禁拒绝时不弹「已重试」
                                             container.browser.enqueueGuarded(
-                                                container.browser.transferRequest(redo, dest, snapshot.op),
+                                                container.browser.transferRequest(redo, dest, snapshot.op).copy(
+                                                    destinations = redoItems.mapNotNull { failed ->
+                                                        failed.dest?.let { failed.source to it }
+                                                    }.toMap(),
+                                                ),
                                             )
                                         }
                                     }

@@ -35,7 +35,7 @@ class FileOperationPlanner(private val locator: VfsLocator) {
 
         // 自包含检查：不允许把目录复制进它自己内部
         request.sources.forEach { src ->
-            if (isInside(src, request.destDir)) {
+            if (isInside(src, request.destinations[src]?.parent ?: request.destDir)) {
                 throw VfsException.IllegalArgument("目标位于源内部，无法操作：${src.displayPath}")
             }
         }
@@ -49,7 +49,7 @@ class FileOperationPlanner(private val locator: VfsLocator) {
                 // （目录内的链接改为跳过，见 [collectDir] —— 一项不支持不该让整批任务失败。）
                 throw VfsException.Unsupported("暂不支持传输符号链接：${meta.name}")
             }
-            val destRoot = request.destDir.child(meta.name)
+            val destRoot = request.destinations[src] ?: request.destDir.child(meta.name)
             if (meta.isDirectory) {
                 collectDir(vfs = vfs, src = src, dest = destRoot, depth = 0,
                     items = items,
@@ -62,7 +62,7 @@ class FileOperationPlanner(private val locator: VfsLocator) {
                     },
                     onDir = { dirs++ })
             } else {
-                items += PlanItem(src, destRoot, isDirectory = false, size = meta.size.coerceAtLeast(0), depth = 0, lastModified = meta.lastModified)
+                items += PlanItem(src, destRoot, isDirectory = false, size = meta.size, depth = 0, lastModified = meta.lastModified)
                 files++
                 bytes += meta.size.coerceAtLeast(0)
                 onScan(files, bytes)
@@ -107,7 +107,7 @@ class FileOperationPlanner(private val locator: VfsLocator) {
             if (child.isDirectory) {
                 collectDir(vfs, child.uri, childDest, depth + 1, items, skippedSymlinks, checkpoint, onFile, onDir)
             } else if (!child.isDirectory) {
-                items += PlanItem(child.uri, childDest, isDirectory = false, size = child.size.coerceAtLeast(0), depth = depth + 1, lastModified = child.lastModified)
+                items += PlanItem(child.uri, childDest, isDirectory = false, size = child.size, depth = depth + 1, lastModified = child.lastModified)
                 onFile(child.size.coerceAtLeast(0))
             }
         }
@@ -116,6 +116,7 @@ class FileOperationPlanner(private val locator: VfsLocator) {
 
     /** 同协议同服务端 → 服务端直连（零中转）；否则本地中转 */
     private suspend fun decideFastPath(request: TransferRequest): FastPath {
+        if (request.destinations.isNotEmpty()) return FastPath.NONE
         val destVfs = locator.find(request.destDir) ?: return FastPath.NONE
         val sameVfs = request.sources.all { locator.find(it) === destVfs }
         if (!sameVfs) return FastPath.NONE

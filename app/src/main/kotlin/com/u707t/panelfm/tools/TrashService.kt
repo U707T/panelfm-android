@@ -249,20 +249,19 @@ class TrashService(
     private fun moveFile(from: File, to: File): Boolean =
         runCatching { from.renameTo(to) }.getOrDefault(false) ||
             runCatching {
-                from.copyTreeNoFollow(to, overwrite = true)
-                if (!from.deleteTreeNoFollow()) error("删除源失败")
-                true
+                com.u707t.panelfm.core.vfs.copyThenDeleteNoFollow(from, to) ==
+                    com.u707t.panelfm.core.vfs.CopyMoveResult.SOURCE_REMOVED
             }.getOrDefault(false)
 
     suspend fun restore(entry: Entry): Boolean = withContext(Dispatchers.IO) {
         indexMutex.withLock {
             val src = File(dir, entry.trashName)
-            if (!src.exists()) return@withLock false
+            if (!src.exists() && !src.isSymlinkNoFollow()) return@withLock false
             var dest = File(entry.originalPath)
             dest.parentFile?.mkdirs()
             // 原位置已有同名文件时**不要覆盖**（旧实现会先删掉再还原，等于静默销毁用户数据）；
             // 改为还原成「name (1).ext」保留两者
-            if (dest.exists()) dest = uniqueSibling(dest)
+            if (dest.exists() || dest.isSymlinkNoFollow()) dest = uniqueSibling(dest)
             val ok = moveFile(src, dest)
             if (!ok) return@withLock false
             val remaining = list().filterNot { it.id == entry.id }
@@ -284,7 +283,7 @@ class TrashService(
         var i = 1
         while (i < 1000) {
             val candidate = File(parent, "$base ($i)$ext")
-            if (!candidate.exists()) return candidate
+            if (!candidate.exists() && !candidate.isSymlinkNoFollow()) return candidate
             i++
         }
         return File(parent, "$base (${System.currentTimeMillis()})$ext")
@@ -417,8 +416,8 @@ class TrashService(
     private fun removeEntryFile(entry: Entry): Removal = runCatching {
         val file = File(dir, entry.trashName)
         when {
-            !file.exists() -> Removal.MISSING
-            file.deleteRecursively() -> Removal.DELETED
+            !file.exists() && !file.isSymlinkNoFollow() -> Removal.MISSING
+            file.deleteTreeNoFollow() -> Removal.DELETED
             else -> Removal.FAILED
         }
     }.getOrDefault(Removal.FAILED)

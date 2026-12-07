@@ -9,6 +9,7 @@ android {
     namespace = "com.u707t.panelfm.core.vfs.ftp"
     compileSdk = 37
     defaultConfig { minSdk = 26 }
+    testOptions { unitTests { isReturnDefaultValues = true } }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

@@ -9,6 +9,19 @@ import java.nio.file.Files
 
 /** `cache/incoming` 的清理策略：年龄、残片、容量三条规则各自可验证。 */
 class IncomingCacheTest {
+    @Test fun currentBatchSurvivesCapacityAndAgeCleanup() {
+        val d = dir()
+        try {
+            val now = System.currentTimeMillis()
+            val first = file(d, "first", 300, IncomingCache.MAX_AGE_MS + 1, now)
+            val second = file(d, "second", 300, 1000, now)
+            val stale = file(d, "stale", 300, 2000, now)
+            IncomingCache.cleanup(d, now = now, maxBytes = 500, protectedNames = setOf(first.name, second.name))
+            assertTrue(first.exists())
+            assertTrue(second.exists())
+            assertFalse(stale.exists())
+        } finally { d.deleteRecursively() }
+    }
 
     private fun dir(): File = Files.createTempDirectory("incoming-cache").toFile()
 

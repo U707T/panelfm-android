@@ -46,6 +46,9 @@ sealed class VfsException(message: String, val code: Int? = null, cause: Throwab
 
     class Io(message: String, cause: Throwable? = null) : VfsException(message, cause = cause)
 
+    class SourceCleanupFailed(val source: VfsUri, val target: VfsUri) :
+        VfsException("已复制但删除源失败：${source.displayPath}")
+
     class IllegalArgument(message: String) : VfsException(message)
 
     /** 面向用户的一句话文案（UI 直接展示） */
@@ -74,6 +77,7 @@ sealed class VfsException(message: String, val code: Int? = null, cause: Throwab
                 is Quota -> msg
                 is PartialFailure -> msg
                 is Io -> "读写失败：$msg"
+                is SourceCleanupFailed -> msg
                 is IllegalArgument -> msg
             }
         }

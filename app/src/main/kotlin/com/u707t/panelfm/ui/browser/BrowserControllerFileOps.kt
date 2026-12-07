@@ -367,8 +367,9 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
             return@launchBusy
         }
         val stamp = System.currentTimeMillis()
+        val nonce = java.util.UUID.randomUUID().toString()
         val temps = located.mapIndexed { index, (_, entry) ->
-            entry.source.uri.parent?.child(BatchRename.tempName(index, stamp))
+            entry.source.uri.parent?.child("${BatchRename.tempName(index, stamp)}-$nonce")
                 ?: throw VfsException.ProtocolError("无法确定「${entry.source.name}」所在目录")
         }
         // 临时名 → (会话, 临时 URI, 原名)：中途失败 / 取消时按它回滚
@@ -379,7 +380,11 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
                 report.report(index.toLong(), total.toLong() * 2, "准备中 ${index + 1}/$total（${entry.source.name}）")
                 val temp = temps[index]
                 val ok = withContext(container.dispatchers.vfs) {
-                    runCatching { vfs.rename(entry.source.uri, temp) }.getOrDefault(false)
+                    try {
+                        vfs.stat(temp)
+                        throw VfsException.Conflict(temp)
+                    } catch (_: VfsException.NotFound) { }
+                    vfs.rename(entry.source.uri, temp)
                 }
                 if (!ok) {
                     throw VfsException.ProtocolError("「${entry.source.name}」无法改名（可能已被移动 / 无权限）")
@@ -389,16 +394,27 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
             // 3) 临时名 → 目标名
             var ok = 0
             val failed = ArrayList<String>(0)
+            val retained = ArrayList<VfsUri>()
             located.forEachIndexed { index, (vfs, entry) ->
                 val temp = temps[index]
                 val done = withContext(container.dispatchers.vfs) {
-                    runCatching { vfs.rename(temp, entry.target) }.getOrDefault(false)
+                    try {
+                        try {
+                            vfs.stat(entry.target)
+                            throw VfsException.Conflict(entry.target)
+                        } catch (_: VfsException.NotFound) { }
+                        vfs.rename(temp, entry.target)
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { false }
                 }
                 if (done) {
                     ok++
                 } else {
                     // 落不下目标名就把这一项还原成原名，别在列表里留下 `.panelfm-rename-*` 幽灵
-                    withContext(container.dispatchers.vfs) { runCatching { vfs.rename(temp, entry.source.uri) } }
+                    val restored = withContext(NonCancellable + container.dispatchers.vfs) {
+                        restoreParkedName(vfs, temp, entry.source.uri)
+                    }
+                    if (!restored) retained += temp
                     failed += entry.newName
                 }
                 parked.remove(temp.toString())
@@ -414,6 +430,7 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
                         if (failed.size > 3) append(" 等")
                     }
                     append(skippedNote)
+                    if (retained.isNotEmpty()) append("；未覆盖已完成文件，待恢复内容保留在：${retained.joinToString { it.displayPath }}")
                 }
             )
         } catch (e: Exception) {
@@ -421,17 +438,20 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
             // ⚠️ 只接 Exception：OutOfMemoryError / StackOverflowError 这类 Error 继续上抛，
             // 交回应用级 crashGuard 记日志 —— 把它们包成业务异常再继续跑只会引出二次崩溃。
             val pending = parked.size
+            val retained = ArrayList<VfsUri>()
             if (pending > 0) {
                 withContext(NonCancellable + container.dispatchers.vfs) {
                     parked.values.toList().asReversed().forEach { p ->
-                        runCatching { p.vfs.rename(p.temp, p.original) }
+                        if (!restoreParkedName(p.vfs, p.temp, p.original)) retained += p.temp
                     }
                 }
             }
+            if (retained.isNotEmpty()) showStatus("部分内容保留在临时名，未覆盖任何已完成项：${retained.joinToString { it.displayPath }}")
+            load(side)
             if (e is CancellationException) throw e
             // 回滚也失败时如实说明：用户至少知道哪些项还挂在临时名上
             throw if (pending > 0) {
-                VfsException.ProtocolError("${e.message ?: "改名失败"}；$pending 项已还原原名")
+                VfsException.ProtocolError("${e.message ?: "改名失败"}；${pending - retained.size} 项已还原，${retained.size} 项保留临时名")
             } else {
                 e
             }
@@ -477,7 +497,14 @@ fun BrowserController.createFile(side: PaneSide, name: String) {
     container.scope.launch {
         try {
             val vfs = container.locator.find(dir) ?: throw VfsException.Unsupported("会话不可用")
-            withContext(container.dispatchers.vfs) { vfs.touch(dir.child(name)) }
+            withContext(container.dispatchers.vfs) {
+                val target = dir.child(name)
+                try {
+                    vfs.stat(target)
+                    throw VfsException.Conflict(target)
+                } catch (_: VfsException.NotFound) { }
+                vfs.touch(target)
+            }
             showStatus("已创建文件 $name")
             load(side)
         } catch (e: Exception) {

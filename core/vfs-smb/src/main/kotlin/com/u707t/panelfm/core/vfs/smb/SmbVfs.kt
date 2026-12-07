@@ -13,6 +13,7 @@ import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.connection.Connection
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
+import com.hierynomus.smbj.share.DiskEntry
 import com.hierynomus.smbj.share.File
 import com.u707t.panelfm.core.common.Logx
 import com.u707t.panelfm.core.common.MimeTypes
@@ -274,12 +275,17 @@ class SmbVfs(
     }
 
     override suspend fun touch(uri: VfsUri) {
-        val writer = openWrite(uri, 0L, 0L)
-        try {
-            writer.commit()
-        } catch (e: Exception) {
-            runCatching { writer.abort() }
-            throw e
+        mutex.withLock {
+            connectIfNeeded()
+            val (shareName, rel) = split(uri)
+            withContext(env.dispatchers.vfs) {
+                try {
+                    shareOf(shareName).openFile(
+                        rel, EnumSet.of(AccessMask.GENERIC_WRITE), null, SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_CREATE, EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
+                    ).use { }
+                } catch (e: Exception) { throw mapError(e, "创建文件失败") }
+            }
         }
     }
 
@@ -327,7 +333,7 @@ class SmbVfs(
         if (rel.isEmpty()) throw VfsException.Permission("不能删除共享根目录")
         val isDir = runCatching { share.folderExists(rel) }.getOrDefault(false)
         if (isDir) {
-            runCatching { share.list(rel) }.getOrNull()?.forEach { child ->
+            share.list(rel).filter { isSmbChildName(it.fileName) }.forEach { child ->
                 deleteRecursive(share, "$rel\\${child.fileName}", uri.child(child.fileName))
             }
             runCatching { share.rmdir(rel, false) }.getOrElse { throw mapError(it, "删除目录失败：$rel") }
@@ -347,12 +353,12 @@ class SmbVfs(
             // 源不存在时用 FILE_OPEN 直接报错——绝不能 FILE_OPEN_IF（会凭空造一个空文件再改名）
             val isDir = runCatching { share.folderExists(relFrom) }.getOrDefault(false)
             val handle = try {
-                openHandle(share, relFrom, write = true, forDirectory = isDir, createIfMissing = false)
+                openEntry(share, relFrom, write = true, forDirectory = isDir, forRename = true)
             } catch (e: Exception) {
                 throw mapError(e, "重命名失败")
             }
             handle.use {
-                runCatching { it.rename(relTo, true) }
+                runCatching { it.rename(relTo, false) }
                     .getOrElse { e -> throw mapError(e, "重命名失败") }
             }
             true
@@ -373,6 +379,11 @@ class SmbVfs(
     override fun openRead(uri: VfsUri, offset: Long, length: Long): VfsReader = SmbReader(uri, offset)
 
     override suspend fun openWrite(uri: VfsUri, size: Long?, offset: Long): VfsWriter = SmbWriter(uri, offset)
+
+    override suspend fun openWriteStaged(uri: VfsUri, size: Long?, offset: Long, tempUri: VfsUri): VfsWriter {
+        require(com.u707t.panelfm.core.vfs.isOwnedResumePart(uri, tempUri))
+        return SmbWriter(uri, offset, tempUri)
+    }
 
     override fun close() {
         runCatching { shareCache.values.forEach { it.close() } }
@@ -396,16 +407,26 @@ class SmbVfs(
         share: DiskShare,
         rel: String,
         write: Boolean,
-        /** 目录句柄（改名目录等）：FILE_NON_DIRECTORY_FILE 会让目录打不开 */
-        forDirectory: Boolean = false,
         /** false = 目标必须已存在（FILE_OPEN）——重命名等场景不允许「不存在就造一个」 */
         createIfMissing: Boolean = false,
-    ): File {
-        val access = if (write) EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ) else EnumSet.of(AccessMask.GENERIC_READ)
+        forRename: Boolean = false,
+    ): File = openEntry(share, rel, write, createIfMissing = createIfMissing, forRename = forRename) as File
+
+    private fun openEntry(
+        share: DiskShare,
+        rel: String,
+        write: Boolean,
+        forDirectory: Boolean = false,
+        createIfMissing: Boolean = false,
+        forRename: Boolean = false,
+    ): DiskEntry {
+        val access = smbAccess(write, forRename)
         // 续写时不能截断：FILE_OPEN_IF 保留已有内容，由调用方按偏移写
         val disposition = if (write && createIfMissing) SMB2CreateDisposition.FILE_OPEN_IF else SMB2CreateDisposition.FILE_OPEN
         val options = if (forDirectory) EnumSet.of(SMB2CreateOptions.FILE_DIRECTORY_FILE) else EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
-        return share.openFile(rel, access, null, SMB2ShareAccess.ALL, disposition, options)
+        return if (forDirectory) {
+            share.openDirectory(rel, access, null, SMB2ShareAccess.ALL, disposition, options)
+        } else share.openFile(rel, access, null, SMB2ShareAccess.ALL, disposition, options)
     }
 
     private fun mapError(e: Throwable, prefix: String): VfsException = when (e) {
@@ -489,13 +510,18 @@ class SmbVfs(
     }
 
     /** 偏移写：先写 `.name.panelfm.part`，commit 时 rename */
-    private inner class SmbWriter(private val target: VfsUri, private val startOffset: Long) : VfsWriter {
+    private inner class SmbWriter(
+        private val target: VfsUri,
+        private val startOffset: Long,
+        private val staging: VfsUri? = null,
+    ) : VfsWriter {
 
         private var file: File? = null
         private var written: Long = startOffset
         private var finished = false
 
         private val partRel: Pair<String, String> by lazy {
+            staging?.let { return@lazy split(it) }
             val (share, rel) = split(target)
             val name = rel.substringAfterLast('\\', rel)
             val dir = rel.removeSuffix(name)
@@ -519,6 +545,7 @@ class SmbVfs(
 
         override suspend fun commit() {
             if (finished) return
+            ensureOpen()
             finished = true
             val handle = file
             file = null
@@ -527,8 +554,8 @@ class SmbVfs(
                 val (shareName, partPath) = partRel
                 val (_, targetPath) = split(target)
                 val share = shareOf(shareName)
-                // 0 字节（touch）时 part 从未创建：以 createIfMissing 打开一个空 part 再改名
-                val tmp = openHandle(share, partPath, write = true, createIfMissing = true)
+                // ensureOpen also creates empty uploads; commit requires DELETE access for rename.
+                val tmp = openHandle(share, partPath, write = true, forRename = true)
                 tmp.use { it.rename(targetPath, true) }
             }
         }
@@ -555,10 +582,15 @@ class SmbVfs(
                 val (shareName, partPath) = partRel
                 withContext(env.dispatchers.vfs) {
                     val share = shareOf(shareName)
-                    // 从头开始写（startOffset == 0）时先删掉可能残留的旧 .part，
-                    // 否则 FILE_OPEN_IF 不会截断 → 最终文件尾部带旧数据
-                    if (startOffset == 0L) runCatching { share.rm(partPath) }
+                    // Truncate stale tails at the exact resume offset, including a fresh zero-byte upload.
                     file = openHandle(share, partPath, write = true, createIfMissing = true)
+                    try {
+                        file!!.setLength(startOffset)
+                    } catch (e: Exception) {
+                        file?.close()
+                        file = null
+                        throw e
+                    }
                 }
             }
         }
@@ -571,6 +603,15 @@ class SmbVfs(
             SmbVfs(SmbConfig.from(config, secret, env.timeoutMs), env)
     }
 }
+
+internal fun isSmbChildName(name: String): Boolean =
+    name.isNotEmpty() && name != "." && name != ".." && '/' !in name && '\\' !in name
+
+internal fun smbAccess(write: Boolean, forRename: Boolean): EnumSet<AccessMask> =
+    EnumSet.of(AccessMask.GENERIC_READ).apply {
+        if (write) add(AccessMask.GENERIC_WRITE)
+        if (forRename) add(AccessMask.DELETE)
+    }
 
 /** 根路径 + 未配置默认共享时的引导文案（list / stat / 其余操作共用一条）。 */
 private const val NO_SHARE_MESSAGE =

@@ -93,6 +93,10 @@ class ArchiveCompressor(private val locator: VfsLocator) {
             compressEncryptedZip(sources, destFile, onProgress, level, pwd, traversal)
             return
         }
+        if (format == Format.ZIP && level.store) {
+            compressStoredZip(sources, destFile, onProgress, traversal)
+            return
+        }
         val destVfs = locator.find(destFile) ?: throw VfsException.Unsupported("目标不可用")
         val writer = destVfs.openWrite(destFile, size = null, offset = 0L)
         var doneBytes = 0L
@@ -152,6 +156,51 @@ class ArchiveCompressor(private val locator: VfsLocator) {
             runCatching { writer.abort() }
             throw if (e is VfsException) e else VfsException.Io("压缩失败：${e.message}", e)
         }
+    }
+
+    /** A seekable ZIP can fill CRC and sizes after each STORED entry, including empty directories. */
+    private suspend fun compressStoredZip(
+        sources: List<VfsUri>,
+        dest: VfsUri,
+        progress: ProgressCallback?,
+        traversal: ArchiveTraversal,
+    ) = withContext(Dispatchers.IO) {
+        val temp = File.createTempFile("panelfm-store-", ".zip")
+        try {
+            var done = 0L
+            ZipArchiveOutputStream(temp).use { out ->
+                out.setEncoding("UTF-8")
+                out.setUseZip64(Zip64Mode.AsNeeded)
+                out.setMethod(ZipArchiveOutputStream.STORED)
+                val report: (Long) -> Unit = { count -> done += count; progress?.onProgress(done, -1) }
+                sources.forEach { source ->
+                    val vfs = locator.find(source) ?: throw VfsException.Unsupported("源位置不可用")
+                    val meta = vfs.stat(source)
+                    traversal.check(meta, 0)
+                    if (meta.isDirectory) addDirectory(out, Format.ZIP, vfs, source, meta.name, traversal, 0, report)
+                    else addFile(out, Format.ZIP, vfs, source, meta.name, meta.size, report)
+                }
+                out.finish()
+            }
+            val vfs = locator.find(dest) ?: throw VfsException.Unsupported("目标不可用")
+            val writer = vfs.openWrite(dest, temp.length())
+            try {
+                temp.inputStream().use { input ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        writer.write(buffer, 0, count)
+                    }
+                }
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                writer.commit()
+            } catch (e: Exception) {
+                withContext(kotlinx.coroutines.NonCancellable) { runCatching { writer.abort() } }
+                throw e
+            } finally { writer.close() }
+        } finally { temp.delete() }
     }
 
     /** Refuse implicit replacement and self-containing output before any writer is opened. */
@@ -338,7 +387,7 @@ class ArchiveCompressor(private val locator: VfsLocator) {
         onChunk: ((Long) -> Unit)? = null,
     ) {
         val entry: ArchiveEntry = if (format == Format.ZIP) {
-            ZipArchiveEntry(entryName).apply { if (size > 0) setSize(size) }
+            ZipArchiveEntry(entryName).apply { if (size >= 0) setSize(size) }
         } else {
             TarArchiveEntry(entryName).apply { setSize(if (size > 0) size else 0L) }
         }

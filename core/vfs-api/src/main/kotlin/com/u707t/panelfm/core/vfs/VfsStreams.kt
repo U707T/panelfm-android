@@ -22,6 +22,15 @@ const val PART_SUFFIX = ".panelfm.part"
 
 fun partNameOf(name: String): String = ".$name$PART_SUFFIX"
 
+/** Never infer ownership from a legacy fixed name: only persist and reuse an explicitly allocated ID. */
+fun newResumePart(target: VfsUri): VfsUri =
+    (target.parent ?: throw VfsException.IllegalArgument("不能写入根目录"))
+        .child(".panelfm-resume-${java.util.UUID.randomUUID()}.part")
+
+fun isOwnedResumePart(target: VfsUri, part: VfsUri?): Boolean =
+    part != null && part.parent == target.parent && part != target &&
+        Regex("""\.panelfm-resume-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.part""").matches(part.name)
+
 data class SpaceInfo(val total: Long, val free: Long)
 
 data class ListOptions(

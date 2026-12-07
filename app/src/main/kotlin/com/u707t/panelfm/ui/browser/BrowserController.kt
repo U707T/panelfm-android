@@ -94,6 +94,7 @@ class BrowserController(internal val container: AppContainer) {
         load(PaneSide.RIGHT)
         observeTasks()
         container.scope.launch {
+            container.settingsReady.await()
             var startupApplied = false
             // 上一次看到的「显示隐藏文件」设置：非首次发射也可能变化（设置页开关），
             // v2.7.6（审计 🟡7）据此即时投影到两个窗格并重载。
@@ -149,6 +150,7 @@ class BrowserController(internal val container: AppContainer) {
         }
         // 记忆路径异步恢复，不让冷启动的默认列表覆盖尚未读出的历史。
         container.scope.launch {
+            container.settingsReady.await()
             val settings = container.prefs.settings.first()
             val (lastLeft, lastRight) = container.prefs.lastPathsSuspend()
             val paths = if (settings.startAtHome) listOf(settings.homePath) else listOf(lastLeft, lastRight)

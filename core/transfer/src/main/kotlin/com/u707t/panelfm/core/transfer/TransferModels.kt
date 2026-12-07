@@ -29,6 +29,8 @@ data class TransferRequest(
      * 全局共享需要跨任务共享令牌桶，收益（更准确的总额）远不如代价（并发复杂度）。
      */
     val rateLimitBytesPerSec: Long = 0L,
+    /** Explicit original destinations for failed-item retries; preserves nesting and conflict renames. */
+    val destinations: Map<VfsUri, VfsUri> = emptyMap(),
 )
 
 enum class FastPath { NONE, SERVER_MOVE, SERVER_COPY }
@@ -206,6 +208,7 @@ data class FailedItem(
      * 重试时不能重跑复制（会二次覆盖），只能重试删除。
      */
     val sourceCopied: Boolean = false,
+    val dest: VfsUri? = null,
 )
 
 /** 任务详情最多保留的失败明细条数（超出只计数，避免快照过大）。 */
@@ -244,4 +247,16 @@ data class TransferTaskSnapshot(
 fun TransferRequest.describe(): String {
     val opText = if (op == TransferOp.COPY) "复制" else "移动"
     return "$opText ${sources.size} 项"
+}
+
+fun requiresNetwork(request: TransferRequest): Boolean =
+    (request.sources + request.destDir + request.destinations.values).any { networkUri(it) }
+
+private fun networkUri(uri: VfsUri, depth: Int = 0): Boolean = when {
+    uri.scheme == "local" -> false
+    uri.scheme != "archive" || depth >= 16 -> true
+    else -> runCatching {
+        val host = uri.path.trimStart('/').substringBefore("!/")
+        networkUri(VfsUri.parse(VfsUri.decodeHost(host)), depth + 1)
+    }.getOrDefault(true)
 }

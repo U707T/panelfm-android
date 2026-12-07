@@ -233,7 +233,7 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
             // 与 Ready 同样要先保护「当前预览里可能有未保存修改」——定位会切走窗格，
             // 但不离开预览页，所以只需在预览页时让用户确认。
             is IncomingState.Located -> {
-                if (approved == null && stack.lastOrNull() is Screen.Preview) {
+                if (approvedLoc == null && stack.lastOrNull() is Screen.Preview) {
                     pendingLocate = s
                     return@LaunchedEffect
                 }

@@ -70,6 +70,9 @@ class TransferEngine(
     /** Per-engine destination entity locks (never process-global; see [DestinationDirectoryLocks]). */
     private val destinationLocks = DestinationDirectoryLocks()
 
+    suspend fun <T> withDestinationLock(uri: com.u707t.panelfm.core.vfs.VfsUri, action: suspend () -> T): T =
+        destinationLocks.withLock(destinationIdentity(locator, uri), action)
+
     /** 正在运行的任务数（严格按 [maxConcurrent] 限流，支持运行中调整） */
     private val runningCount = java.util.concurrent.atomic.AtomicInteger(0)
 

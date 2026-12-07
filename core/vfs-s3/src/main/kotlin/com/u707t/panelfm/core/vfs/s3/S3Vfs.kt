@@ -191,7 +191,7 @@ class S3Vfs(
     override suspend fun touch(uri: VfsUri) {
         val bucket = bucketOf(uri) ?: throw VfsException.Unsupported("请先选择 Bucket")
         val key = keyOf(uri)
-        withContext(env.dispatchers.vfs) { client.putBytes(bucket, key, ByteArray(0), contentTypeOf(uri.name)) }
+        withContext(env.dispatchers.vfs) { client.putBytes(bucket, key, ByteArray(0), contentTypeOf(uri.name), createOnly = true) }
     }
 
     override suspend fun delete(uris: List<VfsUri>, onProgress: ProgressCallback?) {
@@ -226,6 +226,10 @@ class S3Vfs(
         val sourceBucket = bucketOf(from) ?: return false
         val destinationBucket = bucketOf(to) ?: return false
         if (sourceBucket != destinationBucket) return false
+        try {
+            stat(to)
+            throw VfsException.Conflict(to)
+        } catch (_: VfsException.NotFound) { }
         val fromKey = keyOf(from)
         val toKey = keyOf(to)
         withContext(env.dispatchers.vfs) {

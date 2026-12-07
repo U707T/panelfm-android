@@ -15,6 +15,21 @@ import java.nio.file.Files
  * Windows 上创建符号链接需要开发者模式/管理员权限，拿不到权限时跳过（Assume）。
  */
 class FileTreesTest {
+    @Test fun failedCopyNeverDeletesSourceAndCleanupFailureIsDistinct() {
+        val root = tempDir("failure")
+        try {
+            val src = File(root, "source").apply { writeText("original") }
+            val dest = File(root, "target")
+            var deleted = false
+            assertEquals(CopyMoveResult.NOT_COPIED, copyThenDeleteNoFollow(src, dest,
+                copy = { _, _ -> false }, delete = { deleted = true; true }))
+            assertFalse(deleted)
+            assertEquals("original", src.readText())
+            assertEquals(CopyMoveResult.SOURCE_REMAINS, copyThenDeleteNoFollow(src, dest, delete = { false }))
+            assertEquals("original", src.readText())
+            assertEquals("original", dest.readText())
+        } finally { root.deleteTreeNoFollow() }
+    }
 
     private fun tempDir(tag: String): File =
         Files.createTempDirectory("panelfm-trees-$tag-").toFile()

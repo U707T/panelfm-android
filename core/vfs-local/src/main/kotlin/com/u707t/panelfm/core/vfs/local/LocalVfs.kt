@@ -195,7 +195,7 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
 
     override suspend fun touch(uri: VfsUri) = withContext(env.dispatchers.io) {
         val f = toFile(uri)
-        if (!f.exists() && !f.createNewFile()) throw VfsException.Io("创建文件失败：${uri.displayPath}")
+        if (!f.createNewFile()) throw VfsException.Conflict(uri)
     }
 
     override suspend fun delete(uris: List<VfsUri>, onProgress: ProgressCallback?) = withContext(env.dispatchers.io) {
@@ -221,25 +221,31 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
         val src = toFile(from)
         val dst = toFile(to)
         if (src.absolutePath == dst.absolutePath) return@withContext true
-        if (dst.exists()) throw VfsException.Conflict(to)
+        if (dst.exists() || Files.isSymbolicLink(dst.toPath())) throw VfsException.Conflict(to)
         dst.parentFile?.mkdirs()
         // 同卷直接改名（秒级）
         if (src.renameTo(dst)) return@withContext true
         // 跨卷：Files.move 也会抛（EXDEV）→ 复制 + 删除源（此前注释说「退化」但实际不可用，
         // 重命名直接失败）。退化逻辑抽成独立函数，JVM 单测可直接命中这条事故路径。
-        copyAndDelete(src, dst)
+        try {
+            copyAndDelete(src, dst)
+        } catch (_: SourceDeleteFailure) {
+            throw VfsException.SourceCleanupFailed(from, to)
+        }
     }
 
     /**
      * 跨卷 rename 的退化实现：复制（目录递归）→ 删除源。
      * 提升为 internal：跨卷环境在 CI 里难以稳定构造，单测直接调它覆盖这条路径。
      */
-    internal fun copyAndDelete(src: File, dst: File): Boolean = runCatching {
-        // 统一用不跟随符号链接的复制（v2.7.6，审计 🔵2）：旧实现 Files.copy 默认会跟随链接
-        if (!src.copyTreeNoFollow(dst, overwrite = true)) return false
-        deleteRecursively(src)
-        true
-    }.getOrDefault(false)
+    internal fun copyAndDelete(src: File, dst: File): Boolean =
+        when (com.u707t.panelfm.core.vfs.copyThenDeleteNoFollow(src, dst)) {
+            com.u707t.panelfm.core.vfs.CopyMoveResult.NOT_COPIED -> false
+            com.u707t.panelfm.core.vfs.CopyMoveResult.SOURCE_REMOVED -> true
+            com.u707t.panelfm.core.vfs.CopyMoveResult.SOURCE_REMAINS -> throw SourceDeleteFailure()
+        }
+
+    private class SourceDeleteFailure : java.io.IOException("已复制但源清理失败")
 
     override suspend fun serverSideCopy(from: VfsUri, to: VfsUri): Boolean = withContext(env.dispatchers.io) {
         val src = toFile(from)
@@ -273,6 +279,13 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
         target.parentFile?.mkdirs()
         val part = File(target.parentFile, partNameOf(target.name))
         return LocalWriter(target, part, offset)
+    }
+
+    override suspend fun openWriteStaged(uri: VfsUri, size: Long?, offset: Long, tempUri: VfsUri): VfsWriter {
+        require(com.u707t.panelfm.core.vfs.isOwnedResumePart(uri, tempUri))
+        val target = toFile(uri)
+        target.parentFile?.mkdirs()
+        return LocalWriter(target, toFile(tempUri), offset)
     }
 
     override suspend fun space(uri: VfsUri): SpaceInfo? = withContext(env.dispatchers.io) {

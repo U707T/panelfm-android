@@ -103,7 +103,10 @@ class ResumeDao(
     override suspend fun clear(entry: ResumeEntry) {
         // 用户主动删记录：半截文件也一起清（尽力而为），否则它会变成隐藏残片白占空间
         cleanupPart(entry)
-        clearFor(entry.source, entry.dest)
+        db.writableDatabase.delete(
+            "resume_entry", "task_id = ? AND item_index = ? AND updated_at = ?",
+            arrayOf(entry.taskId, entry.itemIndex.toString(), entry.updatedAt.toString()),
+        )
     }
 
     /** 调用注入的清理器；失败只记日志，绝不让「清残片」阻碍「删记录」。 */

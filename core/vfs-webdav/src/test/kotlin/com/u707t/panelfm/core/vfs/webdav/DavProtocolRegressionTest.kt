@@ -17,6 +17,18 @@ import java.io.InputStream
 import java.nio.file.Files
 
 class DavProtocolRegressionTest {
+    @Test fun touchUsesExclusiveConditionAndReportsConflict() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(412))
+            val vfs = WebDavVfs(config(server.port), environment())
+            try {
+                val error = runCatching { vfs.touch(VfsUri.of("dav", "host", "/existing")) }.exceptionOrNull()
+                assertTrue(error is com.u707t.panelfm.core.vfs.VfsException.Conflict)
+                assertEquals("*", server.takeRequest().getHeader("If-None-Match"))
+                assertEquals(1, server.requestCount)
+            } finally { vfs.close() }
+        }
+    }
     private fun config(port: Int) = DavConfig("127.0.0.1", port, false, "/", "", null, "test", false, 1_000)
     private fun environment() = VfsEnv(
         AppDirs(Files.createTempDirectory("davfiles").toString(), Files.createTempDirectory("davcache").toString()),

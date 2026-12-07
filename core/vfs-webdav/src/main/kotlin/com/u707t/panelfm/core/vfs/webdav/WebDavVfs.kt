@@ -175,7 +175,9 @@ class WebDavVfs(
 
     override suspend fun touch(uri: VfsUri) = withContext(env.dispatchers.vfs) {
         val url = DavHttp.url(cfg, uri.path)
-        execute(Request.Builder().url(url).put(ByteArray(0).toRequestBody("application/octet-stream".toMediaType())).build()).use { r ->
+        execute(Request.Builder().url(url).header("If-None-Match", "*")
+            .put(ByteArray(0).toRequestBody("application/octet-stream".toMediaType())).build()).use { r ->
+            if (r.code == 412) throw VfsException.Conflict(uri)
             if (!r.isSuccessful) throw httpError(r, uri)
         }
     }

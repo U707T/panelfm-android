@@ -152,38 +152,31 @@ class FtpVfs(
     private suspend fun ensureClientLocked(): FTPClient {
         client?.takeIf { it.isConnected }?.let { return it }
         return withContext(env.dispatchers.vfs) {
-            val c = newClient()
-            try {
-                c.connect(cfg.host, cfg.port)
-                if (!FTPReply.isPositiveCompletion(c.replyCode)) throw VfsException.Auth("FTP 服务拒绝连接（${c.replyCode}）")
-                if (c is FTPSClient) {
-                    c.execPBSZ(0)
-                    c.execPROT("P")
-                }
-                if (!c.login(cfg.user, cfg.password ?: "")) {
-                    throw VfsException.Auth("登录失败（${c.replyCode} ${c.replyString}）")
-                }
-                c.setFileType(FTP.BINARY_FILE_TYPE)
-                if (cfg.passive) {
-                    c.enterLocalPassiveMode()
-                    c.setUseEPSVwithIPv4(true)
-                } else {
-                    c.enterLocalActiveMode()
-                }
-                if (cfg.basePath.isNotBlank() && cfg.basePath != "/") {
-                    runCatching { c.changeWorkingDirectory(cfg.basePath) }
-                }
-                client = c
-                _state.value = VfsState.Ready
-                Logx.i("FtpVfs", "connected ${cfg.host}:${cfg.port} tls=${cfg.tls}")
-                c
-            } catch (e: Exception) {
-                runCatching { c.disconnect() }
-                _state.value = VfsState.Error(e.message ?: "连接失败")
-                throw wrap(e)
-            }
+            newConnectedClient().also { client = it; _state.value = VfsState.Ready }
         }
     }
+
+    private fun newConnectedClient(): FTPClient {
+        val c = newClient()
+        try {
+            c.connect(cfg.host, cfg.port)
+            if (!FTPReply.isPositiveCompletion(c.replyCode)) throw VfsException.Auth("FTP 服务拒绝连接（${c.replyCode}）")
+            if (c is FTPSClient) { c.execPBSZ(0); c.execPROT("P") }
+            if (!c.login(cfg.user, cfg.password ?: "")) throw VfsException.Auth("FTP 登录失败（${c.replyCode}）")
+            if (!c.setFileType(FTP.BINARY_FILE_TYPE)) throw VfsException.ProtocolError("无法启用二进制传输")
+            if (cfg.passive) { c.enterLocalPassiveMode(); c.setUseEPSVwithIPv4(true) }
+            else c.enterLocalActiveMode()
+            if (cfg.basePath.isNotBlank() && cfg.basePath != "/" && !c.changeWorkingDirectory(cfg.basePath)) {
+                throw VfsException.Permission("无法进入 FTP 根路径")
+            }
+            return c
+        } catch (e: Exception) {
+            runCatching { c.disconnect() }
+            throw wrap(e)
+        }
+    }
+
+    private val readerClients = java.util.concurrent.ConcurrentHashMap.newKeySet<FTPClient>()
 
     private fun disconnect() {
         runCatching { client?.logout() }
@@ -350,7 +343,10 @@ class FtpVfs(
 
     override suspend fun touch(uri: VfsUri) = withControl { c ->
         withContext(env.dispatchers.vfs) {
-            c.storeFile(uri.path, ByteArray(0).inputStream())
+            requireAbsent(c, uri)
+            if (!c.storeFile(uri.path, ByteArray(0).inputStream())) {
+                throw VfsException.Io("创建文件失败（${c.replyCode}）")
+            }
             Unit
         }
     }
@@ -377,10 +373,19 @@ class FtpVfs(
     override suspend fun rename(from: VfsUri, to: VfsUri): Boolean = withControl { c ->
         withContext(env.dispatchers.vfs) {
             to.parent?.let { parent -> mkdirBlocking(c, parent.path) }
+            requireAbsent(c, to)
             val ok = c.rename(from.path, to.path)
             if (!ok) throw VfsException.ProtocolError("重命名失败（${c.replyCode} ${c.replyString}）")
             true
         }
+    }
+
+    // FTP has no portable exclusive STOR. Check a successful parent listing while holding the control lock.
+    private fun requireAbsent(c: FTPClient, uri: VfsUri) {
+        val parent = uri.parent ?: throw VfsException.Conflict(uri)
+        val files = runCatching { c.mlistDir(parent.path) }.getOrNull() ?: c.listFiles(parent.path)
+        if (!FTPReply.isPositiveCompletion(c.replyCode)) throw VfsException.Permission("无法确认目标是否存在")
+        if (files.any { it.name == uri.name }) throw VfsException.Conflict(uri)
     }
 
     private fun mkdirBlocking(c: FTPClient, path: String) {
@@ -422,6 +427,8 @@ class FtpVfs(
     }
 
     override fun close() {
+        readerClients.toList().forEach { runCatching { it.disconnect() } }
+        readerClients.clear()
         disconnect()
         _state.value = VfsState.Idle
     }
@@ -433,10 +440,11 @@ class FtpVfs(
         private const val CONTROL_WAIT_MS = 30_000L
     }
 
-    /** 下载：REST offset + RETR，整个生命周期持有控制锁（FTP 语义决定）。 */
+    /** Downloads own a separate FTP connection; uploads and metadata retain their shared control lock. */
     private inner class FtpReader(private val uri: VfsUri, private val startOffset: Long) : VfsReader {
 
-        private var locked = false
+        @Volatile private var closed = false
+        @Volatile private var dataClient: FTPClient? = null
         private var stream: InputStream? = null
         private var pos = startOffset
         private var bytesRead = 0L
@@ -485,45 +493,39 @@ class FtpVfs(
         }
 
         private suspend fun ensureOpen() {
+            if (closed) throw IOException("FTP reader closed")
             if (stream != null) return
-            acquireControlLock()
-            locked = true
-            val c = try {
-                ensureClientLocked()   // 已持锁：必须用 Locked 版本（connected() 会再上锁 → 自死锁）
-            } catch (e: Exception) {
-                release()
-                throw e
-            }
             withContext(env.dispatchers.vfs) {
+                val c = newConnectedClient()
+                dataClient = c
+                readerClients.add(c)
                 try {
+                    if (closed) throw IOException("FTP reader closed")
+                    val total = runCatching { c.mlistFile(uri.path)?.size }.getOrNull()
+                        ?: runCatching { c.size(uri.path).toLong() }.getOrDefault(-1L)
+                    size = total.takeIf { it >= 0 }
                     if (startOffset > 0) c.setRestartOffset(startOffset)
-                    val fromMlsd = runCatching { c.mlistFile(uri.path)?.size ?: -1L }.getOrDefault(-1L)
-                    val fromSize = runCatching { c.size(uri.path).toLong() }.getOrDefault(-1L)
-                    val total = if (fromMlsd > 0) fromMlsd else fromSize
-                    size = total.takeIf { it > 0 }
-                    val s = c.retrieveFileStream(uri.path)
-                        ?: throw VfsException.ProtocolError("无法开始下载：${c.replyCode} ${c.replyString}")
-                    stream = s
+                    stream = c.retrieveFileStream(uri.path)
+                        ?: throw VfsException.ProtocolError("无法开始下载：${c.replyCode}")
+                    if (closed) throw IOException("FTP reader closed")
                 } catch (e: Exception) {
-                    release()
-                    throw wrap(e as? Exception ?: IOException(e))
+                    close()
+                    throw wrap(e)
                 }
             }
         }
 
-        private fun release() {
-            if (locked) {
-                locked = false
-                controlMutex.unlock()
-            }
-        }
-
         override fun close() {
-            val hadStream = stream != null
+            closed = true
+            val c = dataClient
+            dataClient = null
             runCatching { stream?.close() }
             stream = null
-            if (hadStream) client?.let { c -> runCatching { c.completePendingCommand() } }
-            release()
+            if (c != null) {
+                runCatching { c.completePendingCommand() }
+                runCatching { c.disconnect() }
+                readerClients.remove(c)
+            }
         }
     }
 

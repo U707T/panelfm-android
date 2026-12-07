@@ -21,12 +21,17 @@ internal object IncomingCache {
         maxBytes: Long = MAX_BYTES,
         maxAgeMs: Long = MAX_AGE_MS,
         partMaxAgeMs: Long = PART_MAX_AGE_MS,
+        protectedNames: Set<String> = emptySet(),
     ): Int {
         val files = dir.listFiles()?.filter { it.isFile } ?: return 0
         var deleted = 0
         var total = 0L
         // 最新的在前：容量超限时保留新的、删旧的。
         files.sortedByDescending { it.lastModified() }.forEachIndexed { index, f ->
+            if (f.name in protectedNames) {
+                total += f.length()
+                return@forEachIndexed
+            }
             val age = now - f.lastModified()
             if (f.name.endsWith(".part") && age > partMaxAgeMs) {
                 if (f.delete()) deleted++

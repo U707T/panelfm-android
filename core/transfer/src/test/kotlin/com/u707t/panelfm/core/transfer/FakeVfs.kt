@@ -133,7 +133,14 @@ class FakeVfs(
     }
 
     override suspend fun mkdir(uri: VfsUri, parents: Boolean) {
-        nodes[uri.path] = Node(true)
+        if (parents) {
+            var parent = uri.parent
+            while (parent != null) {
+                nodes.putIfAbsent(parent.path, Node(true))
+                parent = parent.parent
+            }
+        }
+        nodes.putIfAbsent(uri.path, Node(true))
     }
 
     override suspend fun touch(uri: VfsUri) {
@@ -203,9 +210,14 @@ class FakeVfs(
      * 旧 Fake 直接写目标名，掩盖了「覆盖前预删 / 失败后旧文件是否还在」这类差异
      *（第 4 批审计 🟡2 的回归测试需要这个更真实的模型）。
      */
-    override suspend fun openWrite(uri: VfsUri, size: Long?, offset: Long): VfsWriter {
+    override suspend fun openWrite(uri: VfsUri, size: Long?, offset: Long): VfsWriter =
+        stagedWriter(uri, size, offset, (uri.parent?.path?.trimEnd('/') ?: "") + "/" + partNameOf(uri.name))
+
+    override suspend fun openWriteStaged(uri: VfsUri, size: Long?, offset: Long, tempUri: VfsUri): VfsWriter =
+        stagedWriter(uri, size, offset, tempUri.path)
+
+    private fun stagedWriter(uri: VfsUri, size: Long?, offset: Long, partPath: String): VfsWriter {
         if (failOpenWrite) throw VfsException.Permission("测试：无法打开目标写入流")
-        val partPath = (uri.parent?.path?.trimEnd('/') ?: "") + "/" + partNameOf(uri.name)
         val part = nodes.getOrPut(partPath) { Node(false, size ?: 0) }
         if (offset == 0L) {
             part.content.reset()

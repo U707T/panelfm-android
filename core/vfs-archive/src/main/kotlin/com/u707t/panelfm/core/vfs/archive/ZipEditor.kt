@@ -69,6 +69,38 @@ class ZipEditor(
             )
         }
 
+        // Validate the complete final namespace before opening any output or changing the host.
+        val targets = linkedMapOf<String, Boolean>()
+        fun reserve(raw: String, directory: Boolean) {
+            val name = safeEntryName(raw).trimEnd('/')
+            if (targets.putIfAbsent(name, directory) != null) {
+                throw VfsException.IllegalArgument("压缩包内目标已存在：$name")
+            }
+        }
+        withContext(Dispatchers.IO) {
+            ZipFile.builder().setFile(archive.localFile).get().use { zip ->
+                zip.entries.asSequence().forEach { entry ->
+                    if (!matchesPrefix(entry.name, remove)) reserve(applyRename(entry.name, rename), entry.isDirectory)
+                }
+            }
+            val traversal = ArchiveTraversal()
+            suspend fun inspectAddition(name: String, uri: VfsUri, depth: Int) {
+                val vfs = locator.find(uri) ?: throw VfsException.Unsupported("源位置不可用")
+                val meta = vfs.stat(uri)
+                traversal.check(meta, depth)
+                reserve(name, meta.isDirectory)
+                if (meta.isDirectory) vfs.list(uri).forEach { inspectAddition("$name/${it.name}", it.uri, depth + 1) }
+            }
+            additions.forEach { (name, source) -> inspectAddition(name, source, 0) }
+            targets.forEach { (name, _) ->
+                var parent = name.substringBeforeLast('/', "")
+                while (parent.isNotEmpty()) {
+                    if (targets[parent] == false) throw VfsException.IllegalArgument("文件与目录路径冲突：$parent")
+                    parent = parent.substringBeforeLast('/', "")
+                }
+            }
+        }
+
         val tmp = File.createTempFile("panelfm-zip-", ".zip")
         try {
             onStage?.invoke(ZipEditStage.LOCAL_REWRITE)

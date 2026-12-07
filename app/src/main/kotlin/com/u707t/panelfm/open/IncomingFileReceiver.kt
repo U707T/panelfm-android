@@ -64,6 +64,8 @@ class IncomingFileReceiver(
     private val generation = AtomicInteger(0)
     private val operationLock = Any()
     private val active = LinkedHashMap<Int, ActiveReceive>()
+    // Files handed to previews/editors or accumulated by a batch remain live for this app session.
+    private val protectedNames = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private class ReceiveOperation {
@@ -399,11 +401,13 @@ class IncomingFileReceiver(
     ): IncomingState.BatchItem {
         val dir = File(appDirs.incomingDir)
         if (!dir.exists() && !dir.mkdirs()) throw IOException("无法创建缓存目录")
-        IncomingCache.cleanup(dir)
+        IncomingCache.cleanup(dir, protectedNames = protectedNames)
         val initialFree = dir.usableSpace
         if (initialFree <= 0L) throw IOException("无法确认缓存可用空间，已停止接收以保护设备存储")
         val target = uniqueIncomingTarget(dir, name)
         val part = File(dir, "${target.name}.$gen$PART_SUFFIX")
+        protectedNames += target.name
+        protectedNames += part.name
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(part).use { output ->
@@ -442,7 +446,10 @@ class IncomingFileReceiver(
             )
         } catch (e: Exception) {
             part.delete()
+            protectedNames.remove(target.name)
             throw e
+        } finally {
+            protectedNames.remove(part.name)
         }
     }
 
@@ -476,7 +483,7 @@ class IncomingFileReceiver(
     fun cleanupNow() {
         scope.launch {
             runCatching {
-                withContext(dispatchers.io) { IncomingCache.cleanup(File(appDirs.incomingDir)) }
+                withContext(dispatchers.io) { IncomingCache.cleanup(File(appDirs.incomingDir), protectedNames = protectedNames) }
             }.onFailure { Logx.w("Incoming", "cleanup failed: ${it.message}", it) }
         }
     }
@@ -492,7 +499,7 @@ class IncomingFileReceiver(
     ) {
         val dir = File(appDirs.incomingDir)
         if (!dir.exists() && !dir.mkdirs()) throw IOException("无法创建缓存目录")
-        IncomingCache.cleanup(dir)
+        IncomingCache.cleanup(dir, protectedNames = protectedNames)
 
         val persistedTarget = prefs.getString(KEY_PENDING_TARGET, null)
             ?.takeIf { prefs.getString(KEY_PENDING_URI, null) == uri.toString() }
@@ -500,6 +507,8 @@ class IncomingFileReceiver(
             ?.takeIf { it.parentFile == dir && !it.exists() }
             ?: uniqueIncomingTarget(dir, name)
         val part = File(dir, "${target.name}.${gen}$PART_SUFFIX")
+        protectedNames += target.name
+        protectedNames += part.name
         if (!prefs.edit().putString(KEY_PENDING_NAME, name).putString(KEY_PENDING_MIME, mime)
                 .putLong(KEY_PENDING_SIZE, declaredSize).putString(KEY_PENDING_TARGET, target.name).commit()
         ) throw IOException("无法保存接收文件状态")
@@ -590,6 +599,7 @@ class IncomingFileReceiver(
             if (generation.get() == gen) _state.value = ready
         } catch (e: CancellationException) {
             part.delete()
+            protectedNames.remove(target.name)
             throw e
         } catch (e: Exception) {
             part.delete()
@@ -598,6 +608,9 @@ class IncomingFileReceiver(
                 _state.value = IncomingState.Error(friendlyMessage(e))
                 clearPersistedRequest()
             }
+        } finally {
+            protectedNames.remove(part.name)
+            if (!target.exists()) protectedNames.remove(target.name)
         }
     }
 
@@ -634,6 +647,7 @@ class IncomingFileReceiver(
         val name = prefs.getString(KEY_READY_NAME, null) ?: return null
         val file = File(appDirs.incomingDir, name)
         if (!file.isFile) return null
+        protectedNames += file.name
         return IncomingState.Ready(
             VfsUri.of("local", LocalVolumes.AUTHORITY_INCOMING, "/${file.name}"),
             name,
@@ -647,6 +661,7 @@ class IncomingFileReceiver(
         val name = prefs.getString(KEY_PENDING_TARGET, null) ?: return null
         val target = File(appDirs.incomingDir, name)
         if (target.parentFile != File(appDirs.incomingDir) || !target.isFile) return null
+        protectedNames += target.name
         // rename is the final data operation. If the process died before writing the Ready marker,
         // absence of this request's .part file means the completed cache object can be replayed.
         val hasPart = target.parentFile?.listFiles()?.any {

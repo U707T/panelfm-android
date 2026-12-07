@@ -248,15 +248,18 @@ class S3Client(private val cfg: S3Config) {
         }
     }
 
-    suspend fun putBytes(bucket: String, key: String, bytes: ByteArray, contentType: String) {
+    suspend fun putBytes(bucket: String, key: String, bytes: ByteArray, contentType: String, createOnly: Boolean = false) {
         val body = bytes.toRequestBody(contentType.toMediaType())
         val r = execute(
             "PUT", bucket, key,
-            extraHeaders = mapOf("Content-Type" to contentType),
+            extraHeaders = mapOf("Content-Type" to contentType) + if (createOnly) mapOf("If-None-Match" to "*") else emptyMap(),
             body = body,
             payloadHash = SigV4.sha256Hex(bytes),
         )
-        r.use { check(it, key) }
+        r.use {
+            if (createOnly && it.code == 412) throw VfsException.Conflict(VfsUri_s3(key))
+            check(it, key)
+        }
     }
 
     suspend fun deleteObject(bucket: String, key: String) {

@@ -34,6 +34,27 @@ import java.util.zip.ZipOutputStream
  *  - 🟡5：`onProgress` 可取消 —— 取消原样上抛、原包不动（不 commit 半成品）。
  */
 class ZipEditorTest {
+    @Test fun renameAndAdditionCollisionsLeaveHostUntouched() = runBlocking {
+        val dir = Files.createTempDirectory("zipedit-collision").toFile()
+        val zip = File(dir, "source.zip")
+        ZipOutputStream(zip.outputStream()).use { out ->
+            listOf("a", "b").forEach { name ->
+                out.putNextEntry(ZipEntry(name)); out.write(name.toByteArray()); out.closeEntry()
+            }
+        }
+        val host = VfsUri.of("mem", "one", "/source.zip")
+        val mem = MemoryVfs()
+        mem.put("/addition", byteArrayOf(1))
+        val archive = ArchiveVfs(host, ArchiveVfs.ArchiveKind.ZIP, zip, env())
+        try {
+            archive.connect()
+            val editor = ZipEditor(archive, memoryLocator(mem))
+            assertTrue(runCatching { editor.rewrite(rename = mapOf("a" to "b")) }.isFailure)
+            assertTrue(runCatching { editor.rewrite(additions = listOf("a" to host.withPath("/addition"))) }.isFailure)
+            assertTrue(mem.files["/source.zip"] == null)
+            assertEquals(2, java.util.zip.ZipFile(zip).use { it.size() })
+        } finally { archive.close(); dir.deleteRecursively() }
+    }
 
     private fun env(): VfsEnv = VfsEnv(
         appDirs = AppDirs(Files.createTempDirectory("f").toString(), Files.createTempDirectory("c").toString()),

@@ -219,13 +219,17 @@ class AppContainer(val app: Application) {
      */
     private suspend fun cleanResumePart(entry: ResumeEntry) {
         val dest = entry.dest
-        val part = dest.parent?.child(partNameOf(dest.name)) ?: return
+        val part = entry.tempUri ?: return // Legacy fixed names have no trustworthy owner.
+        if (!com.u707t.panelfm.core.vfs.isOwnedResumePart(dest, part)) return
         val vfs = locator.find(part) ?: run {
             Logx.d("AppContainer", "resume part cleanup skipped (session closed): ${part.path}")
             return
         }
-        runCatching { vfs.delete(listOf(part)) }
-            .onFailure { Logx.w("AppContainer", "resume part cleanup failed ${part.path}: ${it.message}") }
+        engine.withDestinationLock(dest.parent ?: return) {
+            val latest = resumeDao.findFor(entry.source, dest)
+            if (latest != entry) return@withDestinationLock
+            vfs.delete(listOf(part))
+        }
     }
 
     private val mounted = ConcurrentHashMap<String, com.u707t.panelfm.core.vfs.VirtualFileSystem>()
@@ -326,8 +330,9 @@ class AppContainer(val app: Application) {
         // 「仅 Wi-Fi 下传输」（v2.7.0）：门禁下沉到引擎，覆盖全部 6 条入队路径
         // （跨窗格 / 解压 / 目录对比 / 预览保存 / 失败重试 / 批量），
         // 挂在调用点必然漏掉裸 enqueue。
-        engine.enqueueGate = { _ ->
-            if (transferWifiOnly && !LocalNetwork.isOnWifi(app, allowVpn = transferAllowVpn)) {
+        engine.enqueueGate = { request ->
+            if (transferWifiOnly && com.u707t.panelfm.core.transfer.requiresNetwork(request) &&
+                !LocalNetwork.isOnWifi(app, allowVpn = transferAllowVpn)) {
                 // A5：写清当前网络类型（VPN 用户不再看到笼统的「不是 Wi-Fi」）
                 val kind = LocalNetwork.networkKindLabel(app)
                 val vpnHint = if (kind == "VPN" && !transferAllowVpn) {

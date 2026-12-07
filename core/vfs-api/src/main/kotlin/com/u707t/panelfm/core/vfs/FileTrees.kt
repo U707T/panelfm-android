@@ -30,9 +30,10 @@ fun File.isSymlinkNoFollow(): Boolean =
  */
 fun File.deleteTreeNoFollow(): Boolean {
     if (!isSymlinkNoFollow() && isDirectory) {
-        listFiles()?.forEach { child -> if (!child.deleteTreeNoFollow()) return false }
+        val children = listFiles() ?: return false
+        children.forEach { child -> if (!child.deleteTreeNoFollow()) return false }
     }
-    return delete() || !exists()
+    return delete() || (!exists() && !isSymlinkNoFollow())
 }
 
 /**
@@ -56,7 +57,8 @@ fun File.copyTreeNoFollow(dest: File, overwrite: Boolean = false): Boolean {
     }
     if (isDirectory) {
         if (!dest.isDirectory && !dest.mkdirs()) return false
-        listFiles()?.forEach { child ->
+        val children = listFiles() ?: return false
+        children.forEach { child ->
             if (!child.copyTreeNoFollow(File(dest, child.name), overwrite)) return false
         }
         return true
@@ -68,6 +70,22 @@ fun File.copyTreeNoFollow(dest: File, overwrite: Boolean = false): Boolean {
         } else {
             Files.copy(toPath(), dest.toPath())
         }
-        true
+        Files.size(toPath()) == Files.size(dest.toPath())
     }.getOrDefault(false)
+}
+
+enum class CopyMoveResult { NOT_COPIED, SOURCE_REMOVED, SOURCE_REMAINS }
+
+/** A failed copy must never be followed by source deletion. Injectable operations cover I/O failures. */
+fun copyThenDeleteNoFollow(
+    from: File,
+    to: File,
+    copy: (File, File) -> Boolean = { source, target -> source.copyTreeNoFollow(target) },
+    delete: (File) -> Boolean = { it.deleteTreeNoFollow() },
+): CopyMoveResult {
+    val source = from.canonicalFile.toPath()
+    val target = to.canonicalFile.toPath()
+    if (target == source || (from.isDirectory && target.startsWith(source))) return CopyMoveResult.NOT_COPIED
+    if (!copy(from, to)) return CopyMoveResult.NOT_COPIED
+    return if (delete(from)) CopyMoveResult.SOURCE_REMOVED else CopyMoveResult.SOURCE_REMAINS
 }

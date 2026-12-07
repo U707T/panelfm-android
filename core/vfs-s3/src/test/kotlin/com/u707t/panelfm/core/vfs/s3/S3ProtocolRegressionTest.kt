@@ -17,6 +17,20 @@ import java.io.InputStream
 import java.nio.file.Files
 
 class S3ProtocolRegressionTest {
+    @Test fun createOnlyPutSignsPreconditionAndNeverRetriesWithOverwrite() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(412))
+            val client = S3Client(config(server.url("/").toString()))
+            try {
+                val error = runCatching { client.putBytes("bucket", "existing", byteArrayOf(), "text/plain", createOnly = true) }.exceptionOrNull()
+                assertTrue(error is com.u707t.panelfm.core.vfs.VfsException.Conflict)
+                val request = server.takeRequest()
+                assertEquals("*", request.getHeader("If-None-Match"))
+                assertTrue(request.getHeader("Authorization").orEmpty().contains("if-none-match"))
+                assertEquals(1, server.requestCount)
+            } finally { client.close() }
+        }
+    }
     private fun config(endpoint: String) = S3Config(endpoint, "endpoint", "AK", "SK", "us-east-1", true, null, null, 1_000)
     private fun environment() = VfsEnv(
         AppDirs(Files.createTempDirectory("s3files").toString(), Files.createTempDirectory("s3cache").toString()),

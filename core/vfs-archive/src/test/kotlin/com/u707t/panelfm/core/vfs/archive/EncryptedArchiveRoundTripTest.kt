@@ -42,6 +42,25 @@ import java.io.File
  * 「PanelFM 自己能不能读回来」——正是这个缺口让上面三条一直没被发现。
  */
 class EncryptedArchiveRoundTripTest {
+    @Test fun unencryptedStoredZipRoundTripsFilesAndDirectories() = runBlocking {
+        val fixture = fixture()
+        fixture.mem.put("/src/empty", ByteArray(0))
+        val destination = VfsUri.of("mem", "one", "/stored.zip")
+        ArchiveCompressor(fixture.locator).compress(
+            listOf(VfsUri.of("mem", "one", "/src")), destination,
+            ArchiveCompressor.Format.ZIP, level = ArchiveCompressor.Level.STORE,
+        )
+        val archive = mount(fixture, destination, ArchiveVfs.ArchiveKind.ZIP, null)
+        try {
+            archive.connect()
+            val contents = readAll(archive, ArchiveVfs.uriFor(destination, archive.kind, "src/hello.txt"))
+            org.junit.Assert.assertArrayEquals(fixture.mem.content("/src/hello.txt"), contents)
+            org.apache.commons.compress.archivers.zip.ZipFile.builder().setFile(archive.localFile).get().use { zip ->
+                assertEquals(java.util.zip.ZipEntry.STORED, zip.getEntry("src/hello.txt").method)
+                assertEquals(0L, zip.getEntry("src/empty").size)
+            }
+        } finally { archive.close(); archive.localFile.delete() }
+    }
 
     private class Mem : VirtualFileSystem {
         override val id = "mem"

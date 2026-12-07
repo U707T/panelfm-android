@@ -103,6 +103,17 @@ class SftpVfsTest {
 
     private fun uri(path: String) = VfsUri.of("sftp", "127.0.0.1:$port", path)
 
+    @Test fun createAndRenameCannotOverwriteExistingFile() = runTest {
+        vfs.connect()
+        val before = vfs.stat(uri("/hello.txt")).size
+        assertTrue(runCatching { vfs.touch(uri("/hello.txt")) }.isFailure)
+        assertEquals(before, vfs.stat(uri("/hello.txt")).size)
+        vfs.touch(uri("/new-empty"))
+        assertTrue(runCatching { vfs.rename(uri("/new-empty"), uri("/hello.txt")) }.isFailure)
+        assertEquals(before, vfs.stat(uri("/hello.txt")).size)
+        assertEquals(0L, vfs.stat(uri("/new-empty")).size)
+    }
+
     @Test
     fun `连接并列出根目录`() = runTest {
         vfs.connect()

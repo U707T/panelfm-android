@@ -191,12 +191,16 @@ class SftpVfs(
     }
 
     override suspend fun touch(uri: VfsUri) {
-        val writer = openWrite(uri, size = 0L, offset = 0L)
-        try {
-            writer.commit()
-        } catch (e: Exception) {
-            runCatching { writer.abort() }
-            throw e
+        session.newChannel().use { channel ->
+            withContext(env.dispatchers.vfs) {
+                try {
+                    channel.open(uri.path, EnumSet.of(
+                        SftpClient.OpenMode.Write, SftpClient.OpenMode.Create, SftpClient.OpenMode.Exclusive,
+                    )).use { }
+                } catch (e: Exception) {
+                    throw mapSftp(e, uri)
+                }
+            }
         }
     }
 
@@ -227,7 +231,7 @@ class SftpVfs(
         val client = session.meta()
         withContext(env.dispatchers.vfs) {
             try {
-                client.rename(from.path, to.path, SftpClient.CopyMode.Overwrite)
+                client.rename(from.path, to.path)
                 true
             } catch (e: SftpException) {
                 throw mapSftp(e, from)
@@ -271,6 +275,11 @@ class SftpVfs(
     override fun openRead(uri: VfsUri, offset: Long, length: Long): VfsReader = SftpReader(uri, offset)
 
     override suspend fun openWrite(uri: VfsUri, size: Long?, offset: Long): VfsWriter = SftpWriter(uri, offset)
+
+    override suspend fun openWriteStaged(uri: VfsUri, size: Long?, offset: Long, tempUri: VfsUri): VfsWriter {
+        require(com.u707t.panelfm.core.vfs.isOwnedResumePart(uri, tempUri))
+        return SftpWriter(uri, offset, tempUri)
+    }
 
     override fun close() {
         session.close()
@@ -360,10 +369,11 @@ class SftpVfs(
     }
 
     /** 随机访问写：先写 `.name.panelfm.part`，commit 时服务端 rename。 */
-    private inner class SftpWriter(private val target: VfsUri, private val startOffset: Long) : VfsWriter {
-
-        private val partUri: VfsUri =
-            target.parent?.child(partNameOf(target.name)) ?: target
+    private inner class SftpWriter(
+        private val target: VfsUri,
+        private val startOffset: Long,
+        private val partUri: VfsUri = target.parent?.child(partNameOf(target.name)) ?: target,
+    ) : VfsWriter {
 
         private var channel: SftpClient? = null
         private var handle: SftpClient.CloseableHandle? = null
@@ -428,7 +438,13 @@ class SftpVfs(
             val modes = EnumSet.of(SftpClient.OpenMode.Write, SftpClient.OpenMode.Create)
             if (startOffset == 0L) modes.add(SftpClient.OpenMode.Truncate)
             handle = try {
-                withContext(env.dispatchers.vfs) { ch.open(partUri.path, modes) }
+                withContext(env.dispatchers.vfs) {
+                    ch.open(partUri.path, modes).also { opened ->
+                        try {
+                            if (startOffset > 0) ch.setStat(opened, SftpClient.Attributes().size(startOffset))
+                        } catch (e: Exception) { opened.close(); throw e }
+                    }
+                }
             } catch (e: Exception) {
                 runCatching { ch.close() }
                 channel = null

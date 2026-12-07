@@ -164,8 +164,8 @@ fun FolderDiffDialog(
         },
         confirmButton = {
             Row {
-                TextButton(onClick = { onDismiss(); onCopyOnlyLeft() }) { Text("仅复制左侧") }
-                TextButton(onClick = { onDismiss(); onCopyNewer() }) { Text("只复制较新") }
+                TextButton(onClick = { onCopyOnlyLeft(); onDismiss() }) { Text("仅复制左侧") }
+                TextButton(onClick = { onCopyNewer(); onDismiss() }) { Text("只复制较新") }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
