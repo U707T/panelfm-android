@@ -217,7 +217,7 @@ private fun RowTable(data: SqliteRows, onCellClick: (String, String) -> Unit) {
     Box(Modifier.fillMaxSize().horizontalScroll(hScroll)) {
         Column(
             Modifier
-                .width(widths.sumOf { it.value.toDouble() }.toFloat().dp.coerceAtLeast(maxWidth))
+                .width(widths.sumOf { it.value.toDouble() }.toFloat().dp.coerceAtLeast(availableWidth.dp))
                 .fillMaxHeight(),
         ) {
             Row(Modifier.background(MaterialTheme.colorScheme.surfaceVariant)) {

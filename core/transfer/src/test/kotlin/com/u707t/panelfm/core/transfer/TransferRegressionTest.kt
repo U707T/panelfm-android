@@ -262,18 +262,12 @@ class TransferRegressionTest {
         val destination = FakeVfs().dir("/dst")
         val locator = FakeLocator(mapOf("source" to source, "destination" to destination))
         val engine = engine(scope, locator)
-        val taskRef = java.util.concurrent.atomic.AtomicReference<TransferTask?>()
+        val hashReadStarted = CompletableDeferred<Unit>()
         val hashReadGate = CompletableDeferred<Unit>()
         destination.afterCommit = {
             source.readGate = hashReadGate
             source.onRead = {
-                taskRef.get()?.cancel()
-                // ⚠️ 取消后必须把闸门放开：`readGate` 是在 `openRead` 时被捕获的，
-                // 若 HASH 校验的读恰好发生在 afterCommit 之后，这道闸门会把这个读
-                // **永远挂住** —— 任务停在 Cancelling 而永远到不了 Cancelled，
-                // 与产品行为无关，纯是测试自身的竞态（CI 2 核机器上稳定复现，
-                // 本地多核机器上顺序不同所以常过）。
-                hashReadGate.complete(Unit)
+                hashReadStarted.complete(Unit)
             }
         }
         val task = engine.enqueue(
@@ -285,14 +279,21 @@ class TransferRegressionTest {
                 verify = VerifyMode.HASH,
             )
         )
-        taskRef.set(task)
-        // 20s：这条用例要等「提交 → HASH 读 → 取消传递 → 删源闸门」四段串起来，
-        // CI 满载并行时 10s 会偶发超时（本地单跑 1s 内完成）。
-        // 同类漂移见 docs/AUDIT-2026-11-28-FULL-v2.6.0.md 第 5 条（时序敏感测试）。
-        withTimeout(20_000) { while (task.state.value != TaskState.Cancelled) delay(5) }
-        assertTrue("HASH 取消后源必须保留，删源前必须最终确认取消", source.nodes.containsKey("/src/hash.bin"))
-        assertTrue("已提交目标可留待用户确认", destination.nodes.containsKey("/dst/hash.bin"))
-        scope.cancel()
+        try {
+            withTimeout(20_000) {
+                // enqueue 的后台任务可能在它返回前就进入 HASH，不能在 onRead 中
+                // 读取尚未发布的 taskRef。先确定读已开始，再取消已拿到的 task。
+                hashReadStarted.await()
+                task.cancel()
+                hashReadGate.complete(Unit)
+                while (task.state.value != TaskState.Cancelled) delay(5)
+            }
+            assertTrue("HASH 取消后源必须保留，删源前必须最终确认取消", source.nodes.containsKey("/src/hash.bin"))
+            assertTrue("已提交目标可留待用户确认", destination.nodes.containsKey("/dst/hash.bin"))
+        } finally {
+            hashReadGate.complete(Unit)
+            scope.cancel()
+        }
     }
 
     @Test
