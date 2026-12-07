@@ -108,7 +108,7 @@ private val ROW_HEIGHT = MtSpec.RowHeight
 
 /**
  * 单个窗格（对齐 MT 管理器 `0x7f0c0033`）：
- *  - 双列同时显示两侧位置；列表首行使用上箭头 +「上一级」，行间保留 1px 分割线
+ *  - 列表首行使用上箭头 +「上一级」，行间保留 1px 分割线；位置统一显示在屏幕顶栏
  *  - **左右滑动 ≥24dp 且 |dx| > 2|dy| = 进入多选并选中该行**（MT `0x7f1106f3`，实机对照为**离散**一次一行）；
  *    再滑动另一行 = 两项之间的闭区间选中（MT `0x7f11062f` 语义，见 `MtSelection.swipe`）
  *  - **长按 400ms = 直接弹该项二级菜单**：不改选择、不进多选（MT 实机行为；v1.9.0 已推翻旧模型）
@@ -123,11 +123,8 @@ fun PaneView(
     container: com.u707t.panelfm.AppContainer,
     side: PaneSide,
     pane: PaneState,
-    focused: Boolean,
-    highlight: Boolean,
     controller: BrowserController,
     modifier: Modifier = Modifier,
-    showLocation: Boolean = true,
     onCreateFolder: () -> Unit,
     onRowAction: (FileMetadata) -> Unit,
 ) {
@@ -361,13 +358,9 @@ fun PaneView(
                 }
             },
     ) {
-        PaneHeader(
+        PaneFilterBar(
             side = side,
             pane = pane,
-            focused = focused,
-            highlight = highlight,
-            showLocation = showLocation,
-            onFocus = { controller.focus(side) },
             onClearFilter = {
                 controller.focus(side)
                 controller.setSearch(side, "")

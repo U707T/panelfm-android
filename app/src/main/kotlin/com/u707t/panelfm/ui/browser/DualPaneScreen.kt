@@ -331,12 +331,8 @@ fun DualPaneScreen(
                                 container = container,
                                 side = PaneSide.LEFT,
                                 pane = ui.left,
-                                focused = ui.focused == PaneSide.LEFT,
-                                // 操作前两侧路径栏**同时**高亮（源与目标都要看得见）
-                                highlight = ui.highlight,
                                 controller = controller,
                                 modifier = Modifier.fillMaxSize(),
-                                showLocation = !single,
                                 onCreateFolder = {
                                     controller.focus(PaneSide.LEFT)
                                     ds.creatingFolder = true
@@ -366,11 +362,8 @@ fun DualPaneScreen(
                                 container = container,
                                 side = PaneSide.RIGHT,
                                 pane = ui.right,
-                                focused = ui.focused == PaneSide.RIGHT,
-                                highlight = ui.highlight,
                                 controller = controller,
                                 modifier = Modifier.fillMaxSize(),
-                                showLocation = !single,
                                 onCreateFolder = {
                                     controller.focus(PaneSide.RIGHT)
                                     ds.creatingFolder = true

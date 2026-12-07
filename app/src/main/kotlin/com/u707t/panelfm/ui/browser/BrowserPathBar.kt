@@ -2,6 +2,7 @@ package com.u707t.panelfm.ui.browser
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,6 +22,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +39,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -51,6 +56,7 @@ import com.u707t.panelfm.core.ui.ClaudeMenuTheme
 import com.u707t.panelfm.core.ui.MtIcon
 import com.u707t.panelfm.core.ui.MtMenuRow
 import com.u707t.panelfm.core.ui.LocalTopBarForeground
+import com.u707t.panelfm.core.ui.LocalTopBarForegroundMuted
 import com.u707t.panelfm.core.ui.MtSpec
 import com.u707t.panelfm.core.ui.MtVectorIcon
 import com.u707t.panelfm.core.ui.currentClaudePalette
@@ -60,11 +66,11 @@ import com.u707t.panelfm.core.vfs.local.LocalVolumes
 /**
  * 顶部路径（对齐 MT 原版观感）。
  *
- * 视觉上只有**一行居中路径 + 一行统计**：没有分段底色、没有分隔符、没有常驻 ▾。
+ * 视觉上只有**一行路径 + 一行统计**：当前目录加重，父路径弱化；短路径居中。
  * 交互收进路径本身：
  *  - 点路径 → 顶部居中的 Claude 风格路径卡片（层级 + 操作）；
  *  - 长按路径 → 复制完整路径（MT「已复制完整路径到剪贴板」）；
- *  - 路径显示真实完整路径（本地 `/storage/emulated/0/…`），中间省略，和 MT 一致。
+ *  - 长路径可横向滑动查看，进入目录或切换窗格时自动显示路径末端，不截断目录名。
  */
 @Composable
 internal fun BrowserPathBar(
@@ -81,35 +87,62 @@ internal fun BrowserPathBar(
     }
     val fullPath = remember(focused.uri, volumes) { pathTextOf(focused.uri, volumes) }
     val shownPath = remember(focused.uri, volumes) { pathDisplayOf(focused.uri, volumes) }
+    val connectionLabel = focused.tab.label.takeIf {
+        focused.uri.scheme != "local" && focused.uri.scheme != "archive" && it.isNotBlank()
+    }
+    val pathScroll = rememberScrollState()
+    val foreground = LocalTopBarForeground.current
+    val muted = LocalTopBarForegroundMuted.current
     var menu by remember { mutableStateOf(false) }
+
+    // 布局得出可滚动宽度后定位到末端；手动滑动不改变 maxValue，不会被拉回。
+    LaunchedEffect(focusSide, focused.uri, pathScroll.maxValue) {
+        pathScroll.scrollTo(pathScroll.maxValue)
+    }
+    val styledPath = remember(shownPath, connectionLabel, foreground, muted) {
+        val nameStart = if (shownPath.endsWith('/')) 0 else shownPath.lastIndexOf('/') + 1
+        buildAnnotatedString {
+            withStyle(SpanStyle(color = muted, fontWeight = FontWeight.Normal)) {
+                connectionLabel?.let { append("$it · ") }
+                append(shownPath.substring(0, nameStart))
+            }
+            withStyle(SpanStyle(color = foreground, fontWeight = FontWeight.SemiBold)) {
+                append(shownPath.substring(nameStart))
+            }
+        }
+    }
 
     fun copyPath() {
         clipboard.setText(AnnotatedString(fullPath))
         controller.showStatus("已复制完整路径到剪贴板")
     }
 
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .mtCombinedClickable(
+                onClick = { menu = true },
+                onLongClick = { copyPath() },
+            )
+            .semantics {
+                role = Role.Button
+                contentDescription = "当前路径 $fullPath，点击打开路径菜单，长按复制路径"
+            },
+        contentAlignment = Alignment.Center,
+    ) {
         Text(
-            shownPath,
+            styledPath,
             style = MaterialTheme.typography.titleMedium.copy(
                 fontSize = MtSpec.TopBarTitleSize,
                 fontWeight = FontWeight.SemiBold,
             ),
-            color = LocalTopBarForeground.current,
+            color = foreground,
             maxLines = 1,
-            overflow = TextOverflow.MiddleEllipsis,
+            softWrap = false,
             textAlign = TextAlign.Center,
             modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
-                .mtCombinedClickable(
-                    onClick = { menu = true },
-                    onLongClick = { copyPath() },
-                )
-                .semantics {
-                    role = Role.Button
-                    contentDescription = "当前路径 $fullPath，点击打开路径菜单"
-                }
+                .horizontalScroll(pathScroll)
                 .padding(horizontal = 4.dp, vertical = 3.dp),
         )
     }
