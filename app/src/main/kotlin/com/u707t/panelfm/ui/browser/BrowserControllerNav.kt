@@ -418,12 +418,14 @@ fun BrowserController.newTab(side: PaneSide) {
     persistTabs(side)
 }
 
-fun BrowserController.switchTab(side: PaneSide, index: Int) {
+fun BrowserController.switchTab(side: PaneSide, index: Int, expectedTabs: List<PaneTab>? = null) {
     val pane = pane(side)
+    if (expectedTabs != null && pane.tabs !== expectedTabs) return
     if (index !in pane.tabs.indices || index == pane.activeTab) return
     // 每个标签是独立的一屏：过滤条件不带过去（否则 A 标签的过滤会把 B 标签的目录裁掉）
     val hadFilter = pane.filtered
     updatePane(side) {
+        if (it.tabs !== pane.tabs) return@updatePane it
         it.copy(activeTab = index, hasNavigated = it.hasNavigated || it.tabs.getOrNull(index)?.uri != it.uri)
             .clearedFilter().withSelectionCleared().withLocatedCleared()
     }
@@ -432,14 +434,15 @@ fun BrowserController.switchTab(side: PaneSide, index: Int) {
     persistTabs(side)
 }
 
-fun BrowserController.closeTab(side: PaneSide, index: Int) {
+fun BrowserController.closeTab(side: PaneSide, index: Int, expectedTabs: List<PaneTab>? = null) {
     val pane = pane(side)
-    if (pane.tabs.size <= 1) return
-    val tabs = pane.tabs.toMutableList().also { it.removeAt(index) }
+    val tabs = tabsAfterClose(pane.tabs, index, expectedTabs ?: pane.tabs)
+    if (tabs === pane.tabs) return
     val newActive = closeTabNewActive(pane.activeTab, index, tabs.size)
     // 与 switchTab 同口径：落到另一个标签 = 另一屏，过滤条件不带过去
     val hadFilter = pane.filtered
     updatePane(side) {
+        if (it.tabs !== pane.tabs) return@updatePane it
         it.copy(tabs = tabs, activeTab = newActive, hasNavigated = it.hasNavigated || tabs[newActive].uri != it.uri)
             .clearedFilter().withSelectionCleared().withLocatedCleared()
     }

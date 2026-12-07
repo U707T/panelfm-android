@@ -648,17 +648,15 @@ class PrefsStore(private val context: Context) {
      * [expectedUri] 非空时只清「仍匹配该 uri」的那条记录：离开（onDispose 异步清理）与
      * 下一次打开（save）之间没有顺序保证，无条件清理可能把刚保存的新记录误删
      * （2026-10-08 重审 §2）。
+     * [expectedAt] 用于启动恢复：连保存时间一起匹配，避免清掉稍后手动打开同一 URI 的记录。
      */
-    suspend fun clearLastOpenedPreview(expectedUri: String? = null) = context.panelDataStore.edit { prefs ->
+    suspend fun clearLastOpenedPreview(expectedUri: String? = null, expectedAt: Long? = null) = context.panelDataStore.edit { prefs ->
         if (expectedUri == null) {
             prefs.remove(Keys.lastOpenedPreview)
             return@edit
         }
         val raw = prefs[Keys.lastOpenedPreview] ?: return@edit
-        val first = raw.indexOf('|')
-        val last = raw.lastIndexOf('|')
-        val uri = if (first > 0 && last > first) raw.substring(first + 1, last) else null
-        if (uri == expectedUri) prefs.remove(Keys.lastOpenedPreview)
+        if (previewRecordMatches(raw, expectedUri, expectedAt)) prefs.remove(Keys.lastOpenedPreview)
     }
 
     suspend fun lastOpenedPreview(): LastOpened? =

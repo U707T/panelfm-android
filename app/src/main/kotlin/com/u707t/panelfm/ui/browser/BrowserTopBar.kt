@@ -132,8 +132,8 @@ internal fun BrowserTopBar(
                     CompositionLocalProvider(LocalContentColor provides foreground) {
                         BrowserTabStrip(
                             pane = focused,
-                            onSwitch = { controller.switchTab(focusSide, it) },
-                            onClose = { controller.closeTab(focusSide, it) },
+                            onSwitch = { controller.switchTab(focusSide, it, expectedTabs = focused.tabs) },
+                            onClose = { controller.closeTab(focusSide, it, expectedTabs = focused.tabs) },
                             onNew = { controller.newTab(focusSide) },
                         )
                     }

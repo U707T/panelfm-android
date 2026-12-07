@@ -155,36 +155,48 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
     var tocOpen by remember(item.uri) { mutableStateOf(false) }
     var style by remember(item.uri) { mutableStateOf(PrefsStore.EpubStyle()) }
     var chapterProgress by remember(item.uri) { mutableFloatStateOf(0f) }
-    var restored by remember(item.uri) { mutableStateOf<PrefsStore.ReadingPosition?>(null) }
     // 用户是否已手动改过排版：设置读回来是异步的，读回前用户改了字号不能被旧值覆盖。
     var userAdjusted by remember(item.uri) { mutableStateOf(false) }
 
-    // 读回排版偏好与上次位置（两件都是持久化的）
+    // 排版偏好独立读取；阅读位置与书籍一起就绪后才显示正文。
     LaunchedEffect(item.uri) {
         runCatching {
             val saved = container.prefs.epubStyle()
             if (!userAdjusted) style = saved
-            restored = container.prefs.readingPosition(item.uri.toString())
         }
     }
 
     LaunchedEffect(item.uri) {
         try {
-            val (vfs, parsed) = withContext(Dispatchers.IO) {
-                val mounted = container.openArchive(item.uri)
-                val host = item.uri
-                fun readText(path: String): String? = readArchiveEntry(mounted, host, path, EPUB_MAX_ENTRY_BYTES)
-                    ?.let { TextEncodings.decode(it).text }
+            val start = loadEpubStart<Pair<ArchiveVfs, EpubBook>>(
+                loadPosition = {
+                    container.prefs.readingPosition(item.uri.toString())?.let {
+                        EpubStartPosition(it.index, it.fraction)
+                    }
+                },
+                chapterCount = { it.second.chapters.size },
+                loadContent = {
+                    withContext(Dispatchers.IO) {
+                        val mounted = container.openArchive(item.uri)
+                        val host = item.uri
+                        fun readText(path: String): String? = readArchiveEntry(mounted, host, path, EPUB_MAX_ENTRY_BYTES)
+                            ?.let { TextEncodings.decode(it).text }
 
-                val containerXml = readText("META-INF/container.xml")
-                    ?: throw IllegalStateException("不是有效的 EPUB（缺少 META-INF/container.xml）")
-                val opfPath = EpubParser.parseContainerXml(containerXml)
-                    ?: throw IllegalStateException("EPUB 结构异常：container.xml 里没有 rootfile")
-                val opfXml = readText(opfPath)
-                    ?: throw IllegalStateException("EPUB 结构异常：读不到 $opfPath")
-                mounted to EpubParser.parseBook(opfPath, opfXml, ::readText)
-            }
+                        val containerXml = readText("META-INF/container.xml")
+                            ?: throw IllegalStateException("不是有效的 EPUB（缺少 META-INF/container.xml）")
+                        val opfPath = EpubParser.parseContainerXml(containerXml)
+                            ?: throw IllegalStateException("EPUB 结构异常：container.xml 里没有 rootfile")
+                        val opfXml = readText(opfPath)
+                            ?: throw IllegalStateException("EPUB 结构异常：读不到 $opfPath")
+                        mounted to EpubParser.parseBook(opfPath, opfXml, ::readText)
+                    }
+                },
+            )
+            val (vfs, parsed) = start.content
+            index = start.position.index
+            chapterProgress = start.position.fraction
             archive = vfs
+            // 最后发布 book：首个 WebView 必须拿到已恢复的章内比例，不能先按 0% 创建。
             book = parsed
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -193,28 +205,10 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
         }
     }
 
-    // 位置恢复：等**书解析完与记忆位置都到齐**后跳一次。
-    //
-    // ⚠️ 两个值来自独立的异步源（book 来自解析压缩包，restored 来自 DataStore），
-    // 到达顺序不确定。旧写法在 book 先到时就把 `restoredOnce` 置位，随后到达的位置被丢弃 ——
-    // 表现为「进度记忆时灵时不灵」。现在只在真的拿到位置并应用后才置位。
-    var restoreApplied by remember(item.uri) { mutableStateOf(false) }
-    LaunchedEffect(book, restored) {
-        val parsed = book ?: return@LaunchedEffect
-        if (restoreApplied) return@LaunchedEffect
-        val position = restored ?: return@LaunchedEffect   // 位置还没到：等下一次发射
-        restoreApplied = true
-        if (position.index in parsed.chapters.indices) {
-            index = position.index
-            chapterProgress = position.fraction
-        }
-    }
-
     // 进度落盘：章变化 / 章内滚动停下时写一次（按 URI 记，一本书一条）。
-    // 恢复完成前不写：否则初始的「第 1 章 0%」会把刚读到的记忆覆盖掉。
-    LaunchedEffect(index, chapterProgress, book, restoreApplied) {
+    // book 只在书籍和记忆位置都就绪后发布，因此不会把加载期间的 0% 写回。
+    LaunchedEffect(index, chapterProgress, book) {
         if (book == null) return@LaunchedEffect
-        if (restored != null && !restoreApplied) return@LaunchedEffect
         delay(800)
         container.prefs.saveReadingPosition(item.uri.toString(), index, chapterProgress)
     }

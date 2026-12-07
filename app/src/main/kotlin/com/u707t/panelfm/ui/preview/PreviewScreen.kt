@@ -360,9 +360,12 @@ private fun ImagePreview(
     onPageChanged: (FileMetadata) -> Unit,
 ) {
     // 当前图片立即开始解码；目录列表在后台补齐，慢网络不挡住第一张。
-    var siblings by remember(item.uri) { mutableStateOf(listOf(item)) }
+    var siblings by remember(item.uri) { mutableStateOf(ImagePreviewSnapshot(listOf(item))) }
+    // pageCount 不能直接读取 siblings：快照通知可能先让 Pager 看到新数量，
+    // 而 key/内容仍捕获上一轮的单图列表（Index: 1, Size: 1）。三者统一捕获本轮快照。
+    val pages = siblings
     var initialImageReady by remember(item.uri) { mutableStateOf(false) }
-    val pagerState = androidx.compose.foundation.pager.rememberPagerState(pageCount = { siblings.size })
+    val pagerState = androidx.compose.foundation.pager.rememberPagerState(pageCount = { pages.size })
     var zoomed by remember(item.uri) { mutableStateOf(false) }
 
     LaunchedEffect(item.uri, initialImageReady) {
@@ -385,14 +388,13 @@ private fun ImagePreview(
             emptyList()
         }
         val effective = if (list.any { it.uri == item.uri }) list else listOf(item)
-        siblings = effective
+        siblings = ImagePreviewSnapshot(effective)
         // 同一帧把初始文件定位到新列表里的下标，避免先显示目录第一张再跳回。
         pagerState.requestScrollToPage(effective.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0))
     }
 
-    val list = siblings
-    LaunchedEffect(pagerState.currentPage, list) {
-        list.getOrNull(pagerState.currentPage)?.let(onPageChanged)
+    LaunchedEffect(pagerState.currentPage, pages) {
+        pages.itemAt(pagerState.currentPage)?.let(onPageChanged)
     }
 
     Box(Modifier.fillMaxSize().clipToBounds().background(androidx.compose.ui.graphics.Color.Black)) {
@@ -400,21 +402,22 @@ private fun ImagePreview(
             state = pagerState,
             // 放大状态下禁止翻页（让双指平移 / 拖动查看细节优先）
             userScrollEnabled = !zoomed,
-            key = { list[it].uri.toString() },
+            key = { pages.keyAt(it) },
             modifier = Modifier.fillMaxSize(),
         ) { page ->
+            val pageItem = pages.itemAt(page) ?: return@HorizontalPager
             ImagePage(
                 container = container,
-                item = list[page],
+                item = pageItem,
                 active = page == pagerState.currentPage,
                 onZoomed = { zoomed = it },
-                onReady = { if (list[page].uri == item.uri) initialImageReady = true },
+                onReady = { if (pageItem.uri == item.uri) initialImageReady = true },
             )
         }
         // 页码 + 文件名（MT 观感：底部小字）
-        if (list.size > 1) {
+        if (pages.size > 1) {
             Text(
-                "${pagerState.currentPage + 1} / ${list.size} · ${list.getOrNull(pagerState.currentPage)?.name.orEmpty()}",
+                "${pagerState.currentPage + 1} / ${pages.size} · ${pages.itemAt(pagerState.currentPage)?.name.orEmpty()}",
                 style = MaterialTheme.typography.labelSmall,
                 color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f),
                 maxLines = 1,

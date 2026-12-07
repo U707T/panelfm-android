@@ -58,6 +58,8 @@ import com.u707t.panelfm.ui.connections.LanScanScreen
 import com.u707t.panelfm.ui.connections.connectionTypeForScanPort
 import com.u707t.panelfm.ui.home.HomeScreen
 import com.u707t.panelfm.ui.preview.PreviewScreen
+import com.u707t.panelfm.ui.preview.PreviewResumeAttempt
+import com.u707t.panelfm.ui.preview.previewCrashedSince
 import com.u707t.panelfm.ui.settings.SettingsScreen
 import com.u707t.panelfm.ui.tasks.TasksScreen
 import com.u707t.panelfm.ui.tools.TextDiffScreen
@@ -127,6 +129,7 @@ sealed interface Screen {
 fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
     val context = LocalContext.current
     var stack by remember { mutableStateOf(listOf<Screen>(Screen.Browser)) }
+    val resumeAttempt = remember { PreviewResumeAttempt(stack) }
     val push: (Screen) -> Unit = { stack = stack + it }
     val pop: () -> Unit = { if (stack.size > 1) stack = stack.dropLast(1) }
 
@@ -453,7 +456,7 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
      * 恢复「上次打开着的文件」。
      *
      * 场景：看视频时被系统杀掉 / 直接退出 App —— 重新打开应当回到那个文件。
-     * 判定：记录还在（用户没主动从预览返回）+ 24 小时内 + 文件仍可访问。
+     * 判定：记录还在（用户没主动从预览返回）+ 24 小时内 + 此后未崩溃 + 文件仍可访问。
      */
     var resumeChecked by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
@@ -465,16 +468,34 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
         if (suppressAutoResume || container.incoming.state.value !is IncomingState.Idle) {
             return@LaunchedEffect
         }
+        fun canResume() = resumeAttempt.isCurrent(
+            stack,
+            hasExplicitRequest = container.incoming.state.value !is IncomingState.Idle ||
+                container.pendingOpenTasks.value || container.browser.state.value.let {
+                    it.left.hasNavigated || it.right.hasNavigated
+                },
+        )
+        if (!canResume()) return@LaunchedEffect
         val last = runCatching { container.prefs.lastOpenedPreview() }.getOrNull() ?: return@LaunchedEffect
         if (System.currentTimeMillis() - last.at > 24L * 3600 * 1000) return@LaunchedEffect
-        val target = runCatching { VfsUri.parse(last.uri) }.getOrNull() ?: return@LaunchedEffect
+        val crashed = kotlinx.coroutines.withContext(container.dispatchers.io) {
+            previewCrashedSince(last.at, com.u707t.panelfm.core.common.CrashLog.list())
+        }
+        if (!canResume()) return@LaunchedEffect
+        if (crashed) {
+            // 兼容旧版本已留下的 uncaught 日志；不依赖升级之后才会写入的新标记。
+            // 只清这次读取的预览记录，保留崩溃日志和正常被系统回收后的恢复行为。
+            runCatching { container.prefs.clearLastOpenedPreview(last.uri, expectedAt = last.at) }
+            return@LaunchedEffect
+        }
+        val target = runCatching { VfsUri.parseStored(last.uri) }.getOrNull() ?: return@LaunchedEffect
         val reachable = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
                 val vfs = container.resolveSession(target) ?: return@runCatching false
                 !vfs.stat(target).isDirectory
             }.getOrDefault(false)
         }
-        if (!reachable) return@LaunchedEffect
+        if (!reachable || !canResume()) return@LaunchedEffect
         val mode = runCatching { com.u707t.panelfm.ui.preview.PreviewMode.valueOf(last.mode) }
             .getOrDefault(com.u707t.panelfm.ui.preview.PreviewMode.AUTO)
         push(Screen.Preview(com.u707t.panelfm.ui.preview.PreviewRequest(target, mode)))
