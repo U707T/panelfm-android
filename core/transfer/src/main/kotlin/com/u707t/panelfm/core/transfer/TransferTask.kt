@@ -24,6 +24,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -171,7 +172,9 @@ class TransferTask internal constructor(
             // Closing the active reader interrupts a stalled socket/read; the resulting exception is
             // converted back to PauseSignal after transferFile performs its normal cleanup.
             closeActiveReaderAsync()
-            _state.value = TaskState.Paused
+            _state.update { current ->
+                if (current is TaskState.Running || current == TaskState.Queued) TaskState.Paused else current
+            }
         }
     }
 
@@ -192,8 +195,9 @@ class TransferTask internal constructor(
         closeActiveReaderAsync()
         // 立即反馈「正在取消操作…」（MT 同款文案）：真正的停止发生在传输循环的下一个
         // checkpoint，路径长时（服务端快路径 / 大目录收尾）可能还要一小会儿。
-        val s = _state.value
-        if (!s.isFinished && s !is TaskState.Cancelling) _state.value = TaskState.Cancelling
+        _state.update { current ->
+            if (!current.isFinished && current !is TaskState.Cancelling) TaskState.Cancelling else current
+        }
         conflictWaiter?.cancel()
         // 已经因暂停让出槽位的任务没有 run() 在跑 —— 不会有人把它收尾成 Cancelled，
         // 这里直接落终态。半成品 .part / 断点记录保持不动（与运行中取消同口径）。
@@ -1039,17 +1043,19 @@ class TransferTask internal constructor(
         val resumable = dstVfs.capabilities.resumable != Resumability.NONE
         var startOffset = 0L
         var staging = if (resumable) com.u707t.panelfm.core.vfs.newResumePart(target) else null
-        if (resumable && item.size > 0) {
+        if (resumable) {
             val entry = resumeStore.findFor(item.source, target)
-            if (entry != null && entry.total == item.size && entry.offset in 1..item.size &&
-                validator != null && entry.validator == validator &&
+            if (entry != null &&
                 com.u707t.panelfm.core.vfs.isOwnedResumePart(target, entry.tempUri)
             ) {
                 val part = checkNotNull(entry.tempUri)
                 val partMeta = existingOrNull(dstVfs, part)
-                if (partMeta != null && !partMeta.isDirectory && !partMeta.isSymlink && partMeta.size >= entry.offset) {
+                if (partMeta != null && !partMeta.isDirectory && !partMeta.isSymlink) {
                     staging = part
-                    startOffset = entry.offset
+                    // A changed/unknown source restarts in its own file instead of abandoning another UUID.
+                    if (item.size > 0 && entry.total == item.size && entry.offset in 1..item.size &&
+                        validator != null && entry.validator == validator && partMeta.size >= entry.offset
+                    ) startOffset = entry.offset
                 }
             }
         }

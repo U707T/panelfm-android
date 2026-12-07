@@ -2,11 +2,27 @@ package com.u707t.panelfm.core.transfer
 
 import com.u707t.panelfm.core.model.*
 import com.u707t.panelfm.core.vfs.*
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Test
 
 class AuditRecoveryTest {
+    @Test fun cancellingAndWorkerCompletionCannotLeaveCancellingState() = runBlocking {
+        repeat(100) {
+            val src = FakeVfs().file("/a", 10)
+            val dst = FakeVfs().dir("/dest")
+            val gate = CompletableDeferred<Unit>()
+            src.readGate = gate
+            val job = task(TransferRequest(listOf(uri("src", "/a")), uri("dst", "/dest"),
+                TransferOp.COPY, ConflictPolicy.OVERWRITE), src, dst)
+            val worker = launch(Dispatchers.Default) { job.run() }
+            withTimeout(3000) { while (src.readsStarted.get() == 0) yield() }
+            job.cancel()
+            gate.complete(Unit)
+            withTimeout(3000) { worker.join() }
+            assertEquals(TaskState.Cancelled, job.state.value)
+        }
+    }
     private fun uri(authority: String, path: String) = VfsUri.of("fake", authority, path)
     private fun task(request: TransferRequest, src: VirtualFileSystem, dst: VirtualFileSystem, store: ResumeStore = InMemoryResumeStore()): TransferTask {
         val locator = FakeLocator(mapOf("src" to src, "dst" to dst))

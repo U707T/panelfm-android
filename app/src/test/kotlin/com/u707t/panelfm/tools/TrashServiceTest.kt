@@ -23,6 +23,18 @@ import java.io.File
  * 还原重名不覆盖（(1) 后缀）/ 彻底删除。
  */
 class TrashServiceTest {
+    @Test fun failedRestoreKeepsRecoverablePayloadAndIndex() = runTest {
+        val svc = newService()
+        val src = sourceFile(content = "only copy")
+        assertEquals(1, svc.moveToTrash(listOf(localUri(src))))
+        val entry = svc.list().single()
+        val parent = src.parentFile!!
+        assertTrue(parent.delete())
+        parent.writeText("parent path is now a file")
+        assertFalse(svc.restore(entry))
+        assertEquals("only copy", File(dirs.trashDir, entry.trashName).readText())
+        assertEquals(entry.id, svc.list().single().id)
+    }
     @Test fun purgeDirectoryPreservesExternalSymlinkTarget() = runTest {
         val svc = newService()
         val external = tmp.newFolder("external")

@@ -379,17 +379,16 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
             located.forEachIndexed { index, (vfs, entry) ->
                 report.report(index.toLong(), total.toLong() * 2, "准备中 ${index + 1}/$total（${entry.source.name}）")
                 val temp = temps[index]
-                val ok = withContext(container.dispatchers.vfs) {
+                withContext(NonCancellable + container.dispatchers.vfs) {
                     try {
                         vfs.stat(temp)
                         throw VfsException.Conflict(temp)
                     } catch (_: VfsException.NotFound) { }
-                    vfs.rename(entry.source.uri, temp)
+                    if (!vfs.rename(entry.source.uri, temp)) {
+                        throw VfsException.ProtocolError("「${entry.source.name}」无法改名（可能已被移动 / 无权限）")
+                    }
+                    parked[temp.toString()] = ParkedTemp(vfs, temp, entry.source.uri)
                 }
-                if (!ok) {
-                    throw VfsException.ProtocolError("「${entry.source.name}」无法改名（可能已被移动 / 无权限）")
-                }
-                parked[temp.toString()] = ParkedTemp(vfs, temp, entry.source.uri)
             }
             // 3) 临时名 → 目标名
             var ok = 0
