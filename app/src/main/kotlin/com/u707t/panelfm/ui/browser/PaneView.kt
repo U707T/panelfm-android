@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,6 +37,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -67,11 +69,13 @@ import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -93,7 +97,7 @@ import com.u707t.panelfm.core.vfs.FileMetadata
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-/** 行高（MT 实测 48dp：图标 32 + 上下 padding 8×2） */
+/** 保留紧凑行的最小高度，大字号时允许按内容增高。 */
 private val ROW_HEIGHT = MtSpec.RowHeight
 
 // ---------------------------------------------------------------------------
@@ -104,17 +108,14 @@ private val ROW_HEIGHT = MtSpec.RowHeight
 
 /**
  * 单个窗格（对齐 MT 管理器 `0x7f0c0033`）：
- *  - 列表首行 `..`；行高固定 48dp、行间 **1px** 分割线（MT `dividerHeight=1px`）
+ *  - 双列同时显示两侧位置；列表首行使用上箭头 +「上一级」，行间保留 1px 分割线
  *  - **左右滑动 ≥24dp 且 |dx| > 2|dy| = 进入多选并选中该行**（MT `0x7f1106f3`，实机对照为**离散**一次一行）；
  *    再滑动另一行 = 两项之间的闭区间选中（MT `0x7f11062f` 语义，见 `MtSelection.swipe`）
  *  - **长按 400ms = 直接弹该项二级菜单**：不改选择、不进多选（MT 实机行为；v1.9.0 已推翻旧模型）
  *  - 单击 = 打开（目录）/ 预览（文件）；多选状态下单击 = 切换选中
  *  - 手势挂在**列表**上（一个指针节点）；行回收不影响进行中的手势 —— 见 [ListGestures]
- *  - **每窗格两枚浮动钮**（复刻 MT A.2 + 2026-10-08 改版）：
- *    📋 粘贴（bottom|end 12dp，MT 规格 50dp / 图标 20dp / 底色 `#FFFF0000`）；
- *    ✕ 退出多选（bottom|end 74dp，多选态才出现）—— 已改为 **40dp 中性悬浮钮**
- *    （浅色白底深灰叉 / 深色深灰底浅灰叉 + 弹簧入场，不再用高饱和红圆）
- *  - **加载遮罩**：`#66222222` + 转圈 + 「取消」+ 10sp 百分比（MT `09020D/09020E`）
+ *  - **每窗格浮动钮**：50dp 主题色粘贴、48dp 中性色退出多选；仅退出多选时贴近底部
+ *  - **加载遮罩**：轻遮罩 + 主题卡片 + 转圈 / 百分比 +「取消加载」
  *  - 任何触摸都会先把本窗格设为活动窗口（同一时间只有一个窗口激活）
  */
 @Composable
@@ -126,6 +127,8 @@ fun PaneView(
     highlight: Boolean,
     controller: BrowserController,
     modifier: Modifier = Modifier,
+    showLocation: Boolean = true,
+    onCreateFolder: () -> Unit,
     onRowAction: (FileMetadata) -> Unit,
 ) {
     val listState = rememberLazyListState()
@@ -135,7 +138,7 @@ fun PaneView(
     val canGoUp = pane.uri.parent != null || pane.uri.scheme == "archive"
     val settings by container.settings.collectAsState()
     // 缩略图策略 / 副标题档位在这里算一次，下传给每一行（行内不再订阅 settings）
-    // 列表不显示大小（v2.4.2）：体积只在「属性」里看，行内不再触发任何目录递归统计
+    // 文件显示大小；目录体积只在「属性」里统计，列表不触发递归 IO。
     val thumbPolicy = remember(
         settings.thumbnailsOnMobile,
         settings.thumbnailMaxBytes,
@@ -230,6 +233,7 @@ fun PaneView(
 
     /** 单击：多选态 = 切换选中（开启「点击连选」= 区间选择）；否则 = 打开 / 预览 */
     fun handleRowTap(item: FileMetadata) {
+        if (pane.loading) return
         // 用户已经动手 = 定位提示完成使命（不必等定时器淡出）
         controller.clearLocated(side)
         if (pane.hasSelection) {
@@ -248,6 +252,7 @@ fun PaneView(
      * 菜单里的「复制 / 移动 / 删除」等按该项处理；对选择集的操作在底栏 / 顶栏。
      */
     fun handleRowLongPress(item: FileMetadata) {
+        if (pane.loading) return
         controller.clearLocated(side)
         controller.focus(side)
         onRowAction(item)
@@ -356,31 +361,53 @@ fun PaneView(
                 }
             },
     ) {
+        PaneHeader(
+            side = side,
+            pane = pane,
+            focused = focused,
+            highlight = highlight,
+            showLocation = showLocation,
+            onFocus = { controller.focus(side) },
+            onClearFilter = {
+                controller.focus(side)
+                controller.setSearch(side, "")
+                controller.setFilter(side, null)
+            },
+        )
         // ---- 列表
         Box(Modifier.weight(1f)) {
             when {
                 // 首次加载（无任何内容）：底层留空，由遮罩层（转圈 + 取消 + 百分比）覆盖
                 pane.loading && pane.items.isEmpty() -> Unit
-                pane.error != null -> ErrorState(
-                    message = pane.error,
-                    actionLabel = "重试",
-                    onAction = { controller.refresh(side) },
-                )
-                // ⚠️ 「过滤后为空」必须排在 canGoUp 之前判断：子目录里过滤不到东西时，
-                // canGoUp 恒为真 → 旧逻辑只画一行 `..`，用户完全不知道是过滤把内容挡住了。
-                pane.items.isEmpty() && pane.filtered -> EmptyState(
-                    title = "没有匹配的项",
-                    subtitle = "当前目录里有内容，但都被搜索 / 类型过滤挡住了",
-                    actionLabel = "清除过滤",
-                    onAction = {
-                        controller.setSearch(side, "")
-                        controller.setFilter(side, null)
-                    },
-                )
-                pane.items.isEmpty() && !canGoUp -> EmptyState(
-                    "空目录",
-                    "底部 ＋ 新建，或从对面窗格复制进来",
-                )
+                pane.error != null || pane.items.isEmpty() -> Column(Modifier.fillMaxSize()) {
+                    // 空目录、过滤无结果、加载失败均保留返回上级的出口。
+                    if (canGoUp) {
+                        ParentRow(enabled = !pane.loading, onClick = { controller.up(side) })
+                        DividerPx()
+                    }
+                    Box(Modifier.weight(1f)) {
+                        when {
+                            pane.error != null -> ErrorState(
+                                message = pane.error,
+                                actionLabel = "重试",
+                                onAction = { controller.refresh(side) },
+                            )
+                            pane.filtered -> EmptyState(
+                                title = "没有匹配项",
+                                actionLabel = "清除过滤",
+                                onAction = {
+                                    controller.setSearch(side, "")
+                                    controller.setFilter(side, null)
+                                },
+                            )
+                            else -> EmptyState(
+                                title = "空文件夹",
+                                actionLabel = if (pane.uri.scheme != "archive") "新建文件夹" else null,
+                                onAction = onCreateFolder,
+                            )
+                        }
+                    }
+                }
                 else -> LazyColumn(
                     state = listState,
                     // 加载中禁止滚动（MT 的遮罩会吞掉全部触摸；这里用开关保证「确定性」，
@@ -398,6 +425,7 @@ fun PaneView(
                     if (canGoUp) {
                         item(key = "__parent__") {
                             ParentRow(
+                                enabled = !pane.loading,
                                 onClick = {
                                     // 返回上级前同样先存位置（这样「再进回这个子目录」也停在原地）
                                     saveScrollNow(loadedKey)
@@ -423,6 +451,8 @@ fun PaneView(
                             listDisplayMode = settings.listDisplayMode,
                             item = item,
                             selected = pane.selection.contains(item.uri.toString()),
+                            selecting = pane.hasSelection,
+                            enabled = !pane.loading,
                             // 定位高亮只在**非多选**时显示：一旦进入多选，行底色必须只表达「选中」
                             // （两种状态同屏会让人分不清哪一行会被批量动作命中）
                             located = pane.locatedUri == item.uri.toString() && !pane.hasSelection,
@@ -439,19 +469,19 @@ fun PaneView(
 
             // ---- 快速滚动条（长目录）：只在滚动 / 拖动时淡入，静止 900ms 后淡出。
             //      放在列表之上、FAB 之下；窄条 10dp 只在滑块可见时接管触摸，纯点击不跳转。
-            FastScroller(
-                listState = listState,
-                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 1.dp),
-            )
+            if (!pane.loading && pane.error == null && pane.items.isNotEmpty()) {
+                FastScroller(
+                    listState = listState,
+                    modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 1.dp),
+                )
+            }
 
-            // ---- 每窗格 FAB（复刻 MT 0x7f0c0033 的 090166/09016A，附录 A.2）：
-            //   剪贴板（粘贴，bottom|end 12dp，MT 规格 50dp 红色）；
-            //   退出多选（✕，bottom|end 74dp；见 [ExitSelectionButton] —— 2026-10-08 改版，
-            //   由 MT 复刻的 50dp 纯红 FAB 改为 40dp 中性悬浮钮）
+            // 粘贴与退出多选按需堆叠，退出按钮单独出现时不在底部留下空位。
             if (clipboardReady) {
                 MtFab(
                     icon = MtIcon.PASTE,
                     contentDescription = "粘贴到当前目录",
+                    enabled = !pane.loading && pane.error == null,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = MtSpec.FabMargin, bottom = MtSpec.FabMargin),
@@ -462,12 +492,13 @@ fun PaneView(
                 onClick = { controller.clearSelection(side) },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = MtSpec.FabMargin, bottom = MtSpec.FabStackStep),
+                    .padding(
+                        end = MtSpec.FabMargin,
+                        bottom = if (clipboardReady) MtSpec.FabStackStep else MtSpec.FabMargin,
+                    ),
             )
 
-            // ---- MT 加载遮罩（复刻 0x7f0c0033 的 09020D/09020E）：
-            //   #66222222 半透明黑 + 转圈 + 「取消」按钮 + 10sp 百分比文字；
-            //   本地小目录瞬间加载完 → 延迟 160ms 再显示，避免每次进目录都闪一下。
+            // 本地小目录瞬间加载完：延迟 160ms 再显示卡片，避免每次进目录都闪一下。
             var overlayVisible by remember { mutableStateOf(false) }
             LaunchedEffect(pane.loading) {
                 if (pane.loading) {
@@ -481,38 +512,47 @@ fun PaneView(
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .background(Color(0x66222222))
+                        .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.18f))
                         // MT 的遮罩是 clickable + focusable：吞掉**全部**触摸（点击与滚动），
                         // 避免加载中误操作下层列表 / 误触 FAB（已被子组件消费的事件不动，保证「取消」可点）
                         .pointerInput(Unit) {
                             awaitEachGesture {
-                                while (true) {
+                                do {
                                     val event = awaitPointerEvent()
                                     event.changes.forEach { if (!it.isConsumed) it.consume() }
-                                }
+                                } while (event.changes.any { it.pressed })
                             }
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(42.dp),
-                                strokeWidth = 3.dp,
-                                color = Color.White.copy(alpha = 0.9f),
-                            )
-                            Text(
-                                pane.loadProgress?.let { "${(it * 100).toInt()}%" } ?: "",
-                                // MT：百分比文字 10sp（090214）
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = Color.White.copy(alpha = 0.9f),
-                            )
-                        }
-                        TextButton(
-                            onClick = { controller.cancelLoad(side) },
-                            modifier = Modifier.padding(top = 10.dp),
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 3.dp,
+                    ) {
+                        Column(
+                            Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            Text("取消", color = Color.White.copy(alpha = 0.9f))
+                            Box(contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(42.dp),
+                                    strokeWidth = 3.dp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    pane.loadProgress?.let { "${(it * 100).toInt()}%" } ?: "",
+                                    // MT：百分比文字 10sp（090214）
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                            TextButton(
+                                onClick = { controller.cancelLoad(side) },
+                                modifier = Modifier.padding(top = 10.dp),
+                            ) {
+                                Text("取消加载")
+                            }
                         }
                     }
                 }
@@ -524,10 +564,10 @@ fun PaneView(
 /**
  * 退出多选的轻量悬浮钮（2026-10-08 用户反馈改版，替代 MT 复刻的 50dp 纯红 FAB）：
  *
- *  - 视觉：40dp 中性圆钮 —— 浅色主题白底 + 深灰叉，深色主题 #303030 底 + 浅灰叉；
+ *  - 视觉：48dp 中性圆钮，底色与图标跟随主题；
  *    叉自绘 Canvas（圆头细线），比 Material 实心字形更轻，3dp 阴影保持悬浮感；
  *  - 动效：进入多选时弹簧缩放 + 淡入，退出时快速缩小淡出（出现/消失都不「跳」）；
- *  - 位置沿用原 FAB 锚点（bottom|end 74dp，与粘贴 FAB 间隙 12dp），触控目标 40dp。
+ *  - 有粘贴按钮时位于它上方；没有时直接贴底，触控目标 48dp。
  */
 @Composable
 private fun ExitSelectionButton(
@@ -535,9 +575,8 @@ private fun ExitSelectionButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val dark = LocalPanelDarkTheme.current
-    val container = if (dark) Color(0xFF303030) else Color.White
-    val cross = if (dark) Color(0xFFE0E0E0) else Color(0xFF3C3C3C)
+    val container = MaterialTheme.colorScheme.surface
+    val cross = MaterialTheme.colorScheme.onSurfaceVariant
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(tween(durationMillis = 140)) + scaleIn(
@@ -552,7 +591,7 @@ private fun ExitSelectionButton(
     ) {
         Box(
             Modifier
-                .size(40.dp)
+                .size(48.dp)
                 .shadow(elevation = 3.dp, shape = CircleShape)
                 .clip(CircleShape)
                 .background(container)
@@ -586,30 +625,26 @@ private fun ExitSelectionButton(
     }
 }
 
-/** `..` 返回上级（列表首行；与普通行同样式：32dp 图标 + 8dp 内边距） */
+/** 返回上级：使用方向图标，避免与普通文件夹混淆。 */
 @Composable
-private fun ParentRow(onClick: () -> Unit) {
+private fun ParentRow(enabled: Boolean = true, onClick: () -> Unit) {
     val tapAction = onClick
     Row(
         Modifier
             .fillMaxWidth()
             .height(ROW_HEIGHT)
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .clearAndSetSemantics {
                 contentDescription = "返回上级目录"
                 role = Role.Button
-                onClick(label = "返回上级") { tapAction(); true }
+                if (enabled) onClick(label = "返回上级") { tapAction(); true } else disabled()
             }
             .padding(horizontal = MtSpec.RowPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        FileIcon(
-            name = "",
-            isDirectory = true,
-            size = MtSpec.RowIcon,
-        )
+        MtVectorIcon(MtIcon.UP, size = MtSpec.RowIcon, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(
-            "..",
+            "上一级",
             style = MaterialTheme.typography.bodyMedium.copy(fontSize = MtSpec.RowNameSize, lineHeight = 17.sp),
             // 主题感知：深色主题下用 onSurface（旧实现写死近黑色 → 深色下不可读）
             color = MaterialTheme.colorScheme.onSurface,
@@ -628,6 +663,8 @@ private fun MtFileRow(
     listDisplayMode: Int,
     item: FileMetadata,
     selected: Boolean,
+    selecting: Boolean,
+    enabled: Boolean,
     /** 「定位到文件」的临时高亮（不是选中）：淡色底 + 左缘强调条，没有勾选、不进多选 */
     located: Boolean,
     /** 滑动选中的行动效：非 null = 这一行刚被滑动选中（值 = 目标横向位移 px），随后弹回 0 */
@@ -655,13 +692,14 @@ private fun MtFileRow(
         animationSpec = tween(durationMillis = if (located) 110 else 280),
         label = "row-located",
     )
-    val locatedTint = if (dark) MtSpec.RowLocatedDark else MtSpec.RowLocatedLight
-    val locatedBar = if (dark) MtSpec.AccentDark else MtSpec.AccentLight
+    val accent = MaterialTheme.colorScheme.primary
+    val locatedTint = accent.copy(alpha = if (dark) 0.1f else 0.06f)
+    val locatedBar = accent
 
     Row(
         Modifier
             .fillMaxWidth()
-            .height(ROW_HEIGHT)
+            .heightIn(min = ROW_HEIGHT)
             // ------------------------------------------------------------------
             // 滑动选中的行动效：整行朝滑动方向轻推一点再弹回，并轻微缩一点（最多 2%）。
             // 放在 graphicsLayer 里读动画值 —— 只重绘这一层，不触发重组、不影响其它行。
@@ -672,10 +710,10 @@ private fun MtFileRow(
                 scaleX = f
                 scaleY = f
             }
-            // 选中态：MT 用强调蓝的浅色底（浅色主题 #1976d2 @ 14%）—— 保持瞬时切换
+            // 选中态使用当前主题强调色，并保持瞬时反馈。
             .background(
                 if (selected) {
-                    if (dark) MtSpec.RowSelectedDark else MtSpec.RowSelectedLight
+                    accent.copy(alpha = if (dark) 0.2f else 0.12f)
                 } else Color.Transparent
             )
             // 定位态：同色系但更淡的一层 + 左缘 3dp 强调条（只是指路，不是「已选」）。
@@ -703,10 +741,15 @@ private fun MtFileRow(
                     if (t.isNotBlank()) append("，修改于 $t")
                 }
                 if (selected) stateDescription = "已选中" else if (located) stateDescription = "已定位"
-                onClick(label = "打开") { onTap(); true }
-                onLongClick(label = "操作菜单") { onLongPress(); true }
+                this.selected = selected
+                if (enabled) {
+                    onClick(label = if (selecting) { if (selected) "取消选择" else "选择" } else "打开") {
+                        onTap(); true
+                    }
+                    onLongClick(label = "操作菜单") { onLongPress(); true }
+                } else disabled()
             }
-            .padding(horizontal = MtSpec.RowPadding),
+            .padding(horizontal = MtSpec.RowPadding, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (thumb != null) {
@@ -749,6 +792,7 @@ private fun MtFileRow(
                 style = MaterialTheme.typography.labelSmall.copy(fontSize = MtSpec.RowSubSize, lineHeight = 13.sp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         if (selected) {

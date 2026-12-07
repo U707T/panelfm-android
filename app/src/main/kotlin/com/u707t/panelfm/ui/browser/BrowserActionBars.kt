@@ -1,7 +1,7 @@
 package com.u707t.panelfm.ui.browser
 
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -10,17 +10,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.onClick
-import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.u707t.panelfm.core.ui.MtActionButton
 import com.u707t.panelfm.core.ui.MtIcon
+import com.u707t.panelfm.core.ui.mtCombinedClickable
 import com.u707t.panelfm.core.vfs.FileMetadata
 
 // ================================================================================================
@@ -62,10 +58,13 @@ internal fun TopActionItems(
         )
     }.orEmpty()
 
-    // MT 0x7f0c0034：前三项 = 复制 / 移动 / 删除（图标 22dp + 文字 14sp + 左右 padding 15dp）
+    // 前三项固定为复制 / 移动 / 删除，复制、移动箭头始终指向目标窗格。
     MtActionButton(MtIcon.COPY, crossPaneLabel("复制", focusSide)) { controller.copyToOther(focusSide) }
     MtActionButton(MtIcon.CUT, crossPaneLabel("移动", focusSide)) { controller.moveToOther(focusSide) }
-    MtActionButton(MtIcon.DELETE, "删除", enabled = picked.isNotEmpty()) {
+    MtActionButton(
+        MtIcon.DELETE, "删除", enabled = picked.isNotEmpty(),
+        tint = MaterialTheme.colorScheme.error,
+    ) {
         // 压缩包内与列表删除走同一个确认框（BrowserDialogHost 里按 scheme 分支）：
         // 档案内删除是整包重写、不进回收站，不能一键直达。
         if (picked.isNotEmpty()) onDelete(picked)
@@ -119,32 +118,12 @@ internal fun TopActionItems(
 /** 底栏文字按钮（多选工具栏用） */
 @Composable
 internal fun BottomTextCommand(label: String, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
-    val tapAction = onClick
-    val longAction = onLongClick
-    // v2.0.14：长按触发补震动（MT 的长按反馈）；长按超时由根部 ViewConfiguration 统一为 400ms
-    val haptic = LocalHapticFeedback.current
     Box(
         Modifier
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(8.dp))
-            .then(
-                if (longAction != null) {
-                    Modifier
-                        .pointerInput(Unit) {
-                            detectTapGestures(
-                                onLongPress = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    longAction()
-                                },
-                                onTap = { tapAction() },
-                            )
-                        }
-                        .semantics {
-                            role = Role.Button
-                            onClick { tapAction(); true }
-                            onLongClick { longAction(); true }
-                        }
-                } else Modifier.clickableNoRipple(onClick = tapAction),
-            )
+            .mtCombinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .semantics { role = Role.Button }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {

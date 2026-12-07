@@ -54,6 +54,8 @@ fun TextInputDialog(
      * （提示写着「留空清除」，实际点了确定没有任何反应）。
      */
     allowEmpty: Boolean = false,
+    initialSelectionEnd: Int = initial.length,
+    confirmLabel: String = "确定",
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -61,20 +63,21 @@ fun TextInputDialog(
     // 旧实现是裸输入框：每个对话框都要再点一下才能打字、打完还得移手指去点「确定」——
     // 而重命名 / 新建 / 跳转恰恰是文件管理器最高频的操作。
     val focusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
-    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
-    // 打开即全选（重命名时直接输入就能覆盖原名，不用先删）
-    var field by remember {
+    val keyboard = LocalSoftwareKeyboardController.current
+    // 重命名可只选主名；路径、过滤等输入仍默认全选。
+    var field by remember(initial, initialSelectionEnd) {
         mutableStateOf(
-            androidx.compose.ui.text.input.TextFieldValue(
+            TextFieldValue(
                 text = initial,
-                selection = androidx.compose.ui.text.TextRange(0, initial.length),
+                selection = TextRange(0, initialSelectionEnd.coerceIn(0, initial.length)),
             )
         )
     }
     val text = field.text
     val submit = {
         if (allowEmpty || text.isNotBlank()) {
-            onConfirm(if (allowEmpty) text.trim() else text.trim())
+            keyboard?.hide()
+            onConfirm(text.trim())
             onDismiss()
         }
     }
@@ -91,7 +94,7 @@ fun TextInputDialog(
                 Text(title, modifier = Modifier.weight(1f))
                 if (history.isNotEmpty()) {
                     HistoryButton(history) {
-                        field = androidx.compose.ui.text.input.TextFieldValue(it)
+                        field = TextFieldValue(it, selection = TextRange(it.length))
                     }
                 }
             }
@@ -124,7 +127,7 @@ fun TextInputDialog(
             }
         },
         confirmButton = {
-            TextButton(enabled = allowEmpty || text.isNotBlank(), onClick = submit) { Text("确定") }
+            TextButton(enabled = allowEmpty || text.isNotBlank(), onClick = submit) { Text(confirmLabel) }
         },
         dismissButton = {
             Row {

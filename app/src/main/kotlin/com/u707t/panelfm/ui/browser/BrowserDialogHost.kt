@@ -588,6 +588,8 @@ internal fun BrowserDialogHost(
             TextInputDialog(
                 title = "重命名",
                 initial = item.name,
+                initialSelectionEnd = renameSelectionEnd(item.name, item.isDirectory),
+                confirmLabel = "重命名",
                 onConfirm = { newName -> controller.rename(item.uri, newName, focusSide) },
                 onDismiss = { renaming = null },
             )
@@ -718,6 +720,7 @@ internal fun BrowserDialogHost(
             TextInputDialog(
                 title = "新建文件夹",
                 label = "文件夹名称",
+                confirmLabel = "创建",
                 onConfirm = { name -> controller.createFolder(focusSide, name) },
                 onDismiss = { creatingFolder = false },
             )
@@ -726,6 +729,7 @@ internal fun BrowserDialogHost(
             TextInputDialog(
                 title = "新建文件",
                 label = "文件名",
+                confirmLabel = "创建",
                 onConfirm = { name -> controller.createFile(focusSide, name) },
                 onDismiss = { creatingFile = false },
             )

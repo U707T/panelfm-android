@@ -17,15 +17,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -50,10 +48,10 @@ import androidx.compose.ui.unit.sp
  * MT 复刻专用控件集（数值全部来自 `/workspace/mt-analysis/MT-UI-功能-逻辑-解析.md`）。
  *
  * 这些控件把「MT 的观感」集中到一处，避免每个界面各写各的魔法数字：
- *  - [MtFab]：MT 的 FAB 规范（50dp / 图标 20dp / #FFFF0000 底 / elevation 3→6，见 A.2）
+ *  - [MtFab]：50dp 粘贴按钮 / 20dp 图标 / 主题容器底色
  *  - [PaneEdgeShadow]：双窗格焦点阴影四件套（5dp 渐变 #67000000→透明，见 E.2）
  *  - [MtMenuRow]：⋮ 菜单行（30dp 图标列 + 文字 + 可选右侧箭头/勾选）
- *  - [MtActionButton]：顶栏动作条按钮（图标 22dp + 文字 14sp + 左右 padding 15dp，见 §1.3）
+ *  - [MtActionButton]：独立动作栏按钮（48dp 高 / 图标 22dp / 文字 14sp）
  *  - [MtBottomIconButton]：底栏图标按钮（整高点击区 + 24dp 图标，见 §1.5 / G.3.3）
  *  - [DividerPx]：MT 的分割线是 **1px**（不是 1dp），见 §1.2 / E.3
  */
@@ -191,9 +189,7 @@ fun PaneHorizontalShadow(top: Boolean, modifier: Modifier = Modifier) {
 }
 
 /**
- * MT 的 FAB（复刻 A.2 的统一约定）：
- * `fabCustomSize=50dp` · `maxImageSize=20dp` · `backgroundTint=@7F060042 (#FFFF0000)` ·
- * `elevation=3dp` · `pressedTranslationZ=6dp` · 图标色 = colorControlNormal（红底上用白）。
+ * 粘贴悬浮钮：保留 50dp 触控区，使用主题容器色，与删除的警示色区分。
  */
 @Composable
 fun MtFab(
@@ -206,8 +202,12 @@ fun MtFab(
     Box(
         modifier
             .size(MtSpec.FabSize)
+            .shadow(if (enabled) 3.dp else 0.dp, CircleShape)
             .clip(CircleShape)
-            .background(if (enabled) MtSpec.FabRed else MtSpec.FabRed.copy(alpha = 0.45f))
+            .background(
+                if (enabled) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant,
+            )
             .clickable(enabled = enabled, onClick = onClick)
             .semantics {
                 this.contentDescription = contentDescription
@@ -215,7 +215,12 @@ fun MtFab(
             },
         contentAlignment = Alignment.Center,
     ) {
-        MtVectorIcon(icon = icon, size = MtSpec.FabIcon, tint = Color.White)
+        MtVectorIcon(
+            icon = icon,
+            size = MtSpec.FabIcon,
+            tint = if (enabled) MaterialTheme.colorScheme.onPrimaryContainer
+            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
+        )
     }
 }
 
@@ -247,14 +252,15 @@ fun MtMenuRow(
 }
 
 /**
- * 顶栏动作条按钮（复刻 `0x7f0c0034` 的 `09022C/09022D/09022E`）：
- * 图标 **22dp** + 文字 **14sp** + 左右 padding **15dp**，整高点击区。
+ * 独立动作栏按钮：48dp 点击区、22dp 图标、14sp 文字与按压反馈。
+ * [tint] 可用于删除等需要强调后果的操作。
  */
 @Composable
 fun MtActionButton(
     icon: MtIcon,
     label: String,
     enabled: Boolean = true,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
     onClick: () -> Unit,
 ) {
     Row(
@@ -262,10 +268,10 @@ fun MtActionButton(
             // ⚠️ 必须是**固定高度**，不能用 fillMaxHeight：
             // 顶栏是 wrap_content 的 Row，没有高度约束时 fillMaxHeight 会拿到「整屏剩余高度」，
             // 一进多选（动作条出现）整个顶栏就被撑满全屏（用户截图里的怪页面就是这个）。
-            // MT 的顶栏本身是固定 56dp（`0x7f070002`），动作项 `layout_height=-1` 就是 match 该行。
-            .height(MtSpec.TopBarHeight)
+            .height(48.dp)
+            .clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 15.dp)
+            .padding(horizontal = 12.dp)
             .semantics {
                 contentDescription = label
                 role = Role.Button
@@ -273,14 +279,13 @@ fun MtActionButton(
             },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val tint = if (enabled) MaterialTheme.colorScheme.onSurface
-        else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
-        MtVectorIcon(icon = icon, size = MtSpec.ActionIcon, tint = tint)
+        val contentTint = if (enabled) tint else tint.copy(alpha = 0.38f)
+        MtVectorIcon(icon = icon, size = MtSpec.ActionIcon, tint = contentTint)
         Text(
             label,
             style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, fontWeight = FontWeight.Normal),
             maxLines = 1,
-            color = tint,
+            color = contentTint,
             modifier = Modifier.padding(start = 8.dp),
         )
     }
@@ -441,8 +446,8 @@ fun MtTextField(
         androidx.compose.ui.text.input.VisualTransformation.None,
     trailing: (@Composable () -> Unit)? = null,
 ) {
-    var focused by remember { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
     val accent = MaterialTheme.colorScheme.primary
     val labelColor = if (focused) accent else MaterialTheme.colorScheme.onSurfaceVariant
     val lineColor = if (focused) accent else MaterialTheme.colorScheme.outline
@@ -484,6 +489,7 @@ fun MtTextField(
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = keyboardType),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .semantics { contentDescription = label }
                         .padding(top = 6.dp, bottom = 6.dp),
                 )
             }
@@ -496,12 +502,6 @@ fun MtTextField(
                 .height(if (focused) 2.dp else 1.dp)
                 .background(lineColor),
         )
-        // 记录焦点（用 LaunchedEffect 观察 BasicTextField 的焦点状态）
-        LaunchedEffect(interaction) {
-            interaction.interactions.collect { i ->
-                focused = i is androidx.compose.foundation.interaction.FocusInteraction.Focus
-            }
-        }
     }
 }
 
@@ -534,7 +534,7 @@ fun MtIconButton(
             },
         contentAlignment = Alignment.Center,
     ) {
-        MtVectorIcon(icon = icon, size = iconSize, tint = tint)
+        MtVectorIcon(icon = icon, size = iconSize, tint = if (enabled) tint else tint.copy(alpha = 0.38f))
     }
 }
 

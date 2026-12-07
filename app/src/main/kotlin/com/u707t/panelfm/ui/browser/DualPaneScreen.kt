@@ -336,6 +336,11 @@ fun DualPaneScreen(
                                 highlight = ui.highlight,
                                 controller = controller,
                                 modifier = Modifier.fillMaxSize(),
+                                showLocation = !single,
+                                onCreateFolder = {
+                                    controller.focus(PaneSide.LEFT)
+                                    ds.creatingFolder = true
+                                },
                                 onRowAction = { ds.rowAction = it },
                             )
                         }
@@ -365,6 +370,11 @@ fun DualPaneScreen(
                                 highlight = ui.highlight,
                                 controller = controller,
                                 modifier = Modifier.fillMaxSize(),
+                                showLocation = !single,
+                                onCreateFolder = {
+                                    controller.focus(PaneSide.RIGHT)
+                                    ds.creatingFolder = true
+                                },
                                 onRowAction = { ds.rowAction = it },
                             )
                         }

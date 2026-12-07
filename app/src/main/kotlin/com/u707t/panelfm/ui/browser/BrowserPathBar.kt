@@ -100,7 +100,8 @@ internal fun BrowserPathBar(
             overflow = TextOverflow.MiddleEllipsis,
             textAlign = TextAlign.Center,
             modifier = Modifier
-                .widthIn(min = 160.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
                 .mtCombinedClickable(
                     onClick = { menu = true },
                     onLongClick = { copyPath() },
@@ -109,7 +110,7 @@ internal fun BrowserPathBar(
                     role = Role.Button
                     contentDescription = "当前路径 $fullPath，点击打开路径菜单"
                 }
-                .padding(vertical = 2.dp),
+                .padding(horizontal = 4.dp, vertical = 3.dp),
         )
     }
 
