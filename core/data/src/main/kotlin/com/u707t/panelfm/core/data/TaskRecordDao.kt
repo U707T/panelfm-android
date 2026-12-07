@@ -6,6 +6,10 @@ import com.u707t.panelfm.core.model.ConflictPolicy
 import com.u707t.panelfm.core.model.TransferOp
 import com.u707t.panelfm.core.model.VerifyMode
 import com.u707t.panelfm.core.vfs.VfsUri
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
 
 /**
  * 一条已落盘的任务记录（v2.7.0「任务持久化 + 冷启动恢复」）。
@@ -44,6 +48,8 @@ data class TaskRecord(
      */
     val verifiedCount: Int = 0,
     val failedVerify: Int = 0,
+    /** 失败项重试时的实际目标，包含子目录和「保留两者」产生的新名称。 */
+    val destinations: Map<VfsUri, VfsUri> = emptyMap(),
 ) {
     /** 进程被杀时仍在进行：冷启动应当提示「有未完成的任务」。 */
     val resumable: Boolean get() = status in TaskRecordStatus.UNFINISHED
@@ -123,6 +129,7 @@ class TaskRecordDao(private val db: PanelDb) {
             put("failed_count", record.failedCount)
             put("verified_count", record.verifiedCount)
             put("failed_verify", record.failedVerify)
+            put("destinations", encodeDestinations(record.destinations))
         }
         runCatching {
             db.writableDatabase.insertWithOnConflict(
@@ -247,7 +254,9 @@ class TaskRecordDao(private val db: PanelDb) {
             TransferOp.valueOf(getStringOrNull("op") ?: return null)
         }.getOrNull() ?: return null
         val dest = getStringOrNull("dest_dir")?.takeIf { it.isNotBlank() }
-            ?.let { runCatching { VfsUri.parse(it) }.getOrNull() }
+            ?.let { runCatching { VfsUri.parseStored(it) }.getOrNull() }
+        // 映射损坏时不能回退到 destDir/文件名，否则重跑可能覆盖错误位置的文件。
+        val destinations = decodeDestinations(getStringOrNull("destinations")) ?: return null
         return TaskRecord(
             id = getLong(getColumnIndexOrThrow("id")),
             taskId = taskId,
@@ -270,6 +279,7 @@ class TaskRecordDao(private val db: PanelDb) {
             failedCount = getIntOrZero("failed_count"),
             verifiedCount = getIntOrZero("verified_count"),
             failedVerify = getIntOrZero("failed_verify"),
+            destinations = destinations,
         )
     }
 
@@ -284,19 +294,33 @@ class TaskRecordDao(private val db: PanelDb) {
     }
 
     internal companion object {
+        private val sourceSerializer = ListSerializer(String.serializer())
+        private val destinationSerializer = MapSerializer(String.serializer(), String.serializer())
+
+        fun encodeDestinations(destinations: Map<VfsUri, VfsUri>): String =
+            Json.encodeToString(destinationSerializer, destinations.entries.associate { it.key.toString() to it.value.toString() })
+
+        /** 缺列的旧记录没有映射；坏数据返回 null，由读侧跳过整条记录。 */
+        fun decodeDestinations(raw: String?): Map<VfsUri, VfsUri>? = runCatching {
+            Json.decodeFromString(destinationSerializer, raw ?: "{}").entries.associate {
+                VfsUri.parseStored(it.key) to VfsUri.parseStored(it.value)
+            }
+        }.getOrNull()
+
         /**
-         * 源列表编码：一行一个 URI，`\n` 分隔。
-         *
-         * 不用 JSON：URI 里可能带 `|`（历史遗留写法用过 `|` 分隔），但换行是
-         * `VfsUri.toString()` 里被百分号转义过的字符，不会被路径内容污染。
+         * 新记录使用 JSON 数组，文件名里的换行不会变成多个源；读取仍兼容旧版逐行 URI。
          */
-        fun encodeSources(sources: List<VfsUri>): String = sources.joinToString("\n") { it.toString() }
+        fun encodeSources(sources: List<VfsUri>): String =
+            Json.encodeToString(sourceSerializer, sources.map { it.toString() })
 
         fun decodeSources(raw: String?): List<VfsUri> {
             if (raw.isNullOrBlank()) return emptyList()
-            return raw.split('\n')
+            val values = if (raw.trimStart().startsWith("[")) {
+                runCatching { Json.decodeFromString(sourceSerializer, raw) }.getOrElse { return emptyList() }
+            } else raw.split('\n')
+            return values
                 .filter { it.isNotBlank() }
-                .mapNotNull { runCatching { VfsUri.parse(it) }.getOrNull() }
+                .mapNotNull { runCatching { VfsUri.parseStored(it) }.getOrNull() }
         }
     }
 }

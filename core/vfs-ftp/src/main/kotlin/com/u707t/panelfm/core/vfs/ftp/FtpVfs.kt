@@ -19,8 +19,12 @@ import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsWriter
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
 import com.u707t.panelfm.core.vfs.deleteTolerant
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -146,13 +150,25 @@ class FtpVfs(
         return c
     }
 
-    private suspend fun connected(): FTPClient = controlMutex.withLock { ensureClientLocked() }
-
     /** 建立/复用连接（**调用方必须已持有 controlMutex**，否则会死锁） */
     private suspend fun ensureClientLocked(): FTPClient {
         client?.takeIf { it.isConnected }?.let { return it }
-        return withContext(env.dispatchers.vfs) {
-            newConnectedClient().also { client = it; _state.value = VfsState.Ready }
+        var opened: FTPClient? = null
+        try {
+            val ready = withContext(env.dispatchers.vfs) {
+                newConnectedClient().also { opened = it }
+            }
+            // 阻塞登录不响应协程取消；回到调用方且仍有效后才能发布连接。
+            currentCoroutineContext().ensureActive()
+            client = ready
+            _state.value = VfsState.Ready
+            return ready
+        } catch (e: Exception) {
+            // withContext 返回时也可能取消，已建好的连接仍由本次尝试负责关闭。
+            withContext(NonCancellable + env.dispatchers.vfs) {
+                runCatching { opened?.disconnect() }
+            }
+            throw e
         }
     }
 
@@ -172,6 +188,7 @@ class FtpVfs(
             return c
         } catch (e: Exception) {
             runCatching { c.disconnect() }
+            if (e is CancellationException) throw e
             throw wrap(e)
         }
     }
@@ -185,8 +202,20 @@ class FtpVfs(
     }
 
     override suspend fun connect() {
-        _state.value = VfsState.Connecting
-        connected()
+        controlMutex.withLock {
+            _state.value = VfsState.Connecting
+            try {
+                ensureClientLocked()
+                // 复用已有连接也必须退出 Connecting。
+                _state.value = VfsState.Ready
+            } catch (e: CancellationException) {
+                _state.value = if (client?.isConnected == true) VfsState.Ready else VfsState.Idle
+                throw e
+            } catch (e: Exception) {
+                _state.value = VfsState.Error(e.message ?: "连接失败")
+                throw e
+            }
+        }
     }
 
     /**
@@ -550,7 +579,7 @@ class FtpVfs(
             acquireControlLock()
             locked = true
             val c = try {
-                ensureClientLocked()   // 已持锁：必须用 Locked 版本（connected() 会再上锁 → 自死锁）
+                ensureClientLocked()   // 已持锁，不能调用会再次加锁的 connect()。
             } catch (e: Exception) {
                 release()
                 throw e

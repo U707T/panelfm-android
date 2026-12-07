@@ -103,7 +103,8 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
               skipped_count INTEGER NOT NULL DEFAULT 0,
               failed_count INTEGER NOT NULL DEFAULT 0,
               verified_count INTEGER NOT NULL DEFAULT 0,
-              failed_verify INTEGER NOT NULL DEFAULT 0
+              failed_verify INTEGER NOT NULL DEFAULT 0,
+              destinations TEXT NOT NULL DEFAULT '{}'
             )
             """.trimIndent()
         )
@@ -229,14 +230,24 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
                 runCatching { db.execSQL("ALTER TABLE task_record ADD COLUMN $column") }
             }
         }
+        if (oldVersion < 7) {
+            // 保留失败项重试的实际目标；旧任务默认空映射，不改变已有目标目录。
+            val present = db.rawQuery("PRAGMA table_info(task_record)", null).use { cursor ->
+                var found = false
+                while (cursor.moveToNext()) if (cursor.getString(1) == "destinations") found = true
+                found
+            }
+            if (!present) db.execSQL("ALTER TABLE task_record ADD COLUMN destinations TEXT NOT NULL DEFAULT '{}'")
+        }
     }
 
     companion object {
         /**
+         * v7（v2.8.6）：`task_record` 补 `destinations`，重跑保留子目录与冲突改名。
          * v6（v2.8.0）：`task_record` 再补 `verified_count` / `failed_verify`（Wave B · A1）。
          * v5（v2.7.0）：`task_record` 补列 —— 任务持久化 + 冷启动恢复。
          * 老库走 [onUpgrade] 的加法式迁移，新装库直接建全量列。
          */
-        const val DB_VERSION = 6
+        const val DB_VERSION = 7
     }
 }

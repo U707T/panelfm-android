@@ -3,6 +3,10 @@ package com.u707t.panelfm.core.vfs.ftp
 import com.u707t.panelfm.core.common.*
 import com.u707t.panelfm.core.vfs.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.apache.commons.net.ftp.FTPClient
 import org.apache.commons.net.ftp.FTPFile
@@ -11,15 +15,26 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class FtpTransferIsolationTest {
     private class Client : FTPClient() {
         var connected = false
         var stores = 0
-        override fun connect(hostname: String, port: Int) { connected = true }
+        var loginAccepted = true
+        var connectFailure: Exception? = null
+        var beforeLogin: (() -> Unit)? = null
+        override fun connect(hostname: String, port: Int) {
+            connected = true
+            connectFailure?.let { throw it }
+        }
         override fun isConnected() = connected
         override fun getReplyCode() = 226
-        override fun login(username: String, password: String) = true
+        override fun login(username: String, password: String): Boolean {
+            beforeLogin?.invoke()
+            return loginAccepted
+        }
         override fun setFileType(fileType: Int) = true
         override fun disconnect() { connected = false }
         override fun logout() = true
@@ -30,6 +45,94 @@ class FtpTransferIsolationTest {
         override fun storeFile(path: String, input: InputStream): Boolean { stores++; return true }
         override fun completePendingCommand() = true
         override fun rename(from: String, to: String) = true
+    }
+
+    private fun vfs(factory: () -> FTPClient): FtpVfs {
+        val env = VfsEnv(AppDirs(".", "."), PanelDispatchers(Dispatchers.IO, Dispatchers.IO, Dispatchers.Default, Dispatchers.Default))
+        val cfg = FtpConfig("test", 21, "test", null, "/", false, false, true, false, "UTF-8")
+        return FtpVfs(cfg, env, clientFactory = factory)
+    }
+
+    @Test(timeout = 5000) fun failedConnectPublishesErrorAndCanRetry() = runBlocking {
+        val rejected = Client().apply { loginAccepted = false }
+        val accepted = Client()
+        var attempts = 0
+        val vfs = vfs { if (attempts++ == 0) rejected else accepted }
+        try {
+            val failure = runCatching { vfs.connect() }.exceptionOrNull()
+            assertTrue(failure is VfsException.Auth)
+            assertEquals(VfsState.Error(failure!!.message!!), vfs.state.value)
+            assertFalse(rejected.connected)
+            vfs.connect()
+            assertEquals(VfsState.Ready, vfs.state.value)
+            assertEquals(2, attempts)
+        } finally { vfs.close() }
+    }
+
+    @Test(timeout = 5000) fun repeatedConnectKeepsExistingSessionReady() = runBlocking {
+        var attempts = 0
+        val vfs = vfs { attempts++; Client() }
+        try {
+            vfs.connect()
+            vfs.connect()
+            assertEquals(VfsState.Ready, vfs.state.value)
+            assertEquals(1, attempts)
+        } finally { vfs.close() }
+    }
+
+    @Test(timeout = 5000) fun cancelledConnectionClosesClientAndReturnsToIdle() = runBlocking {
+        val client = Client().apply { connectFailure = CancellationException("cancel connect") }
+        val vfs = vfs { client }
+        try {
+            assertTrue(runCatching { vfs.connect() }.exceptionOrNull() is CancellationException)
+            assertEquals(VfsState.Idle, vfs.state.value)
+            assertFalse(client.connected)
+        } finally { vfs.close() }
+    }
+
+    @Test(timeout = 5000) fun cancelledConnectWaitingForWriterPreservesReadyState() = runBlocking {
+        val vfs = vfs { Client() }
+        try {
+            vfs.connect()
+            val writer = vfs.openWrite(VfsUri.of("ftp", "test", "/destination"), 0)
+            try {
+                writer.write(ByteArray(0), 0, 0)
+                val pending = launch(start = CoroutineStart.UNDISPATCHED) { vfs.connect() }
+                assertFalse(pending.isCompleted)
+                assertEquals(VfsState.Ready, vfs.state.value)
+                pending.cancelAndJoin()
+                assertEquals(VfsState.Ready, vfs.state.value)
+                writer.commit()
+            } finally { writer.close() }
+        } finally { vfs.close() }
+    }
+
+    @Test(timeout = 5000) fun cancellationDuringBlockingLoginDoesNotPublishOrLeakConnection() = runBlocking {
+        val loginStarted = CountDownLatch(1)
+        val loginMayFinish = CountDownLatch(1)
+        val client = Client().apply {
+            beforeLogin = {
+                loginStarted.countDown()
+                check(loginMayFinish.await(2, TimeUnit.SECONDS))
+            }
+        }
+        val vfs = vfs { client }
+        val pending = launch(start = CoroutineStart.UNDISPATCHED) { vfs.connect() }
+        try {
+            assertTrue(loginStarted.await(2, TimeUnit.SECONDS))
+            pending.cancel()
+            loginMayFinish.countDown()
+            pending.join()
+            assertEquals(VfsState.Idle, vfs.state.value)
+            assertFalse(client.connected)
+            client.beforeLogin = null
+            vfs.connect()
+            assertEquals(VfsState.Ready, vfs.state.value)
+        } finally {
+            loginMayFinish.countDown()
+            pending.cancelAndJoin()
+            vfs.close()
+        }
     }
 
     @Test(timeout = 5000) fun sourceReaderDoesNotHoldDestinationControlLock() = runBlocking {

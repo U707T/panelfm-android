@@ -60,8 +60,11 @@ data class VfsUri(
     val displayPath: String get() = if (isRoot) "/" else path
 
     companion object {
-        fun parse(raw: String): VfsUri {
-            val s = raw.trim()
+        /** 用户输入允许首尾空白；持久化记录应使用 [parseStored] 保留文件名末尾字符。 */
+        fun parse(raw: String): VfsUri = parseStored(raw.trim())
+
+        fun parseStored(raw: String): VfsUri {
+            val s = raw
             val sep = s.indexOf("://")
             require(sep > 0) { "非法路径：$raw" }
             val scheme = s.substring(0, sep)

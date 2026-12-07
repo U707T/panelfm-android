@@ -57,6 +57,20 @@ class TaskRecordsTest {
         assertEquals(TransferOp.MOVE, request?.op)
         assertEquals(ConflictPolicy.OVERWRITE, request?.conflict)
         assertEquals(VerifyMode.HASH, request?.verify)
+        assertTrue(request!!.destinations.isEmpty())
+    }
+
+    @Test
+    fun `失败重试任务在历史重跑时保留层级和保留两者名称`() {
+        val destinations = mapOf(
+            uri("/a.txt") to uri("/backup/folder (1)/a (1).txt"),
+            uri("/b.txt") to uri("/backup/subfolder/b.txt"),
+        )
+        for (status in listOf(TaskRecordStatus.RUNNING, TaskRecordStatus.FAILED, TaskRecordStatus.DONE)) {
+            val request = rerunRequestOf(record(status = status).copy(destinations = destinations))
+            assertEquals(destinations, request?.destinations)
+            assertEquals(uri("/backup"), request?.destDir)
+        }
     }
 
     @Test

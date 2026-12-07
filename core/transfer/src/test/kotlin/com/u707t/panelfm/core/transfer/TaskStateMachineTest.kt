@@ -98,8 +98,10 @@ class TaskStateMachineTest {
 
     @Test
     fun `cancel immediately enters cancelling while protocol reader close waits`() = runBlocking {
+        val readRelease = CompletableDeferred<Unit>()
         val srcVfs = FakeVfs().dir("/src").file("/src/a.txt", 10).apply {
             closeDelayMs = 2_000
+            readGate = readRelease
         }
         val dstVfs = FakeVfs().dir("/dst")
         val locator = FakeLocator(mapOf("src" to srcVfs, "dst" to dstVfs))
@@ -121,14 +123,20 @@ class TaskStateMachineTest {
                 conflict = ConflictPolicy.OVERWRITE,
             )
         )
-        withTimeout(3_000) { while (srcVfs.openedReaders == 0) delay(5) }
-        val began = System.nanoTime()
-        task.cancel()
-        val elapsedMs = (System.nanoTime() - began) / 1_000_000
-        assertTrue("cancel() should not wait for network close (took ${elapsedMs}ms)", elapsedMs < 50)
-        assertEquals(TaskState.Cancelling, task.state.value)
-        assertTrue("close should be dispatched asynchronously", srcVfs.closeStarted.await(1, java.util.concurrent.TimeUnit.SECONDS))
-        scope.cancel()
+        try {
+            withTimeout(3_000) { while (srcVfs.readsStarted.get() == 0) delay(5) }
+            val began = System.nanoTime()
+            task.cancel()
+            val elapsedMs = (System.nanoTime() - began) / 1_000_000
+            assertTrue("cancel() should not wait for network close (took ${elapsedMs}ms)", elapsedMs < 50)
+            assertEquals(TaskState.Cancelling, task.state.value)
+            assertTrue("close should be dispatched asynchronously", srcVfs.closeStarted.await(1, java.util.concurrent.TimeUnit.SECONDS))
+            readRelease.complete(Unit)
+            withTimeout(3_000) { while (task.state.value != TaskState.Cancelled) delay(5) }
+        } finally {
+            readRelease.complete(Unit)
+            scope.cancel()
+        }
     }
 
     @Test

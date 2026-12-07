@@ -18,7 +18,7 @@ import com.u707t.panelfm.core.transfer.TransferRequest
 /**
  * 用一条历史记录重建「再来一次」的入队请求（Wave B · A2）。
  *
- * 只复用**这次入队真正需要**的字段：源列表 / 目标目录 / 操作 / 冲突策略 / 校验档位；
+ * 只复用**这次入队真正需要**的字段：源列表 / 目标目录与逐项目标 / 操作 / 冲突策略 / 校验档位；
  * 限速与「保留修改时间」由调用方按**当前设置**注入（历史记录里没有这两个字段，
  * 用旧值反而会让用户改了设置后重跑不生效）。
  *
@@ -42,6 +42,7 @@ internal fun rerunRequestOf(record: TaskRecord): TransferRequest? {
         op = record.op,
         conflict = record.conflict,
         verify = record.verify,
+        destinations = record.destinations,
     )
 }
 

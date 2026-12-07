@@ -7,6 +7,22 @@ import org.junit.Test
 
 class VfsUriTest {
 
+    @Test fun storedUriPreservesWhitespaceAndConnectionIdentity() {
+        for (path in listOf("/file\n", "/file\r\n", "/file\t", "/file ", "/file\u3000")) {
+            for (uri in listOf(
+                VfsUri.of("local", "emulated", path),
+                VfsUri.of("sftp", "nas:22", path, "c=7"),
+                VfsUri.archive(VfsUri.of("local", "emulated", "/a.zip"), path),
+            )) {
+                assertEquals(uri, VfsUri.parseStored(uri.toString()))
+            }
+        }
+    }
+
+    @Test fun userInputStillIgnoresSurroundingWhitespace() {
+        assertEquals(VfsUri.of("local", "emulated", "/a"), VfsUri.parse(" \nlocal://emulated/a \t"))
+    }
+
     @Test
     fun `解析带端口与多级路径`() {
         val uri = VfsUri.parse("dav://192.168.28.156:5244/dav/media/a.mp4")

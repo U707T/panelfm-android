@@ -16,7 +16,7 @@ import com.u707t.panelfm.core.transfer.TransferTask
  *    放一起便于单测（映射是纯函数，见 [statusOf]）。
  *
  * 落盘时机（刻意很少）：
- *  - 入队：写一行 `QUEUED`（含 sources / destDir / 校验 / 冲突策略 —— 冷启动重建请求要它们）；
+ *  - 入队：写一行 `QUEUED`（含 sources / destDir / destinations / 校验 / 冲突策略）；
  *  - 状态变化：只 UPDATE `status`，**不跟进度**（进度每秒几十次，写库纯属浪费）；
  *  - 终态：补 `ok/skipped/failed/bytes` 与 `ended_at`；
  *  - 移除：删行（用户已经处理过的任务不必留痕，避免表无限增长）。
@@ -46,6 +46,7 @@ class TaskRecordBridge(private val dao: TaskRecordDao) {
                     okCount = 0,
                     skippedCount = 0,
                     failedCount = 0,
+                    destinations = request.destinations,
                 ),
             )
         }.onFailure { Logx.w("TaskRecord", "persist enqueue failed: ${it.message}") }
