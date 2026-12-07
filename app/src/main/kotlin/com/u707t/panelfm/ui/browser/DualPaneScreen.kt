@@ -57,7 +57,6 @@ import com.u707t.panelfm.core.ui.LocalPanelDarkTheme
 import com.u707t.panelfm.core.ui.LocalTopBarBackground
 import com.u707t.panelfm.core.ui.ThinProgressBar
 import com.u707t.panelfm.core.ui.VDividerPx
-import com.u707t.panelfm.core.ui.safeAreaPadding
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.model.ConnectionConfig
 import com.u707t.panelfm.core.model.ConnectionType
@@ -122,9 +121,8 @@ fun DualPaneScreen(
     // ---------------- 侧边栏（MT：≡ 打开抽屉）
     val drawerState = rememberDrawerState(DrawerValue.Closed)
 
-    // 状态栏图标随「此刻状态栏正下方」的面板底色走：
-    //  - 常态 = 顶栏底色（MT / 纸墨是深色 → 浅图标；Linear 浅色是白底 → 深图标）；
-    //  - 抽屉打开 = 抽屉面板（浅色主题近白 → 深图标；深色主题 → 浅图标）。
+    // 顶栏和抽屉头部都把同一主题底色铺到状态栏；开关抽屉时沿用其亮度规则。
+    // MT 等深色顶栏用浅图标，Linear 浅色顶栏用深图标。
     // 离开本页恢复「跟随主题」的全局规则（MainActivity 的设定）。
     val appDark = LocalPanelDarkTheme.current
     val topBarLight = LocalTopBarBackground.current.luminance() > 0.5f
@@ -132,7 +130,7 @@ fun DualPaneScreen(
     DisposableEffect(appDark, drawerOpen, topBarLight) {
         val window = (context as? android.app.Activity)?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
-        controller?.isAppearanceLightStatusBars = if (drawerOpen) !appDark else topBarLight
+        controller?.isAppearanceLightStatusBars = topBarLight
         onDispose { controller?.isAppearanceLightStatusBars = !appDark }
     }
     val volumes = remember { LocalVolumes.volumes(context) }
@@ -259,11 +257,13 @@ fun DualPaneScreen(
                         .fillMaxWidth(0.84f)
                         // 实测抽屉宽度：下面「遮罩点击区」要靠它精确贴住抽屉右缘
                         .onSizeChanged { drawerWidthPx = it.width },
+                    // 顶部安全区交给彩色头部绘制；这里保留左右和底部避让。
+                    windowInsets = WindowInsets.safeDrawing.only(
+                        WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom,
+                    ),
                 ) {
-                    // 抽屉内容顶部加安全区（状态栏），否则「PanelFM」标题会顶到状态栏下面
-                    Column(Modifier.safeAreaPadding()) {
-                        MtSideDrawer(
-                            container = container,
+                    MtSideDrawer(
+                        container = container,
                         volumes = volumes,
                         spaces = spaces,
                         connectingId = connecting,
@@ -291,9 +291,8 @@ fun DualPaneScreen(
                         onOpenTextToolbox = { closeDrawer(); onOpenTextToolbox() },
                         onAddConnection = { type -> closeDrawer(); onAddConnection(type) },
                         onOpenSettings = { closeDrawer(); onOpenSettings() },
-                            showStatus = { controller.showStatus(it) },
-                        )
-                    }
+                        showStatus = { controller.showStatus(it) },
+                    )
                 }
             },
         ) {
