@@ -12,13 +12,30 @@ package com.u707t.panelfm.core.common
  */
 object CodeFormatter {
 
+    /** 单次格式化的硬上限（输入 / 输出都按它封顶）：调用方可以放宽预算，但不能无边界。 */
+    private const val MAX_BUDGET_CHARS = 16 * 1024 * 1024
+
     /** 该语言是否支持格式化 */
     fun supports(language: String): Boolean = language.lowercase() in setOf("json", "xml")
 
-    /** 格式化入口；失败或语言不支持返回 null */
-    fun format(text: String, language: String): String? = when (language.lowercase()) {
-        "json" -> runCatching { formatJson(text) }.getOrNull()
-        "xml" -> runCatching { formatXml(text) }.getOrNull()
+    /**
+     * 格式化入口；失败（语法不合法 / 超出预算）或语言不支持返回 null。
+     *
+     * [maxInputChars] / [maxOutputChars] 默认沿用安全的小预算；编辑器在后台线程处理大文件时
+     * 会显式放宽（见 `FORMAT_INPUT_LIMIT_CHARS`），但最终仍受 [MAX_BUDGET_CHARS] 封顶。
+     */
+    fun format(
+        text: String,
+        language: String,
+        maxInputChars: Int = 1024 * 1024,
+        maxOutputChars: Int = 1024 * 1024,
+    ): String? = when (language.lowercase()) {
+        "json" -> runCatching {
+            formatJson(text, maxInputChars = maxInputChars, maxOutputChars = maxOutputChars)
+        }.getOrNull()
+        "xml" -> runCatching {
+            formatXml(text, maxInputChars = maxInputChars, maxOutputChars = maxOutputChars)
+        }.getOrNull()
         else -> null
     }
 
@@ -33,10 +50,12 @@ object CodeFormatter {
         indentUnit: String = "  ",
         maxDepth: Int = 128,
         maxOutputChars: Int = 1024 * 1024,
+        maxInputChars: Int = 1024 * 1024,
         checkCancelled: () -> Unit = {},
     ): String {
-        require(maxDepth in 1..128 && maxOutputChars in 1..1024 * 1024)
-        require(text.length <= maxOutputChars) { "JSON 输入超过格式化预算" }
+        require(maxDepth in 1..128)
+        require(maxOutputChars in 1..MAX_BUDGET_CHARS && maxInputChars in 1..MAX_BUDGET_CHARS)
+        require(text.length <= maxInputChars) { "JSON 输入超过格式化预算" }
         val brackets = ArrayDeque<Char>()
         val sb = StringBuilder()
         var depth = 0
@@ -134,7 +153,14 @@ object CodeFormatter {
      * 「开标签 + 文本 + 对应闭标签」会**合并到一行**（`<b>t</b>`），与 MT / 常见格式化器一致；
      * 仅排版没有现存文本节点的元素容器；混合内容 / xml:space / CDATA / DTD 保留原文。
      */
-    fun formatXml(text: String, indentUnit: String = "  "): String {
+    fun formatXml(
+        text: String,
+        indentUnit: String = "  ",
+        maxOutputChars: Int = 1024 * 1024,
+        maxInputChars: Int = 1024 * 1024,
+    ): String {
+        require(maxOutputChars in 1..MAX_BUDGET_CHARS && maxInputChars in 1..MAX_BUDGET_CHARS)
+        require(text.length <= maxInputChars) { "XML 输入超过格式化预算" }
         // Without a schema, mixed content / xml:space / DTD / CDATA cannot be
         // re-indented safely. Keep the exact original document in these cases.
         if (text.contains("xml:space") || text.contains("<!DOCTYPE", ignoreCase = true) ||
@@ -170,7 +196,9 @@ object CodeFormatter {
         var first = true
         tokens.forEach { tok ->
             val raw = tok
-            if (sb.length.toLong() + raw.length + depth.toLong() * indentUnit.length + 1 > 1024 * 1024) return text
+            if (sb.length.toLong() + raw.length + depth.toLong() * indentUnit.length + 1 > maxOutputChars) {
+                throw IllegalArgumentException("XML 格式化输出超过预算")
+            }
             if (raw.isBlank()) return@forEach
             val isClose = raw.startsWith("</")
             val isSelfClose = raw.endsWith("/>")

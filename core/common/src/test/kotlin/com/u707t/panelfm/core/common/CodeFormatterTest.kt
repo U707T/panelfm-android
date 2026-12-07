@@ -1,7 +1,9 @@
 package com.u707t.panelfm.core.common
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** 「格式化代码」（MT 菜单 0x7f0e001b · 0x7f110411）：JSON / XML 两种安全实现 */
@@ -97,5 +99,59 @@ class CodeFormatterTest {
         assertNull(CodeFormatter.format("x=1", "kotlin"))
         assertEquals(true, CodeFormatter.supports("json"))
         assertEquals(true, CodeFormatter.supports("XML"))
+    }
+
+    // ------------------------------------------------------------------ 预算（v2.8.8）
+
+    private fun bigJson(elements: Int = 120_000): String =
+        "[" + List(elements) { "123456789" }.joinToString(",") + "]"
+
+    @Test
+    fun `默认预算拒绝超过 1 MB 的 JSON`() {
+        assertNull(CodeFormatter.format(bigJson(), "json"))
+    }
+
+    @Test
+    fun `放宽输入预算后大 JSON 能在后台格式化`() {
+        val out = CodeFormatter.format(
+            bigJson(), "json",
+            maxInputChars = 4_000_000,
+            maxOutputChars = 8_000_000,
+        )
+        assertNotNull(out)
+        assertTrue(out!!.startsWith("[\n  123456789,\n"))
+        assertTrue(out.endsWith("\n]"))
+    }
+
+    @Test
+    fun `输出预算不够时明确失败而不是悄悄返回原文`() {
+        assertNull(
+            CodeFormatter.format(
+                bigJson(), "json",
+                maxInputChars = 4_000_000,
+                maxOutputChars = 1_200_000,
+            ),
+        )
+    }
+
+    @Test
+    fun `XML 输出预算同样可显式放宽并可失败`() {
+        // 输入 ~1.2 MB：默认 1 MB 预算先拦输入，放宽后输出 ~1.4 MB，再单独测输出预算
+        val xml = "<r>" + List(70_000) { "<i>123456789</i>" }.joinToString("") + "</r>"
+        assertNull(CodeFormatter.format(xml, "xml"))
+        val out = CodeFormatter.format(
+            xml, "xml",
+            maxInputChars = 4_000_000,
+            maxOutputChars = 8_000_000,
+        )
+        assertNotNull(out)
+        assertTrue(out!!.startsWith("<r>\n  <i>123456789</i>"))
+        assertNull(
+            CodeFormatter.format(
+                xml, "xml",
+                maxInputChars = 4_000_000,
+                maxOutputChars = 1_000_000,
+            ),
+        )
     }
 }

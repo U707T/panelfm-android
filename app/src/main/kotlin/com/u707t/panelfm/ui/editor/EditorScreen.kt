@@ -45,6 +45,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -96,6 +97,8 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
     var dirty by remember { mutableStateOf(false) }
     val documentOperations = remember { EditorDocumentOperations() }
     var diskOperationBusy by remember { mutableStateOf(false) }
+    /** 整篇重写操作（格式化 / 行操作…）在后台计算中：期间不接受第二个同类操作 */
+    var textOpBusy by remember { mutableStateOf(false) }
     var originalMode by remember { mutableStateOf<Int?>(null) }
     var scopeName by remember { mutableStateOf<String?>(null) }
     var charCount by remember { mutableIntStateOf(0) }
@@ -170,6 +173,8 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
 
     /** 让编辑器整体换一份文本（初次装载 / 重新加载）。 */
     fun pushText(text: String) {
+        // 整篇替换也推进修订号：后台的格式化 / 保存在此之后不能再把旧内容写回来
+        documentOperations.changed()
         textVersion += 1
         applyText[0] = textVersion to text
         charCount = text.length
@@ -200,8 +205,17 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
     suspend fun openWhole(vfs: VirtualFileSystem, charsetOverride: String?): Boolean {
         val decoded = readWholeText(vfs, uri, charsetOverride) ?: return false
         charset = decoded.charset
+        // 大文本的 setText 会占住主线程数秒：先把「正在装载」这一帧画出来，
+        // 否则用户看到的是一块空白/冻结的界面，以为应用卡死了。
+        val notice = decoded.text.length > LOADING_NOTICE_CHARS
+        if (notice) {
+            status = "正在装载 ${decoded.text.length} 字符…"
+            delay(48)
+        }
         pushText(decoded.text)
         dirty = false
+        // 装载提示只服务于这一次 setText；调用方随后会写自己的状态（已重新加载 / 流畅模式…）
+        if (notice && status?.startsWith("正在装载") == true) status = null
         return true
     }
 
@@ -235,57 +249,118 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
     }
 
     /**
-     * 把 [op] 作用在编辑器全文上并写回。
+     * 整篇重写类操作（格式化 / 行操作 / 大小写 / 换行符转换）的统一入口。
      *
-     * 细节：LineOps 以 `\n` 为行分隔，而文档可能是 CRLF —— 计算时先归一成 LF，
-     * 写回前再还原，避免「做一次行操作，整个文件的换行符被改掉」。
+     * 为什么改成「后台算 + 主线程只替换一次」：这些操作以前整个在主线程跑
+     * （`ed.text.toString()` + 全量 `replace`）。几 MB 的 JSON 上一次格式化 / 行操作
+     * 就能把主线程占满数秒，系统判 ANR，用户看到的就是「点一下就卡住」。
+     *
+     * 细节：
+     *  - 文本快照必须在**主线程**取（sora 的文档模型不是线程安全的），之后只在后台算；
+     *  - LineOps / 格式化都以 `\n` 为行分隔，而文档可能是 CRLF —— 计算前归一成 LF，
+     *    写回前再还原，避免「做一次行操作，整个文件的换行符被改掉」；
+     *  - 计算期间用户继续输入时（修订号变化）丢弃结果，不覆盖新内容；
+     *  - 超过 [WHOLE_TEXT_OP_LIMIT_CHARS] 直接拒绝：最后那一次替换搬不到后台。
      */
-    fun applyWholeTextOp(ed: CodeEditor, label: String, op: (String, Int) -> String) {
-        val before = ed.text.toString()
-        val cursorLine = ed.cursor.leftLine
-        val crlf = before.contains("\r\n")
-        val source = if (crlf) before.replace("\r\n", "\n") else before
-        val result = op(source, cursorLine)
-        if (result == source) {
-            status = "「$label」没有可操作的内容"
+    fun runWholeTextOp(
+        action: String,
+        done: String = "已$action",
+        unchanged: String = "「$action」没有可操作的内容",
+        failure: String = "「$action」失败",
+        op: (text: String, cursorLine: Int) -> String?,
+    ) {
+        val ed = editorHolder[0] ?: return
+        if (textOpBusy) {
+            status = "正在处理上一个操作，请稍候"
             return
         }
-        val out = if (crlf) result.replace("\n", "\r\n") else result
-        val lastLine = ed.lineCount - 1
-        ed.text.replace(0, 0, lastLine, ed.text.getColumnCount(lastLine), out)
-        ed.setSelection(cursorLine.coerceIn(0, (ed.lineCount - 1).coerceAtLeast(0)), 0, true)
-        syncUndoState(ed)
-        status = label
+        val refusal = wholeTextOpRefusal(ed.text.length, action)
+        if (refusal != null) {
+            status = refusal
+            return
+        }
+        val cursorLine = ed.cursor.leftLine
+        // 主线程快照：之后的读取全部基于这份不可变字符串，不再碰 sora 的文档
+        val before = ed.text.toString()
+        val revision = documentOperations.revision()
+        textOpBusy = true
+        status = "正在$action…"
+        scope.launch {
+            try {
+                val computed = withContext(Dispatchers.Default) {
+                    val crlf = before.contains("\r\n")
+                    val source = if (crlf) before.replace("\r\n", "\n") else before
+                    val result = try {
+                        op(source, cursorLine)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: OutOfMemoryError) {
+                        // 超大文档的格式化会分配「输入 + 输出 + 还原」几份副本：
+                        // 失败要收成一句可读的提示，不能让 OOM 继续冒到进程级
+                        null
+                    } catch (e: Exception) {
+                        null
+                    }
+                    result?.let { if (crlf) it.replace("\n", "\r\n") else it }
+                }
+                if (computed == null) {
+                    status = failure
+                    return@launch
+                }
+                if (computed == before) {
+                    status = unchanged
+                    return@launch
+                }
+                if (!documentOperations.isCurrent(revision)) {
+                    status = "文本已修改，「$action」已取消"
+                    return@launch
+                }
+                val target = editorHolder[0] ?: return@launch
+                val lastLine = target.lineCount - 1
+                target.text.replace(0, 0, lastLine, target.text.getColumnCount(lastLine), computed)
+                target.setSelection(cursorLine.coerceIn(0, (target.lineCount - 1).coerceAtLeast(0)), 0, true)
+                syncUndoState(target)
+                status = done
+            } finally {
+                textOpBusy = false
+            }
+        }
     }
 
     /**
-     * 换行符转换（LF / CRLF）。与 [applyWholeTextOp] 的区别：那个会**保持**原文件的 CRLF，
-     * 这个就是要把 EOL 改掉，所以不能复用它的「还原」步骤。
+     * 换行符转换（LF / CRLF）。
      *
      * CR 单独出现（老 Mac 文件）先归一成 LF 再转目标：sora 的行模型以 LF 为准，
      * 直接把 `\r` 留在文本里会让行号 / 跳转全错。
      */
-    fun applyEol(ed: CodeEditor, crlf: Boolean) {
+    fun applyEol(crlf: Boolean) {
+        val ed = editorHolder[0] ?: return
+        val refusal = wholeTextOpRefusal(ed.text.length, "转换换行符")
+        if (refusal != null) {
+            status = refusal
+            return
+        }
         val before = ed.text.toString()
         val hadCrlf = before.contains("\r\n")
         val hadCr = !hadCrlf && before.contains('\r')
-        val normalized = before.replace("\r\n", "\n").replace('\r', '\n')
-        val out = if (crlf) normalized.replace("\n", "\r\n") else normalized
-        if (out == before) {
-            status = "换行符已经是 " + if (crlf) "CRLF" else "LF"
+        val target = if (crlf) "CRLF" else "LF"
+        if ((crlf && hadCrlf && !hadCr) || (!crlf && !hadCrlf && !hadCr)) {
+            status = "换行符已经是 $target"
             return
         }
-        val cursorLine = ed.cursor.leftLine
-        val lastLine = ed.lineCount - 1
-        ed.text.replace(0, 0, lastLine, ed.text.getColumnCount(lastLine), out)
-        ed.setSelection(cursorLine.coerceIn(0, (ed.lineCount - 1).coerceAtLeast(0)), 0, true)
-        syncUndoState(ed)
         val from = when {
             hadCrlf -> "CRLF"
             hadCr -> "CR"
             else -> "LF"
         }
-        status = "换行符：$from → ${if (crlf) "CRLF" else "LF"}（${ed.lineCount} 行）"
+        runWholeTextOp(
+            action = "转换换行符",
+            done = "换行符：$from → $target",
+            unchanged = "换行符已经是 $target",
+        ) { text, _ ->
+            val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+            if (crlf) normalized.replace("\n", "\r\n") else normalized
+        }
     }
 
     /** 光标移到某行行首 / 行尾（NP `jump2header` / `jump2end`）；行号越界自动夹取。 */
@@ -418,7 +493,7 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
     fun cutCurrentLine() {
         val ed = editorHolder[0] ?: return
         val payload = lineTextOf(ed)
-        applyWholeTextOp(ed, "剪切行") { t, i -> LineOps.cutLine(t, i).first }
+        runWholeTextOp("剪切行") { t, i -> LineOps.cutLine(t, i).first }
         if (!payload.isNullOrEmpty()) {
             runCatching { clipboard.setText(AnnotatedString(payload)) }
         }
@@ -448,24 +523,24 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
             EditorMenuAction.COPY_LINE -> copyCurrentLine()
             EditorMenuAction.CUT_LINE -> cutCurrentLine()
             EditorMenuAction.DELETE_LINE ->
-                ed?.let { applyWholeTextOp(it, "删除行") { t, i -> LineOps.deleteLine(t, i) } }
+                ed?.let { runWholeTextOp("删除行") { t, i -> LineOps.deleteLine(t, i) } }
             EditorMenuAction.CLEAR_LINE ->
-                ed?.let { applyWholeTextOp(it, "清空行") { t, i -> LineOps.clearLine(t, i) } }
+                ed?.let { runWholeTextOp("清空行") { t, i -> LineOps.clearLine(t, i) } }
             EditorMenuAction.DUPLICATE_LINE ->
-                ed?.let { applyWholeTextOp(it, "重复行") { t, i -> LineOps.duplicateLine(t, i) } }
+                ed?.let { runWholeTextOp("重复行") { t, i -> LineOps.duplicateLine(t, i) } }
             EditorMenuAction.TO_UPPER ->
-                ed?.let { applyWholeTextOp(it, "转为大写") { t, _ -> LineOps.toUpperCase(t) } }
+                ed?.let { runWholeTextOp("转为大写") { t, _ -> LineOps.toUpperCase(t) } }
             EditorMenuAction.TO_LOWER ->
-                ed?.let { applyWholeTextOp(it, "转为小写") { t, _ -> LineOps.toLowerCase(t) } }
+                ed?.let { runWholeTextOp("转为小写") { t, _ -> LineOps.toLowerCase(t) } }
             EditorMenuAction.INDENT ->
-                ed?.let { applyWholeTextOp(it, "增加缩进") { t, _ -> LineOps.indent(t) } }
+                ed?.let { runWholeTextOp("增加缩进") { t, _ -> LineOps.indent(t) } }
             EditorMenuAction.UNINDENT ->
-                ed?.let { applyWholeTextOp(it, "减小缩进") { t, _ -> LineOps.unindent(t) } }
+                ed?.let { runWholeTextOp("减小缩进") { t, _ -> LineOps.unindent(t) } }
             EditorMenuAction.TOGGLE_COMMENT -> {
                 val prefix = commentPrefix
                 when {
                     prefix == null -> status = "当前语言不支持切换注释"
-                    ed != null -> applyWholeTextOp(ed, "切换注释") { t, _ -> LineOps.toggleComment(t, prefix) }
+                    ed != null -> runWholeTextOp("切换注释") { t, _ -> LineOps.toggleComment(t, prefix) }
                 }
             }
             EditorMenuAction.FIND -> {
@@ -498,8 +573,8 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
             }
             EditorMenuAction.LANGUAGE -> languageDialog = true
             EditorMenuAction.THEME -> themeDialog = true
-            EditorMenuAction.EOL_LF -> ed?.let { applyEol(it, crlf = false) }
-            EditorMenuAction.EOL_CRLF -> ed?.let { applyEol(it, crlf = true) }
+            EditorMenuAction.EOL_LF -> applyEol(crlf = false)
+            EditorMenuAction.EOL_CRLF -> applyEol(crlf = true)
             EditorMenuAction.WORDWRAP -> {
                 wordwrap = !wordwrap
                 scope.launch { container.prefs.setEditorWordwrap(wordwrap) }
@@ -537,26 +612,54 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
                 container.prefs.setEditorMagnifier(!magnifier)
                 status = "放大镜：${if (!magnifier) "开" else "关"}"
             }
-            EditorMenuAction.FORMAT -> if (ed != null && formatName != null) {
-                val formatted = CodeFormatter.format(ed.text.toString(), formatName)
-                if (formatted == null) {
-                    status = "格式化失败：内容不是有效的 ${formatName.uppercase()}"
-                } else {
-                    applyWholeTextOp(ed, "已格式化代码") { _, _ -> formatted }
+            EditorMenuAction.FORMAT -> {
+                val language = formatName
+                if (ed != null && language != null) {
+                    // 大文件的格式化挪到后台算（旧实现整个在主线程跑，几 MB JSON 会卡住/ANR）
+                    runWholeTextOp(
+                        action = "格式化代码",
+                        failure = "格式化失败：内容不是有效的 ${language.uppercase()}，" +
+                            "或超过格式化体积上限（${FORMAT_INPUT_LIMIT_CHARS} 字符）",
+                    ) { text, _ ->
+                        CodeFormatter.format(
+                            text,
+                            language,
+                            maxInputChars = FORMAT_INPUT_LIMIT_CHARS,
+                            maxOutputChars = FORMAT_OUTPUT_LIMIT_CHARS,
+                        )
+                    }
                 }
             }
             EditorMenuAction.COMPRESS -> ed?.let {
-                applyWholeTextOp(it, "压缩代码（去行尾空白 / 首尾空行）") { t, _ -> LineOps.trimTrailingWhitespace(t) }
+                runWholeTextOp(
+                    action = "压缩代码",
+                    done = "已压缩代码（去行尾空白 / 首尾空行）",
+                ) { t, _ -> LineOps.trimTrailingWhitespace(t) }
             }
             EditorMenuAction.VALIDATE -> {
                 val kind = validateKind
-                val text = ed?.text?.toString()
-                if (kind == null) {
-                    status = "当前语言不支持校验（仅 JSON / XML）"
-                } else if (text != null) {
-                    val problem = EditorValidate.validate(text, kind)
-                    status = problem?.let { "校验失败（${EditorValidate.labelOf(kind)}）：$it" }
-                        ?: "校验通过：${EditorValidate.labelOf(kind)} 语法正确"
+                val editor = ed
+                when {
+                    kind == null -> status = "当前语言不支持校验（仅 JSON / XML）"
+                    editor == null -> Unit
+                    else -> {
+                        // 先按字符数拒绝，再复制全文（给超大文档做 toString 本身就是一次大分配）
+                        val refusal = wholeTextOpRefusal(editor.text.length, "校验语法")
+                        if (refusal != null) {
+                            status = refusal
+                        } else {
+                            val text = editor.text.toString()
+                            scope.launch {
+                                status = "正在校验 ${EditorValidate.labelOf(kind)}…"
+                                // 逐字符扫描 O(n)，大文档同样不能占主线程
+                                val problem = withContext(Dispatchers.Default) {
+                                    EditorValidate.validate(text, kind)
+                                }
+                                status = problem?.let { "校验失败（${EditorValidate.labelOf(kind)}）：$it" }
+                                    ?: "校验通过：${EditorValidate.labelOf(kind)} 语法正确"
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -602,9 +705,13 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
                 }
                 EditorOpenDecision.OPEN -> {
                     autoFluent = plan.autoFluent
-                    if (plan.autoFluent) status = autoFluentNotice()
                     // 读的时候可能已经涨过上限（stat 之后文件变大 / 远端 size 不准）→ 明确拒绝
-                    if (!openWhole(vfs, null)) error = "文件过大（读取时超过 ${Fmt.size(OPEN_LIMIT_BYTES)}）"
+                    if (!openWhole(vfs, null)) {
+                        error = "文件过大（读取时超过 ${Fmt.size(OPEN_LIMIT_BYTES)}）"
+                    } else if (plan.autoFluent) {
+                        // 放在装载之后：openWhole 会清掉自己的「正在装载」提示，避免覆盖它
+                        status = autoFluentNotice()
+                    }
                     loading = false
                 }
             }

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -39,6 +40,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntSize
@@ -49,7 +51,10 @@ import com.u707t.panelfm.core.ui.MtIconButton
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.MimeTypes
 import com.u707t.panelfm.core.common.ImageTransform
+import com.u707t.panelfm.core.common.imageDoubleTapTransform
+import com.u707t.panelfm.core.common.imageIsPannable
 import com.u707t.panelfm.core.common.imageTransform
+import com.u707t.panelfm.core.common.imageViewportMetrics
 import com.u707t.panelfm.core.common.RenderFormats
 import com.u707t.panelfm.core.common.SqliteFormats
 import com.u707t.panelfm.core.model.ConflictPolicy
@@ -81,10 +86,23 @@ import com.u707t.panelfm.core.ui.ClaudeMenuItem
 @Composable
 fun PreviewScreen(container: AppContainer, request: PreviewRequest, onBack: () -> Unit) {
     val uri = request.uri
-    // 记录「当前打开着的文件」：进程被杀 / 直接退出后，下次启动自动回到这里。
-    // 用户主动返回（onDispose）会清掉这条记录，所以「看完返回列表再退出」不会自动跳回。
+    // 记录「当前打开着的文件」，同时落一条**加载租约**：
+    // 加载走完才算这次打开是稳定的；进程在加载期间被系统杀掉（ANR / OOM / 卡死）时
+    // 租约撤不掉，下次启动据此跳过自动恢复 —— 避免「打开就卡死 → 重启又打开」的循环。
+    // 用户主动返回（onDispose）会清掉这条记录与租约，所以「看完返回列表再退出」不会自动跳回。
+    val leaseAt = remember { arrayOfNulls<Long>(1) }
     LaunchedEffect(request) {
-        runCatching { container.prefs.saveLastOpenedPreview(request.mode.name, uri.toString()) }
+        val at = runCatching { container.prefs.saveLastOpenedPreview(request.mode.name, uri.toString()) }
+            .getOrNull() ?: return@LaunchedEffect
+        leaseAt[0] = at
+        runCatching { container.prefs.markPreviewOpenLease(at) }
+        try {
+            kotlinx.coroutines.delay(PREVIEW_LOAD_LEASE_MILLIS)
+        } finally {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                runCatching { container.prefs.clearPreviewOpenLease(at) }
+            }
+        }
     }
     androidx.compose.runtime.DisposableEffect(uri) {
         onDispose {
@@ -92,7 +110,10 @@ fun PreviewScreen(container: AppContainer, request: PreviewRequest, onBack: () -
             // 快速「返回 → 打开新文件」时，异步的 clear 可能晚于新 save 执行，
             // 无条件清理会把新记录误删（2026-10-08 重审 §2）。
             runCatching {
-                container.scope.launch { container.prefs.clearLastOpenedPreview(uri.toString()) }
+                container.scope.launch {
+                    container.prefs.clearLastOpenedPreview(uri.toString())
+                    leaseAt[0]?.let { container.prefs.clearPreviewOpenLease(it) }
+                }
             }
         }
     }
@@ -349,7 +370,9 @@ private const val MAX_IMAGE_SIZE = 32L * 1024 * 1024
 /**
  * 图片预览（复刻 MT）：
  *  - **同目录图片组成播放列表：左右滑动切换上一张 / 下一张**（MT 同款）
- *  - 双击切换 1x / 2.5x，捏合缩放（1–5x），双指拖动平移；放大后暂停翻页
+ *  - **默认视图：小图按原始像素显示（不再拉满整屏），大图适合屏幕**
+ *  - 双击切换默认视图 / 放大（大图 2.5× Fit，小图铺满），捏合可继续放大到 5×、小图可缩到 1/4
+ *  - 画面超出视口后才暂停翻页并允许拖动查看
  *  - 大图流式采样解码（不整包进内存）
  */
 @Composable
@@ -432,15 +455,12 @@ private fun ImagePreview(
     }
 }
 
-/** 双击放大的目标倍率 */
-private const val DOUBLE_TAP_SCALE = 2.5f
-
 /**
- * 图片查看手势：捏合缩放 + 平移，且**未放大时把单指拖动让给外层 Pager**。
+ * 图片查看手势：捏合缩放 + 平移，且**画面没超出视口时把单指拖动让给外层 Pager**。
  *
  * 为什么不能直接用 `detectTransformGestures`：它一旦越过 touch slop 就会 consume 事件，
  * 于是「单指横滑切图」永远收不到事件 —— 缩放和翻页互相抢。
- * 这里只在 `zoom != 1`（双指）或「已放大」（需要拖动查看）时消费。
+ * 这里只在 `zoom != 1`（双指）或「画面需要平移」时消费。
  */
 private suspend fun PointerInputScope.detectZoomPan(
     isZoomed: () -> Boolean,
@@ -458,7 +478,10 @@ private suspend fun PointerInputScope.detectZoomPan(
     } while (event.changes.any { it.pressed })
 }
 
-/** 单张图片：双击 1x/2.5x、捏合 1–5x、已放大后拖动查看 */
+/**
+ * 单张图片：**默认视图 = 小图原始像素 / 大图适合屏幕**，双击在「默认」与「放大」之间切换，
+ * 捏合在 `默认 × [0.25, 5]`（小图上限为铺满）之间缩放，超出视口后可拖动查看。
+ */
 @Composable
 private fun ImagePage(
     container: AppContainer,
@@ -471,9 +494,12 @@ private fun ImagePage(
     var error by remember(item.uri) { mutableStateOf<String?>(null) }
     var transform by remember(item.uri) { mutableStateOf(ImageTransform()) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
-    LaunchedEffect(active, transform.scale) {
-        if (active) onZoomed(transform.scale > 1.01f)
-        else transform = ImageTransform()
+    // 翻页只在「画面需要平移」时让位；小图默认尺寸和铺满时都应能单指滑走
+    val pannable = bitmap?.let { bm ->
+        imageIsPannable(bm.width, bm.height, viewport.width, viewport.height, transform)
+    } == true
+    LaunchedEffect(active, pannable, transform.scale) {
+        if (active) onZoomed(pannable) else transform = ImageTransform()
     }
     LaunchedEffect(viewport, bitmap) {
         bitmap?.let { bm ->
@@ -502,29 +528,35 @@ private fun ImagePage(
             // 旧实现就是这个问题：每个缩放事件都拿「1f × 本帧增量」→ 放大看不到、
             // 一松手就弹回 1x（用户观感就是「图片无法放大」）。
             val liveTransform by rememberUpdatedState(transform)
+            // 默认视图的基准：小图 1:1 原始像素，大图 Fit（见 imageViewportMetrics）
+            val metrics = imageViewportMetrics(bm.width, bm.height, viewport.width, viewport.height)
             Box(
                 Modifier
                     .fillMaxSize()
                     .clipToBounds()
                     .background(if (bm.hasAlpha()) Color(0xFFB0B0B0) else Color.Black)
                     .onSizeChanged { viewport = it }
-                    // 双击：1x ↔ 2.5x
+                    // 双击：默认视图 ↔ 放大（大图 2.5× Fit，小图铺满屏幕）
                     .pointerInput(bm) {
                         detectTapGestures(
                             onDoubleTap = { point ->
-                                transform = if (liveTransform.scale > 1.01f) ImageTransform() else imageTransform(
+                                transform = imageDoubleTapTransform(
                                     bm.width, bm.height, size.width, size.height, liveTransform,
-                                    zoom = DOUBLE_TAP_SCALE, focusX = point.x, focusY = point.y,
+                                    focusX = point.x, focusY = point.y,
                                 )
                             },
                         )
                     }
-                    // 捏合缩放 + 平移：未放大时把**单指拖动**让给 HorizontalPager（翻页），
-                    // 只在「双指（缩放）」或「已放大后的拖动」时消费事件 ——
+                    // 捏合缩放 + 平移：画面没超出视口时把**单指拖动**让给 HorizontalPager（翻页），
+                    // 只在「双指（缩放）」或「画面需要平移」时消费事件 ——
                     // 否则缩放和翻页互相抢事件，两个都会失灵。
                     .pointerInput(bm) {
                         detectZoomPan(
-                            isZoomed = { liveTransform.scale > 1.01f },
+                            isZoomed = {
+                                imageIsPannable(
+                                    bm.width, bm.height, size.width, size.height, liveTransform,
+                                )
+                            },
                             onGesture = { pan, zoom, centroid ->
                                 transform = imageTransform(
                                     bm.width, bm.height, size.width, size.height, liveTransform,
@@ -536,12 +568,18 @@ private fun ImagePage(
                     },
                 contentAlignment = Alignment.Center,
             ) {
+                // 默认视图按 bitmap × base 直接排版（小图 1:1、大图 Fit），缩放只交给 graphicsLayer。
+                // 不再「先 Fit 铺满、再乘 1/22 缩回去」—— 那会把小图放大二十多倍再缩采样，图标边缘发虚。
+                val density = LocalDensity.current.density
                 Image(
                     bitmap = bm.asImageBitmap(),
                     contentDescription = item.name,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
-                        .fillMaxSize()
+                        .size(
+                            width = (bm.width * metrics.base / density).dp,
+                            height = (bm.height * metrics.base / density).dp,
+                        )
                         .graphicsLayer {
                             scaleX = transform.scale
                             scaleY = transform.scale

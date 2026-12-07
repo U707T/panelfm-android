@@ -8,6 +8,9 @@ internal class EditorDocumentOperations {
 
     fun changed() { revision++ }
 
+    /** 当前文档修订号（主线程读）：整篇操作在后台算完后用它判断「这期间有没有新输入」。 */
+    fun revision(): Long = revision
+
     fun begin(): Long? {
         if (inProgress) return null
         inProgress = true

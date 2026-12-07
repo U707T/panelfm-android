@@ -35,6 +35,67 @@ class PreviewGeometryTest {
         assertEquals(before, after)
     }
 
+    // ------------------------------------------------------------------ 小图默认尺寸（v2.8.8）
+
+    @Test fun `small icon shows at its own pixels instead of filling the screen`() {
+        val metrics = imageViewportMetrics(48, 48, 1080, 1920)
+        assertEquals(22.5f, metrics.fit, 0.001f)
+        assertEquals(1f, metrics.base, 0.001f)
+        // 默认视图 = 原图 48 px（旧实现是 fit × 1 = 1080 px，铺满整屏）
+        assertEquals(48f, 48 * metrics.renderScale(1f), 0.001f)
+        assertEquals(1f, metrics.renderScale(1f), 0.001f)
+    }
+
+    @Test fun `small icon can be pinched smaller than its default view but not past a quarter`() {
+        val half = imageTransform(48, 48, 1080, 1920, ImageTransform(), zoom = 0.5f)
+        assertEquals(0.5f, half.scale, 0.001f)
+        assertEquals(0f, half.x, 0.001f)
+        assertEquals(0f, half.y, 0.001f)
+        assertEquals(IMAGE_MIN_ZOOM, imageTransform(48, 48, 1080, 1920, ImageTransform(), zoom = 0.01f).scale, 0.001f)
+    }
+
+    @Test fun `large photo still fits the screen and cannot shrink below that`() {
+        val metrics = imageViewportMetrics(4000, 3000, 1080, 1920)
+        assertEquals(0.27f, metrics.fit, 0.001f)
+        assertEquals(metrics.fit, metrics.base, 0.0001f)
+        assertEquals(1f, imageTransform(4000, 3000, 1080, 1920, ImageTransform(), zoom = 0.5f).scale, 0.001f)
+    }
+
+    @Test fun `double tap fills the screen for a small icon and returns to its own pixels`() {
+        val zoomed = imageDoubleTapTransform(48, 48, 1080, 1920, ImageTransform(), focusX = 540f, focusY = 960f)
+        assertEquals(22.5f, zoomed.scale, 0.001f)
+        assertEquals(ImageTransform(), imageDoubleTapTransform(48, 48, 1080, 1920, zoomed))
+    }
+
+    @Test fun `double tap on a large photo uses two and a half times fit`() {
+        val zoomed = imageDoubleTapTransform(4000, 3000, 1080, 1920, ImageTransform())
+        assertEquals(IMAGE_DOUBLE_TAP_ZOOM, zoomed.scale, 0.001f)
+        assertEquals(ImageTransform(), imageDoubleTapTransform(4000, 3000, 1080, 1920, zoomed))
+    }
+
+    @Test fun `double tap always changes a picture that already fits the viewport`() {
+        // 1080×1920 的图正好等于视口：铺满倍率是 1，双击也必须能放大（2.5 倍）
+        val zoomed = imageDoubleTapTransform(1080, 1920, 1080, 1920, ImageTransform())
+        assertEquals(IMAGE_DOUBLE_TAP_ZOOM, zoomed.scale, 0.001f)
+        assertEquals(ImageTransform(), imageDoubleTapTransform(1080, 1920, 1080, 1920, zoomed))
+    }
+
+    @Test fun `paging stays available until the picture actually overflows the viewport`() {
+        assertFalse(imageIsPannable(800, 600, 1080, 1920, ImageTransform()))
+        assertTrue(imageIsPannable(800, 600, 1080, 1920, ImageTransform(2f)))
+        // 小图放到铺满：宽度正好等于视口，没有可拖动余量，不该抢走单指翻页
+        val fill = ImageTransform(imageViewportMetrics(800, 600, 1080, 1920).fillScale)
+        assertFalse(imageIsPannable(800, 600, 1080, 1920, fill))
+        assertTrue(imageIsPannable(4000, 3000, 1080, 1920, ImageTransform(2f)))
+        assertFalse(imageIsPannable(0, 0, 1080, 1920, ImageTransform(2f)))
+    }
+
+    @Test fun `degenerate viewport keeps a usable identity transform`() {
+        assertEquals(ImageTransform(), imageTransform(100, 100, 0, 0, ImageTransform(2f, 5f, 5f)))
+        val metrics = imageViewportMetrics(100, 100, 0, 0)
+        assertEquals(1f, metrics.renderScale(1f), 0f)
+    }
+
     @Test fun `pdf uses viewport resolution and increases it on zoom`() {
         val fitted = pdfViewportRenderSize(600, 800, 720, 1f)
         val zoomed = pdfViewportRenderSize(600, 800, 720, 2f)

@@ -79,4 +79,17 @@ class PreviewResumePolicyTest {
         assertTrue(removed.delete())
         assertFalse(previewCrashedSince(openedAt, listOf(unrelated, directory, removed)))
     }
+
+    @Test fun `lease left behind by an interrupted load blocks one automatic restore`() {
+        // ANR / OOM / 卡死被系统杀掉不会留下 uncaught 崩溃日志，只能靠加载租约识别
+        assertTrue(previewLeaseBlocksResume(openedAt))
+        assertFalse(previewLeaseBlocksResume(null))
+    }
+
+    @Test fun `large text files are not auto-restored at startup`() {
+        assertFalse(resumeTextTooHeavy(isText = true, size = RESUME_TEXT_MAX_BYTES))
+        assertTrue(resumeTextTooHeavy(isText = true, size = RESUME_TEXT_MAX_BYTES + 1))
+        // 视频 / 图片不受这条限制：自动恢复本来就是为了它们
+        assertFalse(resumeTextTooHeavy(isText = false, size = 200L * 1024 * 1024))
+    }
 }

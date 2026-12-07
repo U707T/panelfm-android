@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.u707t.panelfm.core.common.Fmt
+import com.u707t.panelfm.core.common.MimeTypes
 import com.u707t.panelfm.core.ui.MtSpec
 import androidx.compose.ui.platform.LocalContext
 import com.u707t.panelfm.AppContainer
@@ -60,6 +61,8 @@ import com.u707t.panelfm.ui.home.HomeScreen
 import com.u707t.panelfm.ui.preview.PreviewScreen
 import com.u707t.panelfm.ui.preview.PreviewResumeAttempt
 import com.u707t.panelfm.ui.preview.previewCrashedSince
+import com.u707t.panelfm.ui.preview.previewLeaseBlocksResume
+import com.u707t.panelfm.ui.preview.resumeTextTooHeavy
 import com.u707t.panelfm.ui.settings.SettingsScreen
 import com.u707t.panelfm.ui.tasks.TasksScreen
 import com.u707t.panelfm.ui.tools.TextDiffScreen
@@ -480,6 +483,18 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
         if (!canResume()) return@LaunchedEffect
         val last = runCatching { container.prefs.lastOpenedPreview() }.getOrNull() ?: return@LaunchedEffect
         if (System.currentTimeMillis() - last.at > 24L * 3600 * 1000) return@LaunchedEffect
+        // 上次打开停在「加载中」没走完（ANR / OOM / 卡死被系统杀掉不会留下崩溃日志）：
+        // 这次不要自动恢复同一个文件，否则就是「一启动就卡死 → 再启动」的循环。
+        val lease = runCatching { container.prefs.previewOpenLease() }.getOrNull()
+        if (previewLeaseBlocksResume(lease)) {
+            runCatching { container.prefs.clearLastOpenedPreview(last.uri, expectedAt = last.at) }
+            // 清的是读到的那条租约：此次启动还没有新的打开动作，不会误删别的记录
+            runCatching { container.prefs.clearPreviewOpenLease(lease) }
+            if (canResume()) {
+                container.browser.showStatus("上次打开的文件未完成加载，已跳过自动恢复")
+            }
+            return@LaunchedEffect
+        }
         val crashed = kotlinx.coroutines.withContext(container.dispatchers.io) {
             previewCrashedSince(last.at, com.u707t.panelfm.core.common.CrashLog.list())
         }
@@ -491,13 +506,24 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
             return@LaunchedEffect
         }
         val target = runCatching { VfsUri.parseStored(last.uri) }.getOrNull() ?: return@LaunchedEffect
-        val reachable = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val info = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
-                val vfs = container.resolveSession(target) ?: return@runCatching false
-                !vfs.stat(target).isDirectory
-            }.getOrDefault(false)
+                val vfs = container.resolveSession(target) ?: return@runCatching null
+                vfs.stat(target)
+            }.getOrNull()
         }
-        if (!reachable || !canResume()) return@LaunchedEffect
+        if (info == null || info.isDirectory || !canResume()) return@LaunchedEffect
+        // 大文本不自动恢复：启动首屏整篇装进编辑器 = 把上次的卡顿/内存峰值重演一遍。
+        // 只认「编辑文本」或 AUTO 下的文本类型；用户显式选了别的查看器时按原样恢复。
+        val kind = MimeTypes.kindOf(info.extension)
+        val autoText = kind == MimeTypes.Kind.TEXT || kind == MimeTypes.Kind.CODE ||
+            kind == MimeTypes.Kind.OTHER
+        val textLike = last.mode == "EDITOR" || (last.mode == "AUTO" && autoText)
+        if (resumeTextTooHeavy(textLike, info.size)) {
+            runCatching { container.prefs.clearLastOpenedPreview(last.uri, expectedAt = last.at) }
+            container.browser.showStatus("上次打开的文本较大（${Fmt.size(info.size)}），已跳过自动恢复")
+            return@LaunchedEffect
+        }
         val mode = runCatching { com.u707t.panelfm.ui.preview.PreviewMode.valueOf(last.mode) }
             .getOrDefault(com.u707t.panelfm.ui.preview.PreviewMode.AUTO)
         push(Screen.Preview(com.u707t.panelfm.ui.preview.PreviewRequest(target, mode)))

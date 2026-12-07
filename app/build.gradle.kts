@@ -44,8 +44,8 @@ android {
         applicationId = "com.u707t.panelfm"
         minSdk = 26
         targetSdk = 37
-        versionCode = 155
-        versionName = "2.8.7"
+        versionCode = 156
+        versionName = "2.8.8"
     }
 
     // 单元测试里 call android.util.Log / org.json 桩不抛「not mocked」；

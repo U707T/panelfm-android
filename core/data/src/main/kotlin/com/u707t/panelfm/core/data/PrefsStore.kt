@@ -248,6 +248,9 @@ class PrefsStore(private val context: Context) {
         val inputHistory = androidx.datastore.preferences.core.stringSetPreferencesKey("input_history")
         // 「上次打开的文件」：格式 "<mode>|<uri>|<epochMillis>"；用于意外退出/直接退出后自动回到那里
         val lastOpenedPreview = stringPreferencesKey("last_opened_preview")
+        // 「上次打开是否已经稳定」的加载租约（epochMillis）：打开后若干秒没确认就认为上次是
+        // 卡死 / OOM / ANR 被杀，下次启动不再自动恢复同一个文件（避免循环闪退）
+        val previewOpenLease = androidx.datastore.preferences.core.longPreferencesKey("preview_open_lease")
         // v2.7.0 传输控制：限速（字节/秒，0 = 不限）· 仅 Wi-Fi · 完成通知
         val rateLimitBps = androidx.datastore.preferences.core.longPreferencesKey("rate_limit_bps")
         val transferWifiOnly = booleanPreferencesKey("transfer_wifi_only")
@@ -637,10 +640,33 @@ class PrefsStore(private val context: Context) {
      * 记录「当前正打开着的文件」。
      * 退出/被杀时如果这一条还在（用户没主动返回），下次启动会自动回到它 ——
      * 覆盖「看视频时被系统杀掉」「直接退出 App」两种场景。
+     *
+     * @return 本次记录的时间戳；加载租约（[markPreviewOpenLease]）用它配对。
      */
-    suspend fun saveLastOpenedPreview(mode: String, uri: String) = context.panelDataStore.edit { prefs ->
-        prefs[Keys.lastOpenedPreview] = "$mode|$uri|${System.currentTimeMillis()}"
+    suspend fun saveLastOpenedPreview(mode: String, uri: String): Long {
+        val at = System.currentTimeMillis()
+        context.panelDataStore.edit { prefs ->
+            prefs[Keys.lastOpenedPreview] = "$mode|$uri|$at"
+        }
+        return at
     }
+
+    /**
+     * 打开预览时先记一条「加载租约」，加载完成后由 [clearPreviewOpenLease] 撤回。
+     *
+     * 进程如果在加载期间被系统杀掉（ANR / OOM / 卡死），租约还留着 —— 下次启动据此
+     * 判定「上次打开没走完」，跳过自动恢复再试一遍同一个文件（v2.8.8 循环闪退修复）。
+     */
+    suspend fun markPreviewOpenLease(at: Long) = context.panelDataStore.edit { prefs ->
+        prefs[Keys.previewOpenLease] = at
+    }
+
+    /** 撤回加载租约。传 null 无条件清；传时间只清仍是这次打开的那条（避免误删新记录）。 */
+    suspend fun clearPreviewOpenLease(expectedAt: Long? = null) = context.panelDataStore.edit { prefs ->
+        if (expectedAt == null || prefs[Keys.previewOpenLease] == expectedAt) prefs.remove(Keys.previewOpenLease)
+    }
+
+    suspend fun previewOpenLease(): Long? = context.panelDataStore.data.first()[Keys.previewOpenLease]
 
     /**
      * 用户主动离开预览（返回）→ 不再是「打开着的文件」，下次启动不自动跳回。

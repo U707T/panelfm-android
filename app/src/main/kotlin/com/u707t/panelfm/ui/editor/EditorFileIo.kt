@@ -107,12 +107,19 @@ internal suspend fun saveText(
 ): SaveOutcome {
     return try {
         val vfs = container.resolveSession(uri) ?: throw IllegalStateException("会话不可用")
-        val encoded = TextEncodings.encode(text, charset)
-        val bytes = encoded.bytes
         // MT「保存文件时自动将原文件重命名为 .bak 备份文件」：备份先做，且必须能看见成败
         val backupEnabled = container.settings.value.backupOnSave
-        val backupName = if (backupEnabled) backupBeforeSave(container, vfs, uri) else null
+        var encodedCharset = charset
+        var encodedBytes = 0
+        var backupName: String? = null
         withContext(Dispatchers.IO) {
+            // 编码要把整篇重新拼成字节（UTF-16/32 还要加 BOM）：大文本在主线程做会把输入卡住，
+            // 所以和写盘一起放进 IO（v2.8.8，审计「保存路径同类问题」）。
+            val encoded = TextEncodings.encode(text, charset)
+            encodedCharset = encoded.charset
+            encodedBytes = encoded.bytes.size
+            val bytes = encoded.bytes
+            backupName = if (backupEnabled) backupBeforeSave(container, vfs, uri) else null
             val writer = vfs.openWrite(uri, size = bytes.size.toLong(), offset = 0L)
             try {
                 writer.write(bytes, 0, bytes.size)
@@ -132,8 +139,8 @@ internal suspend fun saveText(
         }
         SaveOutcome(
             ok = true,
-            charset = encoded.charset,
-            bytes = bytes.size,
+            charset = encodedCharset,
+            bytes = encodedBytes,
             backupName = backupName,
             backupFailed = backupEnabled && backupName == null,
         )
