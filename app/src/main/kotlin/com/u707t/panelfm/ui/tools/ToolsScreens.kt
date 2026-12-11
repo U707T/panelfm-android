@@ -60,8 +60,10 @@ import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.ui.EmptyState
 import com.u707t.panelfm.core.ui.FileIcon
 import com.u707t.panelfm.core.ui.MtListRow
+import com.u707t.panelfm.tools.TrashRestoreOutcome
 import com.u707t.panelfm.tools.TrashService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -141,12 +143,22 @@ fun TrashScreen(container: AppContainer, onBack: () -> Unit) {
                             entry = entry,
                             onRestore = {
                                 scope.launch {
-                                    val ok = container.trash.restore(entry)
+                                    // v2.8.10（审计 🟡4）：区分「副本没了」与「原位置不可写」，
+                                    // 旧实现一律显示后者，用户会一直重试一个永远不会成功的还原。
+                                    val outcome = container.trash.restoreResult(entry)
                                     container.browser.refreshAll()
                                     version++
                                     container.browser.showStatus(
-                                        if (ok) "已还原「${entry.name}」（原位置重名时自动改为「名称 (1)」）"
-                                        else "还原失败：原位置不可写"
+                                        when (outcome) {
+                                            TrashRestoreOutcome.RESTORED ->
+                                                "已还原「${entry.name}」（原位置重名时自动改为「名称 (1)」）"
+                                            TrashRestoreOutcome.PAYLOAD_MISSING ->
+                                                "还原失败：回收站里的副本已不存在，请彻底删除该条目"
+                                            TrashRestoreOutcome.INDEX_FAILED ->
+                                                "还原失败：回收站索引写入失败，请重试"
+                                            TrashRestoreOutcome.TARGET_UNWRITABLE ->
+                                                "还原失败：原位置不可写"
+                                        }
                                     )
                                 }
                             },
@@ -310,11 +322,35 @@ fun RemoteScreen(container: AppContainer, onBack: () -> Unit) {
     var noticeIsError by remember { mutableStateOf(false) }
     // 启停要切 IO 线程，期间禁用按钮；旧实现连点会并发 start/stop，界面状态容易前后矛盾。
     var busy by remember { mutableStateOf(false) }
+    // 绑定地址已与设备当前地址不一致（换网络）：链接失效，提示用户重启。
+    var networkChanged by remember { mutableStateOf(false) }
+    // 服务被 accept 连续失败停掉的原因。必须是可观测状态而不是普通 getter：
+    // 旧实现只在按钮回调里 syncState() 更新 running，轮询只写 networkChanged，
+    // 于是服务死掉后页面继续显示「运行中 + 授权链接」，失败原因永远不出现。
+    var failureReason by remember { mutableStateOf(remote.failureReason) }
 
     fun syncState() {
         running = remote.running
         url = remote.url
         servedRoot = remote.servedRoot?.displayPath
+        networkChanged = remote.networkChanged
+        failureReason = remote.failureReason
+    }
+
+    // v2.8.10（审计 🟡25）：换 Wi-Fi / DHCP 换 IP / 关热点后 socket 仍绑在旧地址上，
+    // 旧界面照旧显示「运行中 + 一条链接」，浏览器却是 connection refused。
+    // 运行中每 2 秒比对一次设备当前地址，不一致就提示重启（不自动重启，避免打断正在传输的会话）。
+    // 同一轮询也同步「服务是否还活着」与失败原因：accept 连续失败会让服务自己停下来，
+    // 只靠按钮回调里的 syncState() 的话，页面会一直显示「运行中」。
+    LaunchedEffect(Unit) {
+        while (true) {
+            networkChanged = remote.networkChanged
+            failureReason = remote.failureReason
+            // 运行状态一变就把整组状态（链接 / 服务目录 / 失败原因）对齐到服务真实值：
+            // 服务自己停下来时页面必须从「运行中 + 授权链接」切回「未运行 + 停止原因」。
+            if (remote.running != running) syncState()
+            delay(2_000)
+        }
     }
 
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
@@ -334,6 +370,8 @@ fun RemoteScreen(container: AppContainer, onBack: () -> Unit) {
                 url = url,
                 servedRoot = servedRoot,
                 startError = startError,
+                networkChanged = networkChanged,
+                failureReason = failureReason,
             )
 
             // 主动作：未运行时用填充按钮（本页唯一主操作）；运行中降为文字按钮并标错误色 ——
@@ -436,6 +474,8 @@ private fun RemoteStatusCard(
     url: String,
     servedRoot: String?,
     startError: String?,
+    networkChanged: Boolean = false,
+    failureReason: String? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     Surface(
@@ -518,6 +558,15 @@ private fun RemoteStatusCard(
                         modifier = Modifier.padding(top = 6.dp),
                     )
                 }
+                // 网络切换后旧 socket 仍绑在失效地址：链接已作废，让用户明确知道要重启。
+                if (networkChanged) {
+                    Text(
+                        "网络已变化：这条链接已失效。请点下方「停止」再重新启动远程管理。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.error,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
             } else {
                 Text(
                     "启动后会把当前窗格目录以只读网页分享到网络，并生成一次性授权链接。",
@@ -533,6 +582,20 @@ private fun RemoteStatusCard(
                         modifier = Modifier.padding(top = 6.dp),
                     )
                 }
+            }
+
+            // 失败原因在**两种**状态下都要显示（阻塞 2）：服务可能在本页显示期间因 accept 连续
+            // 失败自己停下来，用户在「运行中」分支里看不到任何信号；而状态刚翻成「未运行」时
+            // 也最容易以为是网络问题而不是服务已死。这里统一在状态卡底部说明。
+            failureReason?.let {
+                Text(
+                    if (running) "最近一次 accept 失败：$it（分享仍在运行）"
+                    else "分享已停止：$it。请重新启动远程管理。",
+                    style = MaterialTheme.typography.labelSmall,
+                    // 仍能提供服务时只提示（红字留给「真的停了」，避免一次瞬时失败就报警）。
+                    color = if (running) cs.onSurfaceVariant else cs.error,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
             }
         }
     }

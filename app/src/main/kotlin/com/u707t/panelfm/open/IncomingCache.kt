@@ -52,4 +52,26 @@ internal object IncomingCache {
         }
         return deleted
     }
+
+    /**
+     * 本次清理要保护的文件名：**正在写**的名字 + 当前 [IncomingState.Ready] / [IncomingState.Batch]
+     * 引用的副本名。
+     *
+     * 旧实现把每个成功接收的 `target.name` 永久塞进保护集合，`cleanup` 命中就直接
+     * `return@forEachIndexed`，连年龄和容量两条规则一起跳过。于是「用其他应用打开」同一文件
+     * 三次会生成 `a.pdf` / `a (1).pdf` / `a (2).pdf` 三份并常驻整个进程生命周期
+     * （1.5 GB 视频 ≈ 4.5 GB），与 `docs/OPEN-WITH.md` 承诺的 512 MB 上限矛盾。
+     * 保护只应覆盖「正在写的临时文件」和「用户当前正要打开/正在看的那一份」。
+     */
+    fun protectionNames(state: IncomingState, writing: Set<String>): Set<String> {
+        val out = HashSet<String>(writing.size + 4)
+        out += writing
+        when (state) {
+            is IncomingState.Ready -> out += state.name
+            // 只有落在接收目录里的副本需要保护；[IncomingState.BatchItem.isCopy] = false 的是原文件。
+            is IncomingState.Batch -> state.items.filter { it.isCopy }.forEach { out += it.name }
+            else -> Unit
+        }
+        return out
+    }
 }

@@ -144,7 +144,7 @@ class S3Vfs(
                         )
                     }
                 }
-                token = page.nextToken?.takeIf { it.isNotEmpty() }
+                token = advancedToken(page, token)
                 more = page.truncated && token != null
             }
             sortFileItems(items, options.sort)
@@ -195,6 +195,11 @@ class S3Vfs(
     }
 
     override suspend fun delete(uris: List<VfsUri>, onProgress: ProgressCallback?) {
+        // 桶根不是对象：key 为空时 `DELETE /<bucket>` 是 **DeleteBucket**，
+        // 会连桶策略 / 生命周期 / 版本化 / tag 一起删掉（非空桶还回 409）。
+        // 连接根把每个 Bucket 列成目录（见 list()），用户在这里点删除就走到这条路径 ——
+        // 整批先校验，一个请求都不发，也避免被 deleteTolerant 折成「部分失败」。
+        uris.firstOrNull { keyOf(it).isEmpty() }?.let { throw VfsException.Unsupported(BUCKET_ROOT_DELETE_MESSAGE) }
         // v2.7.6（审计 🟡5）：逐项继续，单项失败不中止整批。
         deleteTolerant(uris, onProgress) { u ->
             val bucket = bucketOf(u)
@@ -206,6 +211,8 @@ class S3Vfs(
     }
 
     private suspend fun deleteRecursive(bucket: String, key: String) {
+        // 兜底：rename() 的删除阶段也走这里，空 key 必须在这里被拦住。
+        if (key.isEmpty()) throw VfsException.Unsupported(BUCKET_ROOT_DELETE_MESSAGE)
         val meta = client.head(bucket, key)
         val isDir = meta == null && key.isNotEmpty()
         if (isDir) {
@@ -214,7 +221,7 @@ class S3Vfs(
                 val page = client.listObjects(bucket, "$key/", delimiter = null, continuationToken = token)
                 // 批量删除（DeleteObjects，每批 ≤1000）：10 万文件的目录从 10 万请求压到 100 个
                 page.entries.map { it.key }.chunked(1000).forEach { client.deleteObjects(bucket, it) }
-                token = page.nextToken
+                token = advancedToken(page, token)
             } while (page.truncated && token != null)
             client.deleteObject(bucket, "$key/")
         } else {
@@ -261,8 +268,22 @@ class S3Vfs(
                 val relative = entry.key.removePrefix("$fromKey/")
                 client.copyObject(bucket, entry.key, "$toKey/$relative")
             }
-            token = page.nextToken
+            token = advancedToken(page, token)
         } while (page.truncated && token != null)
+    }
+
+    /**
+     * 分页游标必须前进。
+     *
+     * 服务端（个别兼容实现 / 代理）回同一个 `NextContinuationToken` 时，`do/while` 会原地无限翻页，
+     * 条目列表无界增长（大目录直接 OOM）。宁可报一条明确的协议错误，也不要把整机拖死。
+     */
+    private fun advancedToken(page: S3Client.ListResult, lastToken: String?): String? {
+        val next = page.nextToken?.takeIf { it.isNotEmpty() } ?: return null
+        if (next == lastToken) {
+            throw VfsException.ProtocolError("分页游标未前进（continuation-token 重复：${next.take(64)}）")
+        }
+        return next
     }
 
     override fun openRead(uri: VfsUri, offset: Long, length: Long): VfsReader {
@@ -421,6 +442,12 @@ class S3Vfs(
     companion object {
         /** 8 MB 分片（S3 最小 5 MB） */
         private const val PART_SIZE = 8 * 1024 * 1024
+
+        /**
+         * 桶根删除的拒绝文案：S3 的桶不是对象 —— 空 key 的 DELETE 实际是 DeleteBucket。
+         */
+        internal const val BUCKET_ROOT_DELETE_MESSAGE =
+            "请先进入 Bucket 内部删除内容（桶本身不是对象：在这里删除会删掉整个桶，含桶策略 / 生命周期 / 版本化）"
 
         /** 自定义下载域名的直链（播放/分享用） */
         fun directUrl(cfg: S3Config, bucket: String, key: String): String = S3Client.downloadUrl(cfg, bucket, key)

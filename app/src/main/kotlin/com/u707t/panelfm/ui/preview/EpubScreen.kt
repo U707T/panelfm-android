@@ -36,6 +36,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.TextEncodings
 import com.u707t.panelfm.core.data.PrefsStore
+import com.u707t.panelfm.core.data.ReaderPositionRetention
 import com.u707t.panelfm.core.ui.ErrorState
 import com.u707t.panelfm.core.ui.LoadingState
 import com.u707t.panelfm.core.ui.MtIcon
@@ -207,10 +208,17 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
 
     // 进度落盘：章变化 / 章内滚动停下时写一次（按 URI 记，一本书一条）。
     // book 只在书籍和记忆位置都就绪后发布，因此不会把加载期间的 0% 写回。
+    // ⚠️ `chapterProgress` 是**章内比例**，不能拿它当「读完」判据（审计 P1-1）：
+    // 把第 3 章滚到底曾经会删掉整本的续读点，下次打开回到第 1 章。只有最后一章到底才算读完。
     LaunchedEffect(index, chapterProgress, book) {
-        if (book == null) return@LaunchedEffect
+        val loaded = book ?: return@LaunchedEffect
         delay(800)
-        container.prefs.saveReadingPosition(item.uri.toString(), index, chapterProgress)
+        container.prefs.saveReadingPosition(
+            uri = item.uri.toString(),
+            index = index,
+            fraction = chapterProgress,
+            finished = ReaderPositionRetention.epubFinished(index, loaded.chapters.size, chapterProgress),
+        )
     }
 
     // 换章 / 换排版时清掉页面错误。

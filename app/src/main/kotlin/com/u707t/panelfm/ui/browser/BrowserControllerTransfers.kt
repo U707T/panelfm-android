@@ -18,9 +18,11 @@ import com.u707t.panelfm.core.model.SortSpec
 import com.u707t.panelfm.core.model.TransferOp
 import com.u707t.panelfm.core.transfer.FileOperationPlanner
 import com.u707t.panelfm.core.transfer.TaskState
+import com.u707t.panelfm.core.transfer.TransferEngine
 import com.u707t.panelfm.core.transfer.TransferRequest
 import com.u707t.panelfm.core.transfer.TransferTask
 import com.u707t.panelfm.core.transfer.TransferTaskSnapshot
+import com.u707t.panelfm.core.transfer.describe
 import com.u707t.panelfm.core.transfer.forBrowserBar
 import com.u707t.panelfm.core.transfer.isActive
 import com.u707t.panelfm.core.transfer.isFinished
@@ -126,29 +128,45 @@ fun BrowserController.confirmSpaceWarning() {
 }
 
 /**
+ * 入队结果（v2.8.10）：[merged] = 这次操作被并入了**正在跑 / 排队中**的相同任务，
+ * 调用方不该再补一句「已开始复制 N 项」（会把引擎的「已合并到进行中的任务」提示盖掉）。
+ */
+internal data class EnqueueResult(val task: TransferTask, val merged: Boolean)
+
+/**
  * 统一入队入口（v2.7.0）：所有 `engine.enqueue` 调用点都应当走这里。
  *
- * 引擎的 `enqueueGate`（「仅 Wi-Fi」）拒绝时**不抛异常**，只返回一个已取消的占位任务并置
- * `lastRejection`。裸调 `engine.enqueue` 的调用点会以为入队成功，照样弹「已开始复制」——
- * 用户看到提示、任务列表里却什么都没有。
+ * 引擎的 `enqueueGate`（「仅 Wi-Fi」）拒绝时**不抛异常**、也不创建任务；裸调 `engine.enqueue`
+ * 的调用点会以为入队成功，照样弹「已开始复制」—— 用户看到提示、任务列表里却什么都没有。
  *
- * 返回 `null` 表示被拒绝（原因已通过 [showStatus] 提示），调用方应直接 return。
+ * v2.8.10（审计 🟡1）：拒绝结论改为**返回值**（[TransferEngine.EnqueueOutcome]），
+ * 不再读写引擎上的共享字段 `lastRejection` —— 并发入队时 A（放行）会读到 B（被拒）写下的原因，
+ * 于是任务其实已入队却返回 null，调用方提前 `releaseMove` 释放了移动占位。
+ *
+ * 返回 `null` 表示被拒绝（原因已通过 [showStatus] 提示），调用方应直接 return；
+ * 命中去重（相同请求已在跑）时返回既有任务 + `merged = true`，并提示「已合并」。
  */
-internal fun BrowserController.enqueueGuarded(request: TransferRequest): TransferTask? {
-    container.engine.lastRejection = null
-    val task = container.engine.enqueue(request)
-    val rejection = container.engine.lastRejection
-    if (rejection != null) {
-        container.engine.lastRejection = null
-        showStatus(rejection)
-        return null
+internal fun BrowserController.enqueueDetailed(request: TransferRequest): EnqueueResult? =
+    when (val outcome = container.engine.enqueueOrReject(request)) {
+        is TransferEngine.EnqueueOutcome.Rejected -> {
+            showStatus(outcome.reason)
+            null
+        }
+        is TransferEngine.EnqueueOutcome.Accepted -> EnqueueResult(outcome.task, outcome.merged).also {
+            if (outcome.merged) {
+                // 连点两次「粘贴 / 复制到对面」不会产生两个任务：给出可见状态，避免用户以为没生效。
+                showStatus("已合并到进行中的任务：${request.describe()}")
+            }
+        }
     }
-    return task
-}
+
+/** 只关心「是否被接受」的调用点用这个：[enqueueDetailed] 的任务部分，被拒时为 null。 */
+internal fun BrowserController.enqueueGuarded(request: TransferRequest): TransferTask? =
+    enqueueDetailed(request)?.task
 
 private fun BrowserController.enqueueConfirmedTransfer(request: TransferRequest, clipboardRevision: Long?) {
     // 引擎门禁可能拒绝（「仅 Wi-Fi」）：被拒时不入队、不占用剪贴板移动语义。
-    val task = enqueueGuarded(request) ?: run {
+    val task = enqueueDetailed(request)?.task ?: run {
         clipboardRevision?.let(fileClipboard::releaseMove)
         return
     }
@@ -290,9 +308,10 @@ fun BrowserController.copyDiffOnlyLeft() {
         showStatus("没有仅左侧的项")
         return
     }
-    // 走 enqueueGuarded：被门禁拒绝时不要弹「已开始」（否则任务列表里什么都没有）
-    if (enqueueGuarded(transferRequest(sources, diff.rightDir, TransferOp.COPY)) == null) return
-    showStatus("已开始复制 ${sources.size} 项到右侧")
+    // 走 enqueueDetailed：被门禁拒绝时不要弹「已开始」（否则任务列表里什么都没有）；
+    // 合并进进行中的任务时同理 —— 否则「已开始复制 N 项」会盖掉「已合并」提示。
+    val enqueued = enqueueDetailed(transferRequest(sources, diff.rightDir, TransferOp.COPY)) ?: return
+    if (!enqueued.merged) showStatus("已开始复制 ${sources.size} 项到右侧")
 }
 
 /** 只把左侧较新的项覆盖到右侧 */
@@ -303,11 +322,10 @@ fun BrowserController.copyDiffNewer() {
         showStatus("没有较新的项")
         return
     }
-    if (enqueueGuarded(
-            transferRequest(sources, diff.rightDir, TransferOp.COPY, ConflictPolicy.OVERWRITE),
-        ) == null
-    ) return
-    showStatus("已开始同步 ${sources.size} 个较新项")
+    val enqueued = enqueueDetailed(
+        transferRequest(sources, diff.rightDir, TransferOp.COPY, ConflictPolicy.OVERWRITE),
+    ) ?: return
+    if (!enqueued.merged) showStatus("已开始同步 ${sources.size} 个较新项")
 }
 
 // ------------------------------------------------------------------ 剪贴板（MT 每窗格 FAB）
@@ -333,6 +351,11 @@ fun BrowserController.copySelectionToClipboard(side: PaneSide, overrideSources: 
 /**
  * 从剪贴板粘贴到当前窗格目录（MT 的剪贴板 FAB）。
  * 移动语义：成功完成后才移除对应来源，失败、跳过或取消保留以便重试。
+ *
+ * 复制没有 `reserveMove` 那样的占位守卫（移动有），所以连点两次会各入队一次；
+ * 去重下沉到 [TransferEngine.enqueueOrReject]：相同 `(op, sources, destDir)` 的**排队中 / 进行中**
+ * 任务直接合并，[enqueueDetailed] 会提示「已合并到进行中的任务」——用户能看到可见状态，
+ * 而不是对着一个什么都不发生的按钮乱点（v2.8.10，审计 🟡4）。
  */
 fun BrowserController.pasteFromClipboard(side: PaneSide, move: Boolean = false) {
     val st = _state.value

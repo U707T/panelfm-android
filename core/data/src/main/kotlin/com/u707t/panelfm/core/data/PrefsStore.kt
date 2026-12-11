@@ -3,6 +3,7 @@ package com.u707t.panelfm.core.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -11,9 +12,13 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.u707t.panelfm.core.common.Logx
 import com.u707t.panelfm.core.model.SortBy
 import com.u707t.panelfm.core.model.VerifyMode
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
@@ -295,144 +300,204 @@ class PrefsStore(private val context: Context) {
         const val NET_PORT_HOST = "net_port_host"
     }
 
-    val settings: Flow<AppSettings> = context.panelDataStore.data.map { p ->
-        AppSettings(
-            themeMode = runCatching { ThemeMode.valueOf(p[Keys.theme] ?: ThemeMode.SYSTEM.name) }.getOrDefault(ThemeMode.SYSTEM),
-            themePreset = p[Keys.themePreset] ?: "mt",
-            dynamicColor = p[Keys.dynamicColor] ?: false,
-            showHidden = p[Keys.showHidden] ?: false,
-            sortBy = runCatching { SortBy.valueOf(p[Keys.sortBy] ?: SortBy.NAME.name) }.getOrDefault(SortBy.NAME),
-            sortAscending = p[Keys.sortAsc] ?: true,
-            dirsFirst = p[Keys.dirsFirst] ?: true,
-            maxConcurrentTasks = p[Keys.maxConcurrent] ?: 2,
-            thumbnailsOnMobile = p[Keys.thumbsMobile] ?: false,
-            // 老数据没有 browse_mode 键：退回旧的「默认单列显示」布尔值，
-            // 否则曾开启该开关的用户会突然变成双列（静默改掉用户的既有选择）。
-            // ⚠️ `single_column` 只剩这一处迁移读取（v2.1.4 删掉 useSingleColumn 字段与写入口后，
-            //    仍然要能读回 v1.x 的存量数据）。
-            browseMode = p[Keys.browseMode]
-                ?: if (p[Keys.singleColumn] == true) "SINGLE" else "DUAL",
-            userAgent = p[Keys.userAgent] ?: "PanelFM/0.1 (Android)",
-            trustSelfSigned = p[Keys.trustSelfSigned] ?: false,
-            homePath = p[Keys.homePath],
-            showSeconds = p[Keys.showSeconds] ?: false,
-            bookmarkSwipe = p[Keys.bookmarkSwipe] ?: true,
-            backgroundPlay = p[Keys.backgroundPlay] ?: false,
-            folderSorts = (p[Keys.folderSorts] ?: emptySet())
-                .mapNotNull { line ->
-                    val parts = line.split('|')
-                    if (parts.size == 4) parts[0] to "${parts[1]}|${parts[2]}|${parts[3]}" else null
-                }
-                .toMap(),
-            searchHistory = (p[Keys.searchHistory] ?: "").split('\n').filter { it.isNotBlank() },
-            fontScaleLevel = p[Keys.fontScaleLevel] ?: 1,
-            preserveModifiedTime = p[Keys.preserveMtime] ?: true,
-            verifyMode = runCatching {
-                VerifyMode.valueOf(p[Keys.verifyMode] ?: VerifyMode.SIZE.name)
-            }.getOrDefault(VerifyMode.SIZE),
-            trashRetentionDays = (p[Keys.trashRetentionDays] ?: 0).coerceIn(0, 3650),
-            trashMaxBytes = (p[Keys.trashMaxBytes] ?: 0L).coerceAtLeast(0L),
-            startAtHome = p[Keys.startAtHome] ?: false,
-            // 旧三档 → 新两档：只有旧值 1（权限+大小）保留为「权限」，其余（含旧默认 2）归到「时间」
-            listDisplayMode = if ((p[Keys.listDisplayMode] ?: 0) == 1) 1 else 0,
-            thumbnailMaxBytes = p[Keys.thumbMaxBytes] ?: (3L * 1024 * 1024),
-            confirmExit = p[Keys.confirmExit] ?: false,
-            backupOnSave = p[Keys.backupOnSave] ?: false,
-            locateIncomingOriginal = p[Keys.locateIncomingOriginal] ?: true,
-            tapRangeSelect = p[Keys.tapRangeSelect] ?: false,
-            editorLangOverrides = (p[Keys.editorLangOverrides] ?: emptySet())
-                .mapNotNull { line -> parseLangOverride(line) }
-                .toMap(),
-            // 编辑器偏好：缺省 → 「未设置」，由界面按语言默认（见 EDITOR-ENGINE.md）
-            editorWordwrap = parseTriState(p[Keys.editorWordwrap]),
-            editorFontSize = (p[Keys.editorFontSize] ?: 14).coerceIn(10, 28),
-            editorShowWhitespace = p[Keys.editorShowWhitespace] ?: false,
-            editorMonospace = p[Keys.editorMonospace] ?: true,
-            editorSymbolBar = p[Keys.editorSymbolBar] ?: false,
-            editorIndentGuide = p[Keys.editorIndentGuide] ?: true,
-            editorMagnifier = p[Keys.editorMagnifier] ?: true,
-            // 「流畅模式」三态：v2.0.15 曾把同一个键写成布尔值——DataStore 的 Key 只按**名字**比较，
-            // 类型换了以后再按 String 读会 ClassCastException（整条设置流全崩）。
-            // 这里用 asMap() 按键名取原生值，Boolean（老数据）与 String（新数据）都读得回来。
-            editorFluentMode = parseTriStateValue(p.asMap()[Keys.editorFluentMode]),
-            editorTheme = sanitizeEditorTheme(p[Keys.editorTheme]),
-            rateLimitBytesPerSec = com.u707t.panelfm.core.common.RateLimitPresets.sanitize(
-                p[Keys.rateLimitBps] ?: 0L,
-            ),
-            transferWifiOnly = p[Keys.transferWifiOnly] ?: false,
-            transferAllowVpn = p[Keys.transferAllowVpn] ?: true,
-            notifyOnTransferDone = p[Keys.notifyTransferDone] ?: true,
-            restoreTabs = p[Keys.restoreTabs] ?: true,
-            inputHistory = (p[Keys.inputHistory] ?: emptySet())
-                .mapNotNull { line ->
-                    val idx = line.indexOf('|')
-                    if (idx <= 0) null
-                    else line.substring(0, idx) to line.substring(idx + 1).split('\u0001').filter { it.isNotBlank() }
-                }
-                .toMap(),
-        )
+    /**
+     * 单键读取容错（审计 🟡1 的同族风险 / P2-1）：DataStore 的 Key 只按**名字**比较，某个键历史上
+     * 换过类型时（如 `editor_fluent_mode` 从布尔改成三态字符串），按新类型读会抛 `ClassCastException`。
+     *
+     * ⚠️ 必须是 `inline reified` + [prefValueOrNull]（`as?`）：`Preferences.get` 的类型是擦除的，
+     * 普通泛型写法会把 `checkcast` 留在**调用点**（`map` 里、`try` 之外），异常照样穿出去；
+     * `reified` 让判定变成运行时的 `instanceof`，类型不符只回落**该键**的默认值。
+     */
+    private inline fun <reified T> read(p: Preferences, key: Preferences.Key<T>): T? = try {
+        p.get(key).prefValueOrNull<T>()
+    } catch (e: Exception) {
+        Logx.w("PrefsStore", "pref ${key.name} unreadable, using default: ${e.message}")
+        null
     }
 
-    suspend fun setTheme(mode: ThemeMode) = context.panelDataStore.edit { it[Keys.theme] = mode.name }
-    suspend fun setThemePreset(id: String) = context.panelDataStore.edit { it[Keys.themePreset] = id }
-    suspend fun setDynamicColor(on: Boolean) = context.panelDataStore.edit { it[Keys.dynamicColor] = on }
-    suspend fun setShowHidden(on: Boolean) = context.panelDataStore.edit { it[Keys.showHidden] = on }
-    suspend fun setSort(by: SortBy, ascending: Boolean) = context.panelDataStore.edit {
+    val settings: Flow<AppSettings> = context.panelDataStore.data
+        // 读侧 IOException（文件被删 / 不可读 / 存储卸载）不能让整条流结束：
+        // 旧实现直接 map，异常穿出 Flow → 两个收集方（AppContainer / BrowserController）静默结束，
+        // `settingsReady` 永不 complete（await 永久挂起，冷启动与标签恢复整段不执行）。
+        .recoverIo(onError = { Logx.e("PrefsStore", "settings read failed: ${it.message}", it) }) {
+            emptyPreferences()
+        }
+        .map { p ->
+            AppSettings(
+                themeMode = runCatching {
+                    ThemeMode.valueOf(read(p, Keys.theme) ?: ThemeMode.SYSTEM.name)
+                }.getOrDefault(ThemeMode.SYSTEM),
+                themePreset = read(p, Keys.themePreset) ?: "mt",
+                dynamicColor = read(p, Keys.dynamicColor) ?: false,
+                showHidden = read(p, Keys.showHidden) ?: false,
+                sortBy = runCatching {
+                    SortBy.valueOf(read(p, Keys.sortBy) ?: SortBy.NAME.name)
+                }.getOrDefault(SortBy.NAME),
+                sortAscending = read(p, Keys.sortAsc) ?: true,
+                dirsFirst = read(p, Keys.dirsFirst) ?: true,
+                maxConcurrentTasks = read(p, Keys.maxConcurrent) ?: 2,
+                thumbnailsOnMobile = read(p, Keys.thumbsMobile) ?: false,
+                // 老数据没有 browse_mode 键：退回旧的「默认单列显示」布尔值，
+                // 否则曾开启该开关的用户会突然变成双列（静默改掉用户的既有选择）。
+                // ⚠️ `single_column` 只剩这一处迁移读取（v2.1.4 删掉 useSingleColumn 字段与写入口后，
+                //    仍然要能读回 v1.x 的存量数据）。
+                browseMode = read(p, Keys.browseMode)
+                    ?: if (read(p, Keys.singleColumn) == true) "SINGLE" else "DUAL",
+                userAgent = read(p, Keys.userAgent) ?: "PanelFM/0.1 (Android)",
+                trustSelfSigned = read(p, Keys.trustSelfSigned) ?: false,
+                homePath = read(p, Keys.homePath),
+                showSeconds = read(p, Keys.showSeconds) ?: false,
+                bookmarkSwipe = read(p, Keys.bookmarkSwipe) ?: true,
+                backgroundPlay = read(p, Keys.backgroundPlay) ?: false,
+                // 边界从右数（值固定 3 段）：目录名本身带 `|` 也能读回来（审计 🟡3）
+                folderSorts = (read(p, Keys.folderSorts) ?: emptySet())
+                    .mapNotNull { line -> decodeFolderSort(line) }
+                    .toMap(),
+                searchHistory = (read(p, Keys.searchHistory) ?: "").split('\n').filter { it.isNotBlank() },
+                fontScaleLevel = read(p, Keys.fontScaleLevel) ?: 1,
+                preserveModifiedTime = read(p, Keys.preserveMtime) ?: true,
+                verifyMode = runCatching {
+                    VerifyMode.valueOf(read(p, Keys.verifyMode) ?: VerifyMode.SIZE.name)
+                }.getOrDefault(VerifyMode.SIZE),
+                trashRetentionDays = (read(p, Keys.trashRetentionDays) ?: 0).coerceIn(0, 3650),
+                trashMaxBytes = (read(p, Keys.trashMaxBytes) ?: 0L).coerceAtLeast(0L),
+                startAtHome = read(p, Keys.startAtHome) ?: false,
+                // 旧三档 → 新两档：只有旧值 1（权限+大小）保留为「权限」，其余（含旧默认 2）归到「时间」
+                listDisplayMode = if ((read(p, Keys.listDisplayMode) ?: 0) == 1) 1 else 0,
+                thumbnailMaxBytes = read(p, Keys.thumbMaxBytes) ?: (3L * 1024 * 1024),
+                confirmExit = read(p, Keys.confirmExit) ?: false,
+                backupOnSave = read(p, Keys.backupOnSave) ?: false,
+                locateIncomingOriginal = read(p, Keys.locateIncomingOriginal) ?: true,
+                tapRangeSelect = read(p, Keys.tapRangeSelect) ?: false,
+                editorLangOverrides = (read(p, Keys.editorLangOverrides) ?: emptySet())
+                    .mapNotNull { line -> parseLangOverride(line) }
+                    .toMap(),
+                // 编辑器偏好：缺省 → 「未设置」，由界面按语言默认（见 EDITOR-ENGINE.md）
+                editorWordwrap = parseTriState(read(p, Keys.editorWordwrap)),
+                editorFontSize = (read(p, Keys.editorFontSize) ?: 14).coerceIn(10, 28),
+                editorShowWhitespace = read(p, Keys.editorShowWhitespace) ?: false,
+                editorMonospace = read(p, Keys.editorMonospace) ?: true,
+                editorSymbolBar = read(p, Keys.editorSymbolBar) ?: false,
+                editorIndentGuide = read(p, Keys.editorIndentGuide) ?: true,
+                editorMagnifier = read(p, Keys.editorMagnifier) ?: true,
+                // 「流畅模式」三态：v2.0.15 曾把同一个键写成布尔值——DataStore 的 Key 只按**名字**比较，
+                // 类型换了以后再按 String 读会 ClassCastException（整条设置流全崩）。
+                // 这里用 asMap() 按键名取原生值，Boolean（老数据）与 String（新数据）都读得回来。
+                editorFluentMode = parseTriStateValue(
+                    runCatching { p.asMap()[Keys.editorFluentMode] }.getOrNull(),
+                ),
+                editorTheme = sanitizeEditorTheme(read(p, Keys.editorTheme)),
+                rateLimitBytesPerSec = com.u707t.panelfm.core.common.RateLimitPresets.sanitize(
+                    read(p, Keys.rateLimitBps) ?: 0L,
+                ),
+                transferWifiOnly = read(p, Keys.transferWifiOnly) ?: false,
+                transferAllowVpn = read(p, Keys.transferAllowVpn) ?: true,
+                notifyOnTransferDone = read(p, Keys.notifyTransferDone) ?: true,
+                restoreTabs = read(p, Keys.restoreTabs) ?: true,
+                inputHistory = (read(p, Keys.inputHistory) ?: emptySet())
+                    .mapNotNull { line ->
+                        val idx = line.indexOf('|')
+                        if (idx <= 0) null
+                        else line.substring(0, idx) to line.substring(idx + 1).split('\u0001').filter { it.isNotBlank() }
+                    }
+                    .toMap(),
+            )
+        }
+
+    // ------------------------------------------------------------------ 写入出口
+    //
+    // 审计 🟡2：旧实现的每个 set* 都直连 `panelDataStore.edit {}`，磁盘满 / DataStore 不可写时
+    // 异常一路逃到 Compose 的 `rememberCoroutineScope`（那里没人接 → 进程退出），
+    // 或开关静默弹回。现在统一走 [write]：失败只记日志 + 返回 false，并把失败广播给界面。
+
+    /**
+     * 写入失败广播：设置页收集它弹出「设置未保存：存储不可写」。
+     *
+     * 为什么用广播而不是让每个调用点检查返回值：`set*` 的调用点有 30+ 处，散落在设置页 /
+     * 主页 / 编辑器 / 浏览器；广播保证「不检查返回值的调用方」也能给出可见提示，
+     * 需要区分成败的调用方仍可直接用返回的 Boolean。
+     */
+    private val _writeFailures = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val writeFailures: SharedFlow<Unit> = _writeFailures.asSharedFlow()
+
+    /** 统一的写入出口：返回 false = **没写进磁盘**（调用方必须提示，不能当成功）。 */
+    private suspend fun write(block: suspend (MutablePreferences) -> Unit): Boolean = guardWrite(
+        report = { e ->
+            Logx.e("PrefsStore", "settings write failed: ${e.message}", e)
+            _writeFailures.tryEmit(Unit)
+        },
+    ) {
+        context.panelDataStore.edit { block(it) }
+    }
+
+    suspend fun setTheme(mode: ThemeMode): Boolean = write { it[Keys.theme] = mode.name }
+    suspend fun setThemePreset(id: String): Boolean = write { it[Keys.themePreset] = id }
+    suspend fun setDynamicColor(on: Boolean): Boolean = write { it[Keys.dynamicColor] = on }
+    suspend fun setShowHidden(on: Boolean): Boolean = write { it[Keys.showHidden] = on }
+    suspend fun setSort(by: SortBy, ascending: Boolean): Boolean = write {
         it[Keys.sortBy] = by.name
         it[Keys.sortAsc] = ascending
     }
-    suspend fun setDirsFirst(on: Boolean) = context.panelDataStore.edit { it[Keys.dirsFirst] = on }
-    suspend fun setMaxConcurrent(n: Int) = context.panelDataStore.edit { it[Keys.maxConcurrent] = n.coerceIn(1, 4) }
-    suspend fun setThumbsOnMobile(on: Boolean) = context.panelDataStore.edit { it[Keys.thumbsMobile] = on }
+    suspend fun setDirsFirst(on: Boolean): Boolean = write { it[Keys.dirsFirst] = on }
+    suspend fun setMaxConcurrent(n: Int): Boolean = write { it[Keys.maxConcurrent] = n.coerceIn(1, 4) }
+    suspend fun setThumbsOnMobile(on: Boolean): Boolean = write { it[Keys.thumbsMobile] = on }
 
     /** 浏览模式（AUTO / SINGLE / DUAL）。 */
-    suspend fun setBrowseMode(mode: String) = context.panelDataStore.edit {
+    suspend fun setBrowseMode(mode: String): Boolean = write {
         it[Keys.browseMode] = mode
         // 兼容键：只为「降级回 v1.x / v2.1.3 及更早版本」保留，本版本只读一次做迁移
         it[Keys.singleColumn] = (mode == "SINGLE")
     }
-    suspend fun setUserAgent(ua: String) = context.panelDataStore.edit { it[Keys.userAgent] = ua }
-    suspend fun setTrustSelfSigned(on: Boolean) = context.panelDataStore.edit { it[Keys.trustSelfSigned] = on }
+    suspend fun setUserAgent(ua: String): Boolean = write { it[Keys.userAgent] = ua }
+    suspend fun setTrustSelfSigned(on: Boolean): Boolean = write { it[Keys.trustSelfSigned] = on }
 
-    suspend fun setShowSeconds(on: Boolean) = context.panelDataStore.edit { it[Keys.showSeconds] = on }
-    suspend fun setBookmarkSwipe(on: Boolean) = context.panelDataStore.edit { it[Keys.bookmarkSwipe] = on }
+    suspend fun setShowSeconds(on: Boolean): Boolean = write { it[Keys.showSeconds] = on }
+    suspend fun setBookmarkSwipe(on: Boolean): Boolean = write { it[Keys.bookmarkSwipe] = on }
 
     /** 「自动后台播放」：只写这一个键，缺省（从未设置）时读取端按 `false` 处理 */
-    suspend fun setBackgroundPlay(on: Boolean) = context.panelDataStore.edit { it[Keys.backgroundPlay] = on }
+    suspend fun setBackgroundPlay(on: Boolean): Boolean = write { it[Keys.backgroundPlay] = on }
 
-    /** 按文件夹记忆排序：value == null 表示清除该文件夹的规则 */
-    suspend fun setFolderSort(key: String, value: String?) = context.panelDataStore.edit { prefs ->
-        val cleaned = (prefs[Keys.folderSorts] ?: emptySet()).filterNot { it.startsWith("$key|") }
-        prefs[Keys.folderSorts] = if (value == null) cleaned.toSet() else (cleaned + "$key|$value").toSet()
+    /**
+     * 按文件夹记忆排序：value == null 表示清除该文件夹的规则。
+     *
+     * 写侧与读侧同源（[encodeFolderSort] / [decodeFolderSort]）：目录名里带 `|` 也能读回来。
+     * 命中判断按**解码后的 key** 比较（而不是 `startsWith("$key|")`）：
+     * 后者会把 `a` 的规则清到 `a|b` 这条规则头上（目录名本身含 `|` 时两者互相前缀）。
+     */
+    suspend fun setFolderSort(key: String, value: String?): Boolean = write { prefs ->
+        val cleaned = (prefs[Keys.folderSorts] ?: emptySet())
+            .filterNot { it == key || decodeFolderSort(it)?.first == key }
+        prefs[Keys.folderSorts] =
+            if (value == null) cleaned.toSet() else (cleaned + encodeFolderSort(key, value)).toSet()
     }
 
-    suspend fun clearFolderSorts() = context.panelDataStore.edit { it[Keys.folderSorts] = emptySet() }
+    suspend fun clearFolderSorts(): Boolean = write { it[Keys.folderSorts] = emptySet() }
 
-    suspend fun setFontScaleLevel(level: Int) = context.panelDataStore.edit { it[Keys.fontScaleLevel] = level.coerceIn(0, 2) }
-    suspend fun setPreserveModifiedTime(on: Boolean) = context.panelDataStore.edit { it[Keys.preserveMtime] = on }
+    suspend fun setFontScaleLevel(level: Int): Boolean = write { it[Keys.fontScaleLevel] = level.coerceIn(0, 2) }
+    suspend fun setPreserveModifiedTime(on: Boolean): Boolean = write { it[Keys.preserveMtime] = on }
 
     /** 传输校验档位：NONE / SIZE / HASH */
-    suspend fun setVerifyMode(mode: VerifyMode) = context.panelDataStore.edit { it[Keys.verifyMode] = mode.name }
+    suspend fun setVerifyMode(mode: VerifyMode): Boolean = write { it[Keys.verifyMode] = mode.name }
 
     /** 回收站保留天数（0 = 不按时间清理） */
-    suspend fun setTrashRetentionDays(days: Int) =
-        context.panelDataStore.edit { it[Keys.trashRetentionDays] = days.coerceIn(0, 3650) }
+    suspend fun setTrashRetentionDays(days: Int): Boolean =
+        write { it[Keys.trashRetentionDays] = days.coerceIn(0, 3650) }
 
     /** 回收站容量上限（0 = 不限） */
-    suspend fun setTrashMaxBytes(bytes: Long) =
-        context.panelDataStore.edit { it[Keys.trashMaxBytes] = bytes.coerceAtLeast(0L) }
+    suspend fun setTrashMaxBytes(bytes: Long): Boolean =
+        write { it[Keys.trashMaxBytes] = bytes.coerceAtLeast(0L) }
 
-    suspend fun setStartAtHome(on: Boolean) = context.panelDataStore.edit { it[Keys.startAtHome] = on }
-    suspend fun setListDisplayMode(mode: Int) = context.panelDataStore.edit { it[Keys.listDisplayMode] = mode.coerceIn(0, 1) }
-    suspend fun setThumbnailMaxBytes(bytes: Long) = context.panelDataStore.edit { it[Keys.thumbMaxBytes] = bytes.coerceAtLeast(0) }
-    suspend fun setConfirmExit(on: Boolean) = context.panelDataStore.edit { it[Keys.confirmExit] = on }
-    suspend fun setBackupOnSave(on: Boolean) = context.panelDataStore.edit { it[Keys.backupOnSave] = on }
-    suspend fun setLocateIncomingOriginal(on: Boolean) =
-        context.panelDataStore.edit { it[Keys.locateIncomingOriginal] = on }
-    suspend fun setTapRangeSelect(on: Boolean) = context.panelDataStore.edit { it[Keys.tapRangeSelect] = on }
+    suspend fun setStartAtHome(on: Boolean): Boolean = write { it[Keys.startAtHome] = on }
+    suspend fun setListDisplayMode(mode: Int): Boolean = write { it[Keys.listDisplayMode] = mode.coerceIn(0, 1) }
+    suspend fun setThumbnailMaxBytes(bytes: Long): Boolean = write { it[Keys.thumbMaxBytes] = bytes.coerceAtLeast(0) }
+    suspend fun setConfirmExit(on: Boolean): Boolean = write { it[Keys.confirmExit] = on }
+    suspend fun setBackupOnSave(on: Boolean): Boolean = write { it[Keys.backupOnSave] = on }
+    suspend fun setLocateIncomingOriginal(on: Boolean): Boolean =
+        write { it[Keys.locateIncomingOriginal] = on }
+    suspend fun setTapRangeSelect(on: Boolean): Boolean = write { it[Keys.tapRangeSelect] = on }
 
     /** 编辑器「语法」：按扩展名记一条手动选择；[scope] 为 null 表示恢复自动识别。 */
-    suspend fun setEditorLangOverride(ext: String, scope: String?) = context.panelDataStore.edit { prefs ->
+    suspend fun setEditorLangOverride(ext: String, scope: String?): Boolean = write { prefs ->
         val cleaned = (prefs[Keys.editorLangOverrides] ?: emptySet()).filterNot { it.startsWith("$ext|") }
         prefs[Keys.editorLangOverrides] =
             if (scope == null) cleaned.toSet() else (cleaned + "$ext|$scope").toSet()
@@ -441,73 +506,73 @@ class PrefsStore(private val context: Context) {
     // ---------------------------------------------------------------- 编辑器偏好（v2.0.15）
 
     /** 编辑器「自动换行」：`null` = 清除记忆，回到「按语言默认」。 */
-    suspend fun setEditorWordwrap(on: Boolean?) = context.panelDataStore.edit { prefs ->
+    suspend fun setEditorWordwrap(on: Boolean?): Boolean = write { prefs ->
         val encoded = encodeTriState(on)
         if (encoded == null) prefs.remove(Keys.editorWordwrap) else prefs[Keys.editorWordwrap] = encoded
     }
 
-    suspend fun setEditorFontSize(size: Int) = context.panelDataStore.edit { it[Keys.editorFontSize] = size.coerceIn(10, 28) }
+    suspend fun setEditorFontSize(size: Int): Boolean = write { it[Keys.editorFontSize] = size.coerceIn(10, 28) }
 
-    suspend fun setEditorShowWhitespace(on: Boolean) = context.panelDataStore.edit { it[Keys.editorShowWhitespace] = on }
+    suspend fun setEditorShowWhitespace(on: Boolean): Boolean = write { it[Keys.editorShowWhitespace] = on }
 
-    suspend fun setEditorMonospace(on: Boolean) = context.panelDataStore.edit { it[Keys.editorMonospace] = on }
+    suspend fun setEditorMonospace(on: Boolean): Boolean = write { it[Keys.editorMonospace] = on }
 
-    suspend fun setEditorSymbolBar(on: Boolean) = context.panelDataStore.edit { it[Keys.editorSymbolBar] = on }
+    suspend fun setEditorSymbolBar(on: Boolean): Boolean = write { it[Keys.editorSymbolBar] = on }
 
-    suspend fun setEditorIndentGuide(on: Boolean) = context.panelDataStore.edit { it[Keys.editorIndentGuide] = on }
+    suspend fun setEditorIndentGuide(on: Boolean): Boolean = write { it[Keys.editorIndentGuide] = on }
 
-    suspend fun setEditorMagnifier(on: Boolean) = context.panelDataStore.edit { it[Keys.editorMagnifier] = on }
+    suspend fun setEditorMagnifier(on: Boolean): Boolean = write { it[Keys.editorMagnifier] = on }
 
     /**
      * 编辑器「流畅模式」三态：`null` = 恢复「按文件大小自动」（超过阈值自动开），
      * `true` / `false` = 用户显式选择（此后不再自动切换）。
      */
-    suspend fun setEditorFluentMode(on: Boolean?) = context.panelDataStore.edit { prefs ->
+    suspend fun setEditorFluentMode(on: Boolean?): Boolean = write { prefs ->
         val encoded = encodeTriState(on)
         if (encoded == null) prefs.remove(Keys.editorFluentMode) else prefs[Keys.editorFluentMode] = encoded
     }
 
     /** 编辑器配色：`""` = 跟随应用浅深色，`light` / `dark` = 固定主题。 */
-    suspend fun setEditorTheme(theme: String) = context.panelDataStore.edit {
+    suspend fun setEditorTheme(theme: String): Boolean = write {
         it[Keys.editorTheme] = sanitizeEditorTheme(theme)
     }
 
     // ---------------------------------------------------------------- 传输控制（v2.7.0）
 
     /** 传输限速（字节/秒；0 = 不限）。未知档位一律回落「不限」。 */
-    suspend fun setRateLimitBytesPerSec(bytesPerSecond: Long) = context.panelDataStore.edit {
+    suspend fun setRateLimitBytesPerSec(bytesPerSecond: Long): Boolean = write {
         it[Keys.rateLimitBps] = com.u707t.panelfm.core.common.RateLimitPresets.sanitize(bytesPerSecond)
     }
 
     /** 仅 Wi-Fi 下传输 */
-    suspend fun setTransferWifiOnly(on: Boolean) = context.panelDataStore.edit {
+    suspend fun setTransferWifiOnly(on: Boolean): Boolean = write {
         it[Keys.transferWifiOnly] = on
     }
 
     /** 「仅 Wi-Fi」子开关：VPN 下也允许传输（A5） */
-    suspend fun setTransferAllowVpn(on: Boolean) = context.panelDataStore.edit {
+    suspend fun setTransferAllowVpn(on: Boolean): Boolean = write {
         it[Keys.transferAllowVpn] = on
     }
 
     /** 传输完成后发系统通知 */
-    suspend fun setNotifyOnTransferDone(on: Boolean) = context.panelDataStore.edit {
+    suspend fun setNotifyOnTransferDone(on: Boolean): Boolean = write {
         it[Keys.notifyTransferDone] = on
     }
 
     /** 恢复上次的标签页 */
-    suspend fun setRestoreTabs(on: Boolean) = context.panelDataStore.edit {
+    suspend fun setRestoreTabs(on: Boolean): Boolean = write {
         it[Keys.restoreTabs] = on
     }
 
     /** 记住每个窗格的活动标签下标（标签页列表在 `tab_session`，这里只存「选中的是哪个」）。 */
-    suspend fun saveActiveTabs(left: Int, right: Int) = context.panelDataStore.edit {
+    suspend fun saveActiveTabs(left: Int, right: Int): Boolean = write {
         it[Keys.activeTabLeft] = left.coerceAtLeast(0)
         it[Keys.activeTabRight] = right.coerceAtLeast(0)
     }
 
     suspend fun activeTabs(): Pair<Int, Int> = runCatching {
         val p = context.panelDataStore.data.first()
-        (p[Keys.activeTabLeft] ?: 0) to (p[Keys.activeTabRight] ?: 0)
+        (read(p, Keys.activeTabLeft) ?: 0) to (read(p, Keys.activeTabRight) ?: 0)
     }.getOrDefault(0 to 0)
 
     // ---------------------------------------------------------------- 阅读位置与排版（v2.7.0）
@@ -519,14 +584,53 @@ class PrefsStore(private val context: Context) {
     /** 一次阅读位置：章 / 页下标 + 百分比。 */
     data class ReadingPosition(val index: Int, val fraction: Float, val at: Long)
 
-    private fun positionKey(uri: String) =
-        stringPreferencesKey("reader_pos_" + com.u707t.panelfm.core.common.sha1Hex(uri.toByteArray()))
+    // 键名同源于 [ReaderPositionRetention.PREFIX]（回收逻辑按前缀筛键，两处不能各写一份）
+    private fun positionKey(uri: String) = stringPreferencesKey(
+        ReaderPositionRetention.keyName(com.u707t.panelfm.core.common.sha1Hex(uri.toByteArray())),
+    )
 
-    suspend fun saveReadingPosition(uri: String, index: Int, fraction: Float) {
-        runCatching {
-            val encoded = "$index|${fraction.coerceIn(0f, 1f)}|${System.currentTimeMillis()}"
-            context.panelDataStore.edit { it[positionKey(uri)] = encoded }
+    /**
+     * 记住一次阅读位置。
+     *
+     * [finished] 由**调用方按整本书的语义**判定（EPUB：最后一章滚到底；PDF：停在最后一页）：
+     *   - EPUB 的 [fraction] 是**章内滚动比例**，不是整书进度。旧实现把 `fraction >= 0.99`
+     *     当「读完」→ 把第 3 章滚到底就删掉整本的续读点，下次打开回到第 1 章 0%
+     *     ——静默的进度丢失，比不清理更糟（审计 P1-1）；
+     *   - PDF 停在最后一页也删（读完的语义），但页数解析不到时不会误判。
+     * 不传 [finished]（默认 false）= 永不自动清理，增长由 [ReaderPositionRetention.MAX_ENTRIES]
+     * 兜住，所以也不会回到「只增不减」。
+     *
+     * 另：键数超过 [ReaderPositionRetention.MAX_ENTRIES] 时，在**同一次** edit 里按时间戳裁掉最旧的。
+     */
+    suspend fun saveReadingPosition(
+        uri: String,
+        index: Int,
+        fraction: Float,
+        finished: Boolean = false,
+    ): Boolean {
+        if (finished) {
+            // 读完了：不留位置，并把这本的旧键删掉（返回值直通「有没有删掉」）
+            return clearReadingPosition(uri)
         }
+        val encoded = "$index|${fraction.coerceIn(0f, 1f)}|${System.currentTimeMillis()}"
+        return write { prefs ->
+            prefs[positionKey(uri)] = encoded
+            pruneReaderPositions(prefs)
+        }
+    }
+
+    /** 只留最近 [ReaderPositionRetention.MAX_ENTRIES] 条位置记录（同一事务内完成，不额外 IO）。 */
+    @Suppress("UNCHECKED_CAST")
+    private fun pruneReaderPositions(prefs: MutablePreferences) {
+        // asMap() 是内部 map 的活视图：先 filter 出副本，再边遍历边删才不会并发修改
+        val entries = prefs.asMap().entries
+            .filter { it.key.name.startsWith(ReaderPositionRetention.PREFIX) }
+        val overflow = ReaderPositionRetention.overflow(entries.size)
+        if (overflow <= 0) return
+        entries
+            .sortedBy { ReaderPositionRetention.timestampOf(it.value) }
+            .take(overflow)
+            .forEach { (key, _) -> prefs.remove(key as Preferences.Key<String>) }
     }
 
     suspend fun readingPosition(uri: String): ReadingPosition? = runCatching {
@@ -540,14 +644,13 @@ class PrefsStore(private val context: Context) {
         )
     }.getOrNull()
 
-    suspend fun clearReadingPosition(uri: String) {
-        runCatching { context.panelDataStore.edit { it.remove(positionKey(uri)) } }
-    }
+    suspend fun clearReadingPosition(uri: String): Boolean =
+        write { it.remove(positionKey(uri)) }
 
     /** EPUB 排版：字号档 0..3 / 行距档 0..2 / 主题 paper·sepia·night。 */
     data class EpubStyle(val fontScale: Int = 1, val lineHeight: Int = 1, val theme: String = "paper")
 
-    suspend fun setEpubStyle(style: EpubStyle) = context.panelDataStore.edit { p ->
+    suspend fun setEpubStyle(style: EpubStyle): Boolean = write { p ->
         p[Keys.epubFontScale] = style.fontScale.coerceIn(0, 3)
         p[Keys.epubLineHeight] = style.lineHeight.coerceIn(0, 2)
         p[Keys.epubTheme] = sanitizeEpubTheme(style.theme)
@@ -565,7 +668,7 @@ class PrefsStore(private val context: Context) {
     /** PDF 视图：缩放档（1.0 / 1.5 / 2 / 3 / 4）+ 夜间反色。 */
     data class PdfView(val zoom: Float = 1f, val nightMode: Boolean = false)
 
-    suspend fun setPdfView(view: PdfView) = context.panelDataStore.edit { p ->
+    suspend fun setPdfView(view: PdfView): Boolean = write { p ->
         p[Keys.pdfZoom] = view.zoom.coerceIn(PDF_ZOOM_MIN, PDF_ZOOM_MAX)
         p[Keys.pdfNight] = view.nightMode
     }
@@ -593,9 +696,9 @@ class PrefsStore(private val context: Context) {
      * MT 的输入框历史（`app:recordKey`）：记一条历史（去重、最近在前、最多 [limit] 条）。
      * 键名用 [RecordKeys] 里的常量，与 MT 的资源键保持一致。
      */
-    suspend fun addInputHistory(key: String, value: String, limit: Int = 12) = context.panelDataStore.edit { prefs ->
+    suspend fun addInputHistory(key: String, value: String, limit: Int = 12): Boolean = write { prefs ->
         val v = value.trim()
-        if (v.isEmpty()) return@edit
+        if (v.isEmpty()) return@write
         val all = (prefs[Keys.inputHistory] ?: emptySet()).filterNot { it.startsWith("$key|") }
         val old = (prefs[Keys.inputHistory] ?: emptySet())
             .firstOrNull { it.startsWith("$key|") }
@@ -607,21 +710,21 @@ class PrefsStore(private val context: Context) {
         prefs[Keys.inputHistory] = (all + "$key|" + merged.joinToString("\u0001")).toSet()
     }
 
-    suspend fun addSearchQuery(query: String) = context.panelDataStore.edit { prefs ->
+    suspend fun addSearchQuery(query: String): Boolean = write { prefs ->
         val q = query.trim()
-        if (q.isEmpty()) return@edit
+        if (q.isEmpty()) return@write
         val old = (prefs[Keys.searchHistory] ?: "").split('\n').filter { it.isNotBlank() }
         prefs[Keys.searchHistory] = (listOf(q) + old.filterNot { it == q }).take(10).joinToString("\n")
     }
 
     /** 清空某个 recordKey 的历史（网络工具箱 Ping 的「清空历史」入口用） */
-    suspend fun clearInputHistory(key: String) = context.panelDataStore.edit { prefs ->
+    suspend fun clearInputHistory(key: String): Boolean = write { prefs ->
         prefs[Keys.inputHistory] = (prefs[Keys.inputHistory] ?: emptySet())
             .filterNot { it.startsWith("$key|") }
             .toSet()
     }
 
-    suspend fun saveLastPaths(left: String?, right: String?) = context.panelDataStore.edit { prefs ->
+    suspend fun saveLastPaths(left: String?, right: String?): Boolean = write { prefs ->
         if (left == null) prefs.remove(Keys.lastLeft) else prefs[Keys.lastLeft] = left
         if (right == null) prefs.remove(Keys.lastRight) else prefs[Keys.lastRight] = right
     }
@@ -645,9 +748,7 @@ class PrefsStore(private val context: Context) {
      */
     suspend fun saveLastOpenedPreview(mode: String, uri: String): Long {
         val at = System.currentTimeMillis()
-        context.panelDataStore.edit { prefs ->
-            prefs[Keys.lastOpenedPreview] = "$mode|$uri|$at"
-        }
+        write { prefs -> prefs[Keys.lastOpenedPreview] = "$mode|$uri|$at" }
         return at
     }
 
@@ -657,16 +758,19 @@ class PrefsStore(private val context: Context) {
      * 进程如果在加载期间被系统杀掉（ANR / OOM / 卡死），租约还留着 —— 下次启动据此
      * 判定「上次打开没走完」，跳过自动恢复再试一遍同一个文件（v2.8.8 循环闪退修复）。
      */
-    suspend fun markPreviewOpenLease(at: Long) = context.panelDataStore.edit { prefs ->
+    suspend fun markPreviewOpenLease(at: Long): Boolean = write { prefs ->
         prefs[Keys.previewOpenLease] = at
     }
 
     /** 撤回加载租约。传 null 无条件清；传时间只清仍是这次打开的那条（避免误删新记录）。 */
-    suspend fun clearPreviewOpenLease(expectedAt: Long? = null) = context.panelDataStore.edit { prefs ->
+    suspend fun clearPreviewOpenLease(expectedAt: Long? = null): Boolean = write { prefs ->
         if (expectedAt == null || prefs[Keys.previewOpenLease] == expectedAt) prefs.remove(Keys.previewOpenLease)
     }
 
-    suspend fun previewOpenLease(): Long? = context.panelDataStore.data.first()[Keys.previewOpenLease]
+    suspend fun previewOpenLease(): Long? = runCatching {
+        val p = context.panelDataStore.data.first()
+        read(p, Keys.previewOpenLease)
+    }.getOrNull()
 
     /**
      * 用户主动离开预览（返回）→ 不再是「打开着的文件」，下次启动不自动跳回。
@@ -676,14 +780,15 @@ class PrefsStore(private val context: Context) {
      * （2026-10-08 重审 §2）。
      * [expectedAt] 用于启动恢复：连保存时间一起匹配，避免清掉稍后手动打开同一 URI 的记录。
      */
-    suspend fun clearLastOpenedPreview(expectedUri: String? = null, expectedAt: Long? = null) = context.panelDataStore.edit { prefs ->
-        if (expectedUri == null) {
-            prefs.remove(Keys.lastOpenedPreview)
-            return@edit
+    suspend fun clearLastOpenedPreview(expectedUri: String? = null, expectedAt: Long? = null): Boolean =
+        write { prefs ->
+            if (expectedUri == null) {
+                prefs.remove(Keys.lastOpenedPreview)
+                return@write
+            }
+            val raw = prefs[Keys.lastOpenedPreview] ?: return@write
+            if (previewRecordMatches(raw, expectedUri, expectedAt)) prefs.remove(Keys.lastOpenedPreview)
         }
-        val raw = prefs[Keys.lastOpenedPreview] ?: return@edit
-        if (previewRecordMatches(raw, expectedUri, expectedAt)) prefs.remove(Keys.lastOpenedPreview)
-    }
 
     suspend fun lastOpenedPreview(): LastOpened? =
         context.panelDataStore.data.first()[Keys.lastOpenedPreview]?.let { raw ->
@@ -698,7 +803,7 @@ class PrefsStore(private val context: Context) {
             )
         }
 
-    suspend fun setHomePath(uri: String?) = context.panelDataStore.edit { prefs ->
+    suspend fun setHomePath(uri: String?): Boolean = write { prefs ->
         if (uri == null) prefs.remove(Keys.homePath) else prefs[Keys.homePath] = uri
     }
 }

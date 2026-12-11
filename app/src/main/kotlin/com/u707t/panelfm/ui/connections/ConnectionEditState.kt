@@ -189,7 +189,21 @@ internal class ConnectionEditState(
         }
     }
 
-    fun buildSecret(): String? = ConnectionSecrets.build(type, password, keyPassphrase, jumpPassword)
+    /**
+     * 保存：由表单值构建要写入 SecretStore 的字符串（null = 清除）。
+     *
+     * 私钥模式（SFTP + KEY）**不写登录密码**（审计 🔵8）：此时密码框在
+     * `ConnectionFormSections` 里是「显示为空 + disabled」，但 `state.password` 仍保留着回填的
+     * 旧口令，`buildSecret()` 会把它原样写回去 —— 用户既看不出、也没有任何清掉它的途径。
+     * KEY 认证只消费私钥口令 / 跳板机口令，登录密码在这一支里没有被读取的地方（见
+     * `SftpSession` 的 `SftpAuth.KEY` 分支），所以这里直接丢弃是等价且可预期的。
+     */
+    fun buildSecret(): String? = ConnectionSecrets.build(
+        type = type,
+        password = if (type == ConnectionType.SFTP && sftpAuth == SftpAuth.KEY) "" else password,
+        keyPassphrase = keyPassphrase,
+        jumpPassword = jumpPassword,
+    )
 
     fun buildConfig(id: Long = existing?.id ?: 0L): ConnectionConfig = ConnectionConfig(
         id = id,
@@ -201,5 +215,10 @@ internal class ConnectionEditState(
         basePath = configBasePath(type, basePath),
         group = group.trim(),
         options = buildOptions(),
+        // `sortOrder` / `lastUsedAt` 不是表单字段（审计 🔵7）：必须从既有配置带过来。
+        // 少了这两行，`ConnectionDao.updateWithSecret` 的整行覆盖会把拖拽排序与
+        // `AppContainer` 每次连接成功写下的 `touch()` 时间一起清零 —— 编辑保存一次就归零。
+        sortOrder = existing?.sortOrder ?: 0,
+        lastUsedAt = existing?.lastUsedAt ?: 0L,
     )
 }

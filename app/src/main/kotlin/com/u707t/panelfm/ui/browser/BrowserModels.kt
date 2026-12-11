@@ -148,6 +148,15 @@ data class PaneState(
     val unfilteredItems: List<FileMetadata> = emptyList(),
     /** 用户改变过此窗格的位置；后台刷新与启动恢复不置位。 */
     val hasNavigated: Boolean = false,
+    /**
+     * **非破坏性**加载失败提示（🟡2「同一目录的刷新失败」）。
+     *
+     * 与 [error] 的分工：[error] = 目录里什么都没加载出来（整屏错误页 + 重试），
+     * 这里 = 列表仍是上一次成功的内容，只是这次刷新没成功（顶部一条可重试的提示）。
+     * 旧实现不分这两种情况，一律清空 items / selection 并置 [error] —— 一次网络抖动
+     * 就把用户正在看的目录清成「空文件夹」，选择集一起消失。
+     */
+    val errorNotice: String? = null,
 ) {
     val tab: PaneTab get() = tabs.getOrElse(activeTab) { tabs.first() }
     val uri: VfsUri get() = tab.uri
@@ -165,6 +174,8 @@ data class PaneState(
             loading = false,
             loadProgress = null,
             error = null,
+            // 这次刷新成功了：上一条「刷新失败」提示必须跟着消失
+            errorNotice = null,
             space = space,
             loadedUri = VfsUris.stripped(uri).toString(),
             selectionAnchor = null,

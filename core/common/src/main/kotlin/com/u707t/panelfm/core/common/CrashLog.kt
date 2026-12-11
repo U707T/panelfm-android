@@ -4,8 +4,10 @@ import android.os.Build
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
@@ -29,7 +31,25 @@ object CrashLog {
     /** 单条日志的最大字符数（递归异常 / 超长 `Caused by` 链能到几十 MB）。 */
     private const val MAX_CHARS = 120_000
 
-    private val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT)
+    /**
+     * 文件名的毫秒时间戳格式：`crash-<yyyyMMdd-HHmmss-SSS>-<来源>.txt`（既有命名，docs 与排查流程依赖）。
+     *
+     * 用不可变的 [DateTimeFormatter]：旧实现是共享的 `SimpleDateFormat`，而 [record] 会被
+     * 崩溃线程、`AppContainer` 的 `CoroutineExceptionHandler`、主线程**同时**调用 ——
+     * `SimpleDateFormat` 内部有可变 `Calendar`，并发 `format()` 会产出错乱时间戳甚至抛
+     * `ArrayIndexOutOfBoundsException`，而整段又在 `runCatching` 里，异常被吞 →
+     * release 下唯一的闪退取证手段静默失效。
+     */
+    private val fileStamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS", Locale.ROOT)
+
+    /** 日志正文里的人读时间（同样用不可变实例，避免再引入共享 `SimpleDateFormat`）。 */
+    private val wallClock = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
+
+    /** 串行化「生成文件名 + 裁剪 + 写文件」三步：`trim()` 的 listFiles/delete 与写盘必须是一个整体。 */
+    private val writeLock = Any()
+
+    /** 上一次用于文件名的毫秒值；并发调用落在同一毫秒时顺延，保证文件名唯一（不覆盖别人的日志）。 */
+    private var lastStampMillis = 0L
 
     @Volatile
     private var dir: File? = null
@@ -65,16 +85,23 @@ object CrashLog {
     /**
      * 记录一条异常。[tag] 区分来源（`uncaught` / `coroutine` / 业务名）。
      *
+     * 线程安全：崩溃线程、协程异常处理器、主线程会并发调用；落盘在 [writeLock] 内串行，
+     * 同一毫秒的多次调用按下标顺延，文件名唯一。
+     *
      * @return 写出的文件；失败（磁盘满 / 无目录）返回 null，调用方不需要关心。
      */
     fun record(tag: String, throwable: Throwable, thread: String = "-", extra: String? = null): File? {
         val target = dir ?: return null
         return runCatching {
-            target.mkdirs()
-            trim(target)
-            val file = File(target, "$PREFIX${stamp.format(Date())}-$tag.txt")
-            file.writeText(describe(tag, throwable, thread, extra))
-            file
+            // 先在锁外把堆栈序列化好（可能很长），锁内只做文件名 + 裁剪 + 写盘
+            val text = describe(tag, throwable, thread, extra)
+            synchronized(writeLock) {
+                target.mkdirs()
+                trim(target)
+                val file = File(target, "$PREFIX${nextFileStamp()}-$tag.txt")
+                file.writeText(text)
+                file
+            }
         }.getOrNull()
     }
 
@@ -104,12 +131,28 @@ object CrashLog {
 
     /** 只保留最新 [MAX_FILES] 条（写新文件前先裁剪，避免日志把缓存写满）。 */
     private fun trim(target: File) {
-        runCatching {
-            target.listFiles { f -> f.isFile && f.name.startsWith(PREFIX) }
-                ?.sortedByDescending { it.name }
-                ?.drop(MAX_FILES - 1)
-                ?.forEach { it.delete() }
+        // listFiles + delete 也是「读目录再删」，与并发写同一目录必须互斥（可重入，record 已持有）
+        synchronized(writeLock) {
+            runCatching {
+                target.listFiles { f -> f.isFile && f.name.startsWith(PREFIX) }
+                    ?.sortedByDescending { it.name }
+                    ?.drop(MAX_FILES - 1)
+                    ?.forEach { it.delete() }
+            }
         }
+    }
+
+    /**
+     * 下一个文件名时间戳。调用方须持有 [writeLock]。
+     *
+     * 同一毫秒内的并发 `record()` 会顺延 1ms —— 文件名因此唯一，**格式不变**
+     * （旧实现同毫秒同来源会直接互相覆盖 = 丢日志）。
+     */
+    private fun nextFileStamp(): String {
+        var millis = System.currentTimeMillis()
+        if (millis <= lastStampMillis) millis = lastStampMillis + 1
+        lastStampMillis = millis
+        return Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).format(fileStamp)
     }
 
     private fun describe(tag: String, throwable: Throwable, thread: String, extra: String?): String {
@@ -117,7 +160,7 @@ object CrashLog {
         PrintWriter(sw).use { throwable.printStackTrace(it) }
         val stack = sw.toString()
         return buildString {
-            append("时间   ").append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(Date())).append('\n')
+            append("时间   ").append(LocalDateTime.now().format(wallClock)).append('\n')
             append("来源   ").append(tag).append("  (thread=").append(thread).append(")\n")
             append("设备   ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
                 .append(" · Android ").append(Build.VERSION.RELEASE)

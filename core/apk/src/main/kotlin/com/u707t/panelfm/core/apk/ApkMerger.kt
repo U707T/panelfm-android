@@ -22,11 +22,18 @@ import java.util.zip.ZipOutputStream
  */
 internal object ApkMerger {
 
+    /**
+     * @param minSdk 合并时从 base 清单里读到的 `minSdkVersion`（读不出来 = null）。
+     *               签名阶段必须用这个值，不能用 [ApkBundleReader.inspect] 那条限量扫描的结果 ——
+     *               inspect 只扫前 8 MB / 4096 个条目，清单排在打包顺序后面就读不到，
+     *               兜底猜 26 会让真实 minSdk < 24 的产物跳过 v1 签名，Android 6 及以下装不上。
+     */
     data class Stats(
         val writtenEntries: Int,
         val libEntries: Int,
         val dexEntries: Int,
         val manifestChanges: List<String>,
+        val minSdk: Int? = null,
     )
 
     private val SIGNATURE_FILES =
@@ -41,7 +48,6 @@ internal object ApkMerger {
         output: File,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): Stats {
-        val total = baseApk.length() + splits.sumOf { it.length() }
         var done = 0L
         var written = 0
         var libs = 0
@@ -58,6 +64,9 @@ internal object ApkMerger {
             // extractNativeLibs=false 时 .so 必须不压缩（系统直接 mmap APK 里的库）
             val storeLibs = info?.extractNativeLibs == false
             var dexNext = nextDexIndex(baseZip)
+            // 进度分母 = 会被写出的条目的**解压后**大小之和。旧实现用压缩后的文件长度当分母，
+            // 而 done 累加的是解压字节，压缩比 2~4 倍时进度很快就饱和到 1.0，UI 停在 85%
+            val total = expectedBytes(baseZip, splits, keptAbis, patch.bytes.size.toLong())
 
             AlignedZipOutputStream(BufferedOutputStream(FileOutputStream(output), 512 * 1024)).use { zos ->
                 for (entry in baseZip.entries()) {
@@ -107,9 +116,55 @@ internal object ApkMerger {
                     }
                 }
             }
-            return Stats(written, libs, dexes, patch.changes)
+            // 分母是估算（按条目名去重，dex 改名接续都照写出口径算），收尾时对齐一次，避免差几字节停住
+            if (total > 0) onProgress(total, total)
+            return Stats(written, libs, dexes, patch.changes, info?.minSdk)
         }
     }
+
+    /** 会被写出的条目的解压后字节之和（与写出口径一致：同样的过滤、同样的去重与 dex 改名） */
+    private fun expectedBytes(
+        baseZip: ZipFile,
+        splits: List<File>,
+        keptAbis: Set<String>?,
+        patchedManifestBytes: Long,
+    ): Long {
+        var total = 0L
+        val names = HashSet<String>()
+        for (entry in baseZip.entries()) {
+            if (entry.isDirectory) continue
+            if (SIGNATURE_FILES.matches(entry.name)) continue
+            if (!abiAllowed(entry.name, keptAbis)) continue
+            names += entry.name
+            total += if (entry.name == "AndroidManifest.xml") patchedManifestBytes else entrySize(entry)
+        }
+        var dexNext = nextDexIndex(baseZip)
+        for (split in splits) {
+            ZipFile(split).use { splitZip ->
+                for (entry in splitZip.entries()) {
+                    if (entry.isDirectory) continue
+                    val name = entry.name
+                    if (name == "AndroidManifest.xml" || name == "resources.arsc") continue
+                    if (name.startsWith("res/")) continue
+                    if (name.startsWith("META-INF/") && !name.startsWith("META-INF/services/")) continue
+                    if (!abiAllowed(name, keptAbis)) continue
+                    val target = if (DEX_NAME.matches(name)) {
+                        val index = dexNext++
+                        if (index <= 1) "classes.dex" else "classes$index.dex"
+                    } else {
+                        name
+                    }
+                    if (target in names) continue
+                    names += target
+                    total += entrySize(entry)
+                }
+            }
+        }
+        return total
+    }
+
+    /** 解压后大小未知（-1）时按 0 计：宁可比实际少一点，也不会出现负数分母 */
+    private fun entrySize(entry: ZipEntry): Long = if (entry.size > 0) entry.size else 0L
 
     /** Keep the resource table mmap-ready even before apksig realigns the final APK. */
     private class AlignedZipOutputStream private constructor(private val counter: CountingOutputStream) : ZipOutputStream(counter) {

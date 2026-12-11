@@ -210,8 +210,10 @@ fun BrowserController.extractTo(side: PaneSide, destDir: VfsUri, overrideSources
     }
     // 先入队再提示：被门禁拒绝（仅 Wi-Fi）时 enqueueGuarded 自己会给出原因，
     // 旧顺序会先弹一句「解压 N 项 → …」，然后什么都没有。
-    if (enqueueGuarded(transferRequest(sources, destDir, TransferOp.COPY)) == null) return
-    showStatus("解压 ${sources.size} 项 → ${destDir.displayPath}")
+    // 走 enqueueDetailed 是为了区分「新建任务」与「合并到进行中的任务」：后者已有提示，
+    // 再弹一次「解压 N 项 → …」会把「已合并」盖掉，用户以为又排了一份。
+    val enqueued = enqueueDetailed(transferRequest(sources, destDir, TransferOp.COPY)) ?: return
+    if (!enqueued.merged) showStatus("解压 ${sources.size} 项 → ${destDir.displayPath}")
     clearSelection(side)
 }
 
@@ -270,10 +272,10 @@ fun BrowserController.extractArchiveTo(item: FileMetadata, destDir: VfsUri, ownF
             }
             // 压缩包挂载的**根 URI**（整包内容都在它下面）
             val root = com.u707t.panelfm.core.vfs.archive.ArchiveVfs.uriFor(item.uri, vfs.kind)
-            if (enqueueGuarded(transferRequest(listOf(root), target, TransferOp.COPY)) == null) {
-                return@launchBusy
-            }
-            showStatus("解压 ${item.name} → ${target.displayPath}")
+            // 同上：被合并到进行中的任务时已有「已合并」提示，不要再报一次「解压 … → …」
+            val enqueued = enqueueDetailed(transferRequest(listOf(root), target, TransferOp.COPY))
+                ?: return@launchBusy
+            if (!enqueued.merged) showStatus("解压 ${item.name} → ${target.displayPath}")
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -352,17 +354,62 @@ fun BrowserController.testArchive(side: PaneSide) {
 
 // ------------------------------------------------------------------ 压缩包内写操作（MT：添加/删除/重命名）
 
-private suspend fun BrowserController.archiveEditor(side: PaneSide): com.u707t.panelfm.core.vfs.archive.ZipEditor? {
-    val pane = pane(side)
-    if (pane.uri.scheme != "archive") return null
-    val encoded = com.u707t.panelfm.core.vfs.archive.ArchiveVfs.parseEncodedHost(pane.uri.path) ?: return null
-    val host = runCatching { VfsUri.parse(VfsUri.decodeHost(encoded)) }.getOrNull() ?: return null
+/** 压缩包内部 URI → 宿主压缩包 URI；不在包内 / 解析失败 → null（规则见 [archiveEncodedHostOf]）。 */
+internal fun archiveHostUriOf(uri: VfsUri): VfsUri? {
+    if (uri.scheme != "archive") return null
+    val encoded = archiveEncodedHostOf(uri.path) ?: return null
+    return runCatching { VfsUri.parse(VfsUri.decodeHost(encoded)) }.getOrNull()
+}
+
+/**
+ * 取包内写操作要用的编辑器。
+ *
+ * [host] 必须是**发起那一刻冻结**的宿主压缩包 URI（见各写操作里的 `frozen`）：旧实现在这里
+ * 重新读 `pane(side).uri`，而 [AppContainer.openArchive] 是 suspend —— 远程包「源版本不可靠」时
+ * 会丢弃缓存整包重下（`AppContainer.kt:652-701`），这期间用户切到别的包 / 切出压缩包，
+ * 写操作就会落到错的包上或整段静默退出。
+ *
+ * 返回 null 时**一定给出提示**：旧实现在「不在压缩包里」时直接 return null，调用方
+ * `?: return@launchBusy` 静默退出，用户以为改成功了。
+ */
+private suspend fun BrowserController.archiveEditor(host: VfsUri?): com.u707t.panelfm.core.vfs.archive.ZipEditor? {
+    if (host == null) {
+        showStatus("当前不在压缩包内")
+        return null
+    }
     val vfs = container.openArchive(host)
     if (vfs.kind != com.u707t.panelfm.core.vfs.archive.ArchiveVfs.ArchiveKind.ZIP) {
         showStatus("只有 ZIP 支持内部修改（7z/tar 为只读）")
         return null
     }
     return com.u707t.panelfm.core.vfs.archive.ZipEditor(vfs, container.locator)
+}
+
+/**
+ * 写操作开始前复核「窗格是否还在发起时那个压缩包」。
+ *
+ * 不一致 → 提示并返回 false（调用方中止）。**不能**靠 `pane.uri` 去反推条目路径，
+ * 条目路径一律由条目自身 URI 得出（[archiveEntryPathOf]）。
+ */
+private fun BrowserController.stillInSameArchive(side: PaneSide, frozen: VfsUri, action: String): Boolean {
+    val current = pane(side).uri
+    if (sameArchiveLocation(current.scheme, current.path, frozen.scheme, frozen.path)) return true
+    showStatus("窗格已离开原压缩包，本次$action 已取消（请回到该压缩包内重新操作）")
+    return false
+}
+
+/**
+ * commit 之后才被取消（[com.u707t.panelfm.core.vfs.archive.ZipEditor.rewrite] 在回传成功后还有取消点）：
+ * 包可能已经改了，列表必须刷一次，否则用户看到的是旧索引、操作像是「没生效」。
+ *
+ * 取消已经生效，普通 suspend 调用会就地再抛 → 走 [kotlinx.coroutines.NonCancellable]
+ * （刷新本身不慢：内存里的挂载直接复用，只有远程包才会重下）。
+ */
+private suspend fun BrowserController.refreshArchiveAfterCancel(side: PaneSide) {
+    withContext(kotlinx.coroutines.NonCancellable) {
+        runCatching { refreshArchive(side) }
+            .onFailure { Logx.w("Browser", "取消后刷新压缩包失败：${it.message}") }
+    }
 }
 
 /**
@@ -381,6 +428,8 @@ private suspend fun BrowserController.rewriteArchive(
     remove: Set<String> = emptySet(),
     additions: List<Pair<String, VfsUri>> = emptyList(),
     rename: Map<String, String> = emptyMap(),
+    /** ② 回传阶段开始的回调：调用方据此判断「取消时包可能已经被改过」，需要补一次刷新 */
+    onUpload: () -> Unit = {},
 ) {
     report.note("① 本地重写临时副本（$what）…（原包未动，失败/取消不影响原包）")
     editor.rewrite(
@@ -391,8 +440,10 @@ private suspend fun BrowserController.rewriteArchive(
             when (stage) {
                 ZipEditStage.LOCAL_REWRITE ->
                     report.note("① 本地重写临时副本（$what）…（原包未动）")
-                ZipEditStage.UPLOAD ->
+                ZipEditStage.UPLOAD -> {
+                    onUpload()
                     report.note("② 回传并原子替换（$what）…（失败/取消时原包保持不变）")
+                }
             }
         },
     ) { done, total ->
@@ -406,29 +457,47 @@ private suspend fun BrowserController.rewriteArchive(
 }
 
 internal suspend fun BrowserController.refreshArchive(side: PaneSide) {
-    val pane = pane(side)
-    val encoded = com.u707t.panelfm.core.vfs.archive.ArchiveVfs.parseEncodedHost(pane.uri.path)
-    if (encoded != null) {
-        val host = runCatching { VfsUri.parse(VfsUri.decodeHost(encoded)) }.getOrNull()
-        if (host != null) {
-            // 先丢弃旧挂载（旧索引），再**重新挂载**——否则 load() 里 locator.find(archive://…)
-            // 找不到会话，面板会变成「未连接」（旧实现漏了重挂载这一步）。
-            // 已输入过的口令要保留（第 5 批 🔴1）：不然重写后刷新会把加密包退回「未输入口令」。
-            val password = container.archiveOf(host.toString())?.password
-            container.forgetArchive(host.toString())
-            runCatching { container.openArchive(host, password = password) }
-                .onFailure { showStatus("重新打开压缩包失败：${it.message}") }
-        }
+    val host = archiveHostUriOf(pane(side).uri)
+    if (host != null) {
+        // 先丢弃旧挂载（旧索引），再**重新挂载**——否则 load() 里 locator.find(archive://…)
+        // 找不到会话，面板会变成「未连接」（旧实现漏了重挂载这一步）。
+        // 已输入过的口令要保留（第 5 批 🔴1）：不然重写后刷新会把加密包退回「未输入口令」。
+        val password = container.archiveOf(host.toString())?.password
+        container.forgetArchive(host.toString())
+        runCatching { container.openArchive(host, password = password) }
+            .onFailure { showStatus("重新打开压缩包失败：${it.message}") }
     }
     load(side)
 }
 
 /** 删除压缩包内条目（整包重写）。第 5 批 🟡5：U4 接法 —— 进度 + 取消（取消不 commit 半成品）。 */
 fun BrowserController.deleteInsideArchive(side: PaneSide, items: List<FileMetadata>) {
+    // 🟡1：发起那一刻的位置必须冻结。删/改动的条目名一律由**条目自身 URI** 推导，
+    // 绝不拿「执行那一刻的窗格路径」反推（否则切目录就会删到同名的另一项）。
+    val frozen = pane(side).uri
     launchBusy("修改压缩包（删除 ${items.size} 项）") { report ->
-        val editor = archiveEditor(side) ?: return@launchBusy
-        val remove = items.map { entryPathOf(side, it) }.toSet()
-        rewriteArchive(report, editor, what = "删除 ${items.size} 项", remove = remove)
+        // 先做一次**无 suspend** 的同包预检：这时 `pane.uri` 已经被导航改掉时立刻退出，
+        // 不要为了一个注定要取消的操作去整包下载（`archiveEditor` 内部的 openArchive 可能很贵）。
+        if (!stillInSameArchive(side, frozen, "删除")) return@launchBusy
+        val editor = archiveEditor(archiveHostUriOf(frozen)) ?: return@launchBusy
+        // 下载期间用户仍可能导航：挂载回来后再复核一次
+        if (!stillInSameArchive(side, frozen, "删除")) return@launchBusy
+        val remove = items.map { archiveEntryPathOf(it.uri.path) }.filter { it.isNotEmpty() }.toSet()
+        if (remove.isEmpty()) {
+            showStatus("这些条目不在压缩包内，已跳过删除")
+            return@launchBusy
+        }
+        var uploadStarted = false
+        try {
+            rewriteArchive(
+                report, editor, what = "删除 ${items.size} 项", remove = remove,
+                onUpload = { uploadStarted = true },
+            )
+        } catch (e: CancellationException) {
+            // commit 之后才取消：包可能已经变了，旧索引留着会让用户以为「没删掉」
+            if (uploadStarted) refreshArchiveAfterCancel(side)
+            throw e
+        }
         showStatus("已从压缩包删除 ${items.size} 项")
         clearSelection(side)
         refreshArchive(side)
@@ -437,10 +506,26 @@ fun BrowserController.deleteInsideArchive(side: PaneSide, items: List<FileMetada
 
 /** 重命名压缩包内条目（完整路径，可改父目录 = 移动）。第 5 批 🟡5：U4 接法 —— 进度 + 取消。 */
 fun BrowserController.renameInsideArchive(side: PaneSide, item: FileMetadata, newFullPath: String) {
+    val frozen = pane(side).uri
     launchBusy("修改压缩包（重命名）") { report ->
-        val editor = archiveEditor(side) ?: return@launchBusy
-        val from = entryPathOf(side, item)
-        rewriteArchive(report, editor, what = "重命名", rename = mapOf(from to newFullPath.trimStart('/')))
+        if (!stillInSameArchive(side, frozen, "重命名")) return@launchBusy
+        val editor = archiveEditor(archiveHostUriOf(frozen)) ?: return@launchBusy
+        if (!stillInSameArchive(side, frozen, "重命名")) return@launchBusy
+        val from = archiveEntryPathOf(item.uri.path)
+        if (from.isEmpty()) {
+            showStatus("该项不在压缩包内，已取消重命名")
+            return@launchBusy
+        }
+        var uploadStarted = false
+        try {
+            rewriteArchive(
+                report, editor, what = "重命名", rename = mapOf(from to newFullPath.trimStart('/')),
+                onUpload = { uploadStarted = true },
+            )
+        } catch (e: CancellationException) {
+            if (uploadStarted) refreshArchiveAfterCancel(side)
+            throw e
+        }
         showStatus("已更新压缩包")
         refreshArchive(side)
     }
@@ -458,18 +543,46 @@ internal fun BrowserController.renameBatchInsideArchive(side: PaneSide, entries:
         showStatus("批量重命名：没有需要改名的项")
         return
     }
+    val frozen = pane(side).uri
     launchBusy("修改压缩包（重命名 ${entries.size} 项）") { report ->
-        val editor = archiveEditor(side) ?: return@launchBusy
-        val base = com.u707t.panelfm.core.vfs.archive.ArchiveVfs.parseInner(pane(side).uri.path)
-        val prefix = if (base.isEmpty()) "" else base.trimEnd('/') + "/"
+        if (!stillInSameArchive(side, frozen, "批量重命名")) return@launchBusy
+        val editor = archiveEditor(archiveHostUriOf(frozen)) ?: return@launchBusy
+        if (!stillInSameArchive(side, frozen, "批量重命名")) return@launchBusy
         val renames = LinkedHashMap<String, String>(entries.size * 2)
+        var skipped = 0
         entries.forEach { entry ->
-            // 条目名是「包内相对路径」：rename 表用完整条目名，才能连目录带子项一起移动
-            renames["$prefix${entry.source.name}".trimStart('/')] = "$prefix${entry.newName}".trimStart('/')
+            // 🟡1：条目名是「包内相对路径」，前缀必须取**该条目自己所在目录**
+            // （旧实现取执行那一刻的窗格路径：切过目录就整批改到错的目录，甚至覆盖同名条目）。
+            val from = archiveEntryPathOf(entry.source.uri.path)
+            if (from.isEmpty()) {
+                // 与单条重命名对称：不在包内要说出来，不能静默少改几个
+                skipped++
+                return@forEach
+            }
+            val prefix = from.substringBeforeLast('/', "")
+            val to = (if (prefix.isEmpty()) entry.newName else "$prefix/${entry.newName}").trimStart('/')
+            renames[from] = to
+        }
+        if (renames.isEmpty()) {
+            showStatus("这些条目不在压缩包内，已跳过批量重命名")
+            return@launchBusy
         }
         report.note("正在重写压缩包（重命名 ${renames.size} 项）…")
-        rewriteArchive(report, editor, what = "重命名 ${renames.size} 项", rename = renames)
-        showStatus("已更新压缩包（重命名 ${renames.size} 项）")
+        var uploadStarted = false
+        try {
+            rewriteArchive(
+                report, editor, what = "重命名 ${renames.size} 项", rename = renames,
+                onUpload = { uploadStarted = true },
+            )
+        } catch (e: CancellationException) {
+            if (uploadStarted) refreshArchiveAfterCancel(side)
+            throw e
+        }
+        // P8：被跳过的条目要报出来（与单条重命名对称），否则「预览 N 项、只改了 N-1 项」看不出原因
+        showStatus(
+            if (skipped > 0) "已更新压缩包（重命名 ${renames.size} 项，$skipped 项不在包内已跳过）"
+            else "已更新压缩包（重命名 ${renames.size} 项）"
+        )
         clearSelection(side)
         refreshArchive(side)
     }
@@ -489,25 +602,36 @@ fun BrowserController.addToArchive(side: PaneSide) {
         )
         return
     }
+    // 添加的落点按**发起那一刻**的包内目录算（🟡1 同类问题：期间导航会让文件落错目录）
+    val frozen = pane(side).uri
     launchBusy("修改压缩包（添加 ${sources.size} 项）") { report ->
-        val editor = archiveEditor(side) ?: return@launchBusy
-        val inner = com.u707t.panelfm.core.vfs.archive.ArchiveVfs.parseInner(pane(side).uri.path)
+        if (!stillInSameArchive(side, frozen, "添加")) return@launchBusy
+        val editor = archiveEditor(archiveHostUriOf(frozen)) ?: return@launchBusy
+        if (!stillInSameArchive(side, frozen, "添加")) return@launchBusy
+        val inner = archiveInnerPathOf(frozen.path)
         report.note("正在添加 ${sources.size} 项到压缩包…")
         val additions = sources.map { uri ->
             val name = (if (inner.isEmpty()) "" else "$inner/") + uri.name
             name to uri
         }
-        rewriteArchive(report, editor, what = "添加 ${sources.size} 项", additions = additions)
+        var uploadStarted = false
+        try {
+            rewriteArchive(
+                report, editor, what = "添加 ${sources.size} 项", additions = additions,
+                onUpload = { uploadStarted = true },
+            )
+        } catch (e: CancellationException) {
+            if (uploadStarted) refreshArchiveAfterCancel(side)
+            throw e
+        }
         showStatus("已添加 ${sources.size} 项到压缩包")
         refreshArchive(side)
     }
 }
 
-private fun BrowserController.entryPathOf(side: PaneSide, item: FileMetadata): String {
-    val base = com.u707t.panelfm.core.vfs.archive.ArchiveVfs.parseInner(pane(side).uri.path)
-    val rel = item.name
-    return (if (base.isEmpty()) rel else "$base/$rel").trimStart('/')
-}
+// 条目路径推导见 [archiveEntryPathOf]（BrowserPureLogic.kt）：
+// 只依赖条目自身 URI，与「执行那一刻的窗格路径」无关 —— 旧实现 `entryPathOf(side, item)`
+// 用 `parseInner(pane(side).uri.path) + item.name` 反推，切目录后会删/改到同名的另一项。
 
 /** 压缩到当前目录（MT 的「压缩」）：支持 zip / 7z / tar / tar.gz / tar.bz2 */
 fun BrowserController.compressHere(

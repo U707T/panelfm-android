@@ -72,6 +72,26 @@ object SigV4 {
         if (path.isEmpty()) "/" else "/" + path.trimStart('/').split('/').joinToString("/") { uriEncode(it) }
 
     /**
+     * canonical query：按编码后的 key / value 排序后拼接。
+     *
+     * 与 [canonicalUri] 同一口径（一律 RFC3986），并且**必须**是发送侧的唯一来源：
+     * `S3Client` 用同一个排序 + 同一个 [uriEncode] 生成真实 query 串（见 `S3SigningQueryTest`）。
+     *
+     * 旧实现两侧各自编码：发送侧走 OkHttp 的 `addQueryParameter`。实测（OkHttp 4.12 / 5.4）它的
+     * query 编码集与本函数有两处不同 —— `*` 原样保留（canonical 要 `%2A`）、`~` 被编码成 `%7E`
+     * （在 canonical 里是未保留字符）；而且发送顺序是插入序，canonical 是排序序。
+     * 任一处不同，服务器算出的签名都对不上 → 403 `SignatureDoesNotMatch`：
+     * 含 `*` / `~` 的 prefix、或带这类字符的 continuation-token，都会永远列不出来。
+     */
+    fun canonicalQuery(query: Map<String, String?>): String = canonicalQueryPairs(query)
+        .joinToString("&") { (k, v) -> "$k=$v" }
+
+    /** 排序 + 编码后的 query 参数（发送侧与签名侧共用，保证逐字节一致）。 */
+    fun canonicalQueryPairs(query: Map<String, String?>): List<Pair<String, String>> = query.entries
+        .sortedWith(compareBy({ uriEncode(it.key) }, { uriEncode(it.value ?: "") }))
+        .map { uriEncode(it.key) to uriEncode(it.value ?: "") }
+
+    /**
      * @param method GET/PUT/POST/DELETE/HEAD
      * @param path 已经解码的路径（内部会做 canonical 编码）
      * @param query 参数对（值可为空）
@@ -92,9 +112,7 @@ object SigV4 {
         val date = dateFmt.format(now)
 
         val canonicalUri = canonicalUri(path)
-        val canonicalQuery = query.entries
-            .sortedWith(compareBy({ uriEncode(it.key) }, { uriEncode(it.value ?: "") }))
-            .joinToString("&") { "${uriEncode(it.key)}=${uriEncode(it.value ?: "")}" }
+        val canonicalQuery = canonicalQuery(query)
 
         val allHeaders = headers.toMutableMap()
         allHeaders["host"] = host

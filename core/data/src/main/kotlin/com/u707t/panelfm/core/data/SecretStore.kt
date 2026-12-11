@@ -83,7 +83,17 @@ class SecretStore(private val db: PanelDb) {
     }
 
 
-    private fun masterKey(): SecretKey {
+    /**
+     * 取（必要时生成）主密钥。
+     *
+     * 必须同步（审计 🟡9）：并发首次进入时两个线程都会走「没查到 → generateKey()」，
+     * 后一次生成会**覆盖同名别名**，先写入的密文此后永久解不开（Keystore 里只剩新密钥）。
+     * 整段加锁并在锁内先查一次：正常路径只是多一次 KeyStore 查询（微秒级），
+     * 换来「密钥只可能被生成一次」。
+     *
+     * ⚠️ 任何分支都不能把密钥内容/编码写进日志。
+     */
+    private fun masterKey(): SecretKey = synchronized(keyLock) {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
@@ -94,12 +104,15 @@ class SecretStore(private val db: PanelDb) {
                 .setKeySize(256)
                 .build()
         )
-        return generator.generateKey()
+        generator.generateKey()
     }
 
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "panelfm.master.v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+        /** 进程内锁：`masterKey()` 的首次生成只能有一次（见其 KDoc）。 */
+        private val keyLock = Any()
     }
 }

@@ -118,25 +118,41 @@ internal class EditorFindController(
         onHistory(PrefsStore.RecordKeys.EDITOR_REPLACE, replaceText)
     }
 
-    /** 「全部替换」。 */
-    fun replaceAll(ed: CodeEditor) {
+    /**
+     * 「全部替换」。
+     *
+     * **体积门禁与整篇重写类操作同口径**（审计 🟡）：`searcher.replaceAll` 同样是主线程整篇
+     * 替换 + 撤销栈重建，几 MB 的 JSON 足以让系统判 ANR（见 `EditorTextOps` 文件头）。
+     * 超限时直接给出说明并放弃本次替换 —— 而不是执行到一半卡死。结果就绪前用户可能又粘贴
+     * 了大段文本，所以真正执行前再判一次。
+     */
+    fun replaceAll(ed: CodeEditor, inArchive: Boolean = false) {
         if (findText.isEmpty()) {
             onStatus("请输入查找内容")
+            return
+        }
+        replaceAllRefusal(ed.text.length, inArchive)?.let {
+            onStatus(it)
             return
         }
         val spec = spec()
         val fresh = spec != lastQuery
         if (fresh && !startSearch(ed, spec)) return
         val replaceNow: () -> Unit = {
-            val total = runCatching { ed.searcher.matchedPositionCount }.getOrDefault(0)
-            val started = runCatching {
-                ed.searcher.replaceAll(replaceText) {
-                    // 库回调（主线程）：正文已替换、自动重搜已排入队列 —— 抑制其状态刷新
-                    suppressSearchStatus = true
-                    onStatus("已替换 $total 处")
-                }
-            }.isSuccess
-            if (!started) refreshStatus(ed)
+            val refusal = replaceAllRefusal(ed.text.length, inArchive)
+            if (refusal != null) {
+                onStatus(refusal)
+            } else {
+                val total = runCatching { ed.searcher.matchedPositionCount }.getOrDefault(0)
+                val started = runCatching {
+                    ed.searcher.replaceAll(replaceText) {
+                        // 库回调（主线程）：正文已替换、自动重搜已排入队列 —— 抑制其状态刷新
+                        suppressSearchStatus = true
+                        onStatus("已替换 $total 处")
+                    }
+                }.isSuccess
+                if (!started) refreshStatus(ed)
+            }
         }
         if (fresh) pendingAfterSearch = replaceNow else replaceNow()
         onHistory(PrefsStore.RecordKeys.EDITOR_REPLACE, replaceText)

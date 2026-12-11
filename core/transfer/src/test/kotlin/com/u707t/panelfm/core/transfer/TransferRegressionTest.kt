@@ -493,14 +493,17 @@ class TransferRegressionTest {
     fun `并发下调后运行中的任务数不超过新设定`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         // 两个慢 VFS 会话（不同会话 → 慢路径，transferFile 有 gate.checkpoint 可挂起）
-        val a = FakeVfs().dir("/src").file("/src/a.bin", 100)
+        val a = FakeVfs().dir("/src").file("/src/a.bin", 100).file("/src/b.bin", 100)
         val b = FakeVfs().dir("/dst")
         val locator = FakeLocator(mapOf("a" to a, "b" to b))
         val engine = engine(scope, locator)
         engine.updateConcurrency(1)
 
+        // ⚠️ 两笔必须**不同源**（v2.8.10 复核 N3）：入队去重会把「完全相同」的请求合并成
+        // 同一个任务实例，那时 t1 === t2，「同时运行数 ≤ 1」恒真 —— 这条并发用例就静默失效了。
         val t1 = engine.enqueue(TransferRequest(listOf(uri("a", "/src/a.bin")), uri("b", "/dst"), TransferOp.COPY, ConflictPolicy.OVERWRITE))
-        val t2 = engine.enqueue(TransferRequest(listOf(uri("a", "/src/a.bin")), uri("b", "/dst"), TransferOp.COPY, ConflictPolicy.OVERWRITE))
+        val t2 = engine.enqueue(TransferRequest(listOf(uri("a", "/src/b.bin")), uri("b", "/dst"), TransferOp.COPY, ConflictPolicy.OVERWRITE))
+        assertTrue("两笔不同源的请求不能被去重合并", t1.id != t2.id)
 
         // 并发上限是 1：任意时刻最多一个任务处于 Running（含完成后立即）
         withTimeout(15_000) {

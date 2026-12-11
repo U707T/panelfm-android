@@ -78,10 +78,128 @@ class TrashServiceTest {
         VfsUri.of("local", LocalVolumes.AUTHORITY_ROOT, file.absolutePath)
 
     /** 工作目录里的一个真实文件（模拟用户要删除的文件） */
-    private fun sourceFile(name: String = "a.txt", content: String = "hello"): File {
-        val f = File(tmp.newFolder("workspace"), name)
+    private fun sourceFile(name: String = "a.txt", content: String = "hello", folder: String = "workspace"): File {
+        val f = File(tmp.newFolder(folder), name)
         f.writeText(content)
         return f
+    }
+
+    /**
+     * 审计 🔴1：删「回收站目录本身」。
+     *
+     * 旧实现直接往下走：`renameTo` 把目录搬进自己的子树失败 → 退化成 copyTreeNoFollow
+     * （没有包含性护栏）→ 逐层把副本拷进副本。这里锁住「拒绝 + 不产生副本 + 不动原有条目」。
+     */
+    @Test
+    fun moveToTrashRefusesTheTrashDirectoryItself() = runTest {
+        val svc = newService()
+        val existing = sourceFile(content = "keep me")
+        assertEquals(1, svc.moveToTrash(listOf(localUri(existing))))
+        val before = svc.list().single()
+        val trashDir = File(dirs.trashDir)
+        assertTrue(trashDir.isDirectory)
+
+        val result = svc.moveToTrashDetailed(listOf(localUri(trashDir)))
+
+        assertEquals("回收站目录自己不能被搬进回收站", 0, result.recoverable)
+        assertEquals("必须给出可见的拒绝计数", 1, result.rejected)
+        assertTrue("回收站目录必须还在", trashDir.isDirectory)
+        assertEquals("原有条目不能被删", listOf(before), svc.list())
+        // 自包含副本的特征：trash 内部出现名为 trash 的目录
+        org.junit.Assert.assertNull(
+            "不能产生自包含副本",
+            trashDir.listFiles()?.firstOrNull { it.name == "trash" },
+        )
+    }
+
+    /** 审计 🔴1：删回收站目录的祖先（典型「腾空间」：删掉整个应用私有目录）。 */
+    @Test
+    fun moveToTrashRefusesAncestorOfTheTrashDirectory() = runTest {
+        val svc = newService()
+        val existing = sourceFile(content = "keep me too")
+        assertEquals(1, svc.moveToTrash(listOf(localUri(existing))))
+        val before = svc.list().single()
+        val filesDir = File(dirs.filesDir)
+
+        val result = svc.moveToTrashDetailed(listOf(localUri(filesDir)))
+
+        assertEquals(0, result.recoverable)
+        assertEquals(1, result.rejected)
+        assertTrue("祖先目录必须还在", filesDir.isDirectory)
+        assertEquals(listOf(before), svc.list())
+        // AppDirs.ensure() 只会建 trash / keys 两个子目录；出现别的目录就是自包含副本的残留。
+        val stray = filesDir.listFiles()?.filter { it.isDirectory && it.name !in setOf("trash", "keys") } ?: emptyList()
+        assertTrue("不能产生自包含副本：$stray", stray.isEmpty())
+    }
+
+    /**
+     * 审计 🟡2：删除「断链符号链接」。
+     *
+     * 旧实现用 `exists()`（跟随链接）判断 payload，断链条目移入回收站后**列表里看不到**，
+     * 之后任何一次 `save()` 都会把它的 sidecar 删掉 → payload 变成不显示、不计费、不清理的孤儿。
+     *
+     * 注意平台差异：Windows 上 `File.exists()` 对断链返回 **true**（stat 命中的是 reparse point 本身），
+     * 只有 Android/ext4 语义（exists() 跟随链接 → false）才会走到旧实现的错误分支。
+     * 因此本用例在 Windows 本机是「形态 + 可见性 + 还原」的固定断言，
+     * 在 CI（Android 单测）上才是真正的回归断言。
+     */
+    @Test
+    fun danglingSymlinkStaysListedAndRestores() = runTest {
+        val svc = newService()
+        val workspace = tmp.newFolder("links")
+        val goneTarget = File(workspace, "gone.txt")
+        val link = File(workspace, "dangling")
+        org.junit.Assume.assumeTrue(
+            "该平台不允许创建符号链接",
+            runCatching { java.nio.file.Files.createSymbolicLink(link.toPath(), goneTarget.toPath()); true }
+                .getOrDefault(false),
+        )
+        assertFalse("断链本身不能存在（这正是本用例的前提）", goneTarget.exists())
+
+        assertEquals(1, svc.moveToTrash(listOf(localUri(link))))
+        val entry = svc.list().single() // 关键：断链条目必须可见
+        assertEquals("dangling", entry.name)
+        assertFalse("链接本身按文件处理", entry.isDirectory)
+        assertTrue(
+            "payload 必须仍然是一条符号链接（不是被跟随后的空文件）",
+            java.nio.file.Files.isSymbolicLink(File(dirs.trashDir, entry.trashName).toPath()),
+        )
+
+        // 再触发一次「读索引 → 写索引」：旧实现会在这里删掉断链条目的 sidecar。
+        val other = sourceFile(name = "other.txt", content = "x", folder = "workspace2")
+        assertEquals(1, svc.moveToTrash(listOf(localUri(other))))
+        assertEquals("断链条目不能被 save() 摘掉", 2, svc.list().size)
+
+        assertTrue(svc.restore(entry))
+        assertTrue("必须还原回原位", java.nio.file.Files.isSymbolicLink(link.toPath()))
+        assertEquals(listOf(other.name), svc.list().map { it.name })
+    }
+
+    /**
+     * 审计 🟡4：索引里的死条目不过滤会让「还原」永远失败且文案误导。
+     *
+     * 现在 [TrashService.list] 跳过死条目，[TrashService.restoreResult] 明确区分
+     * 「副本已经不存在」和「原位置不可写」，下一次 save() 顺手把死条目从索引摘掉。
+     */
+    @Test
+    fun deadIndexEntryIsHiddenAndReportsMissingPayload() = runTest {
+        val svc = newService()
+        val src = sourceFile(content = "gone")
+        assertEquals(1, svc.moveToTrash(listOf(localUri(src))))
+        val entry = svc.list().single()
+        assertTrue(File(dirs.trashDir, entry.trashName).delete())
+
+        assertTrue("死条目不能出现在列表里", svc.list().isEmpty())
+        assertEquals(
+            "副本不存在要能和「原位置不可写」区分开",
+            TrashRestoreOutcome.PAYLOAD_MISSING,
+            svc.restoreResult(entry),
+        )
+        assertEquals(0, svc.purgeAll())
+        assertFalse(
+            "下一次 save() 应把死条目从索引里摘掉",
+            File(dirs.trashDir, "index.json").readText().contains(entry.trashName),
+        )
     }
 
     @Test

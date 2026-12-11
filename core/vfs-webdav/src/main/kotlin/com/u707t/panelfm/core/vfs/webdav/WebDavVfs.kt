@@ -648,9 +648,34 @@ class WebDavVfs(
             try {
                 kotlinx.coroutines.runInterruptible(Dispatchers.IO) { pipeOut.write(buffer, offset, length) }
             } catch (e: IOException) {
-                throw VfsException.Io("上传中断：${e.message}", e)
+                // 管道被关通常只是**结果**：PUT 协程已经因为断网 / 超时 / 5xx／被拒而结束，
+                // OkHttp 随即关掉请求体管道。真正的异常留在 [upload] 里没人读，
+                // 只报「Pipe closed」会把「网络断了」说成「本地上传中断」，用户查错方向全错。
+                throw uploadFailure() ?: VfsException.Io("上传中断：${e.message}", e)
             }
             written += length
+        }
+
+        /**
+         * 取上传协程携带的真实失败原因（断网 / 超时 / 被拒）；成功 / 仍在进行 / 被取消返回 null。
+         *
+         * 取消不算「真实失败原因」（那是用户自己停的），保持原来的管道错误语义。
+         * `async` 的 finally 先关 `pipeIn` 再交给 Job 完成，两个动作之间有极短窗口：
+         * 这里稍等它落定，否则 write() 仍会抢在 Deferred 完成前只看到「Pipe closed」。
+         */
+        private suspend fun uploadFailure(): VfsException? {
+            completionFailure()?.let { return asUploadFailure(it) }
+            kotlinx.coroutines.withTimeoutOrNull(PIPE_SETTLE_MS) { upload.join() }
+            return completionFailure()?.let { asUploadFailure(it) }
+        }
+
+        /** 上传协程已落定时的完成异常（未完成时 `getCompletionExceptionOrNull` 会抛 IllegalStateException）。 */
+        private fun completionFailure(): Throwable? =
+            if (upload.isCompleted) upload.getCompletionExceptionOrNull() else null
+
+        private fun asUploadFailure(cause: Throwable): VfsException? {
+            if (cause is kotlinx.coroutines.CancellationException) return null
+            return cause as? VfsException ?: VfsException.Io("上传中断：${cause.message}", cause)
         }
 
         override suspend fun flush() {
@@ -760,9 +785,16 @@ class WebDavVfs(
 
         override suspend fun abort() {
             finished = true
+            // abort 之前上传可能已经真失败了（断网 / 服务器拒绝）：那条原因同样不该被吞掉，
+            // 必须在 cancel() **之前**取一次 —— cancel 之后只会看到取消异常。
+            // 记日志便于区分「用户主动取消」与「其实早就失败、只是现在才来收尾」。
+            val priorFailure = completionFailure()?.takeIf {
+                it !is kotlinx.coroutines.CancellationException
+            }
             runCatching { pipeOut.close() }
             runCatching { pipeIn.close() }
             runCatching { call?.cancel() }          // 立即中止 HTTP，不等管道
+            priorFailure?.let { Logx.w("WebDavVfs", "上传在服务端失败过：${finalUrl.encodedPath}", it) }
             upload.cancel()
             runCatching { kotlinx.coroutines.withTimeoutOrNull(2000) { upload.join() } }
             cleanupAfterFailure()
@@ -782,6 +814,9 @@ class WebDavVfs(
 
         companion object {
             private const val PIPE_BUFFER = 512 * 1024
+
+            /** write() 遇到管道错误后，等上传协程落定以取真实原因的上限（仅错误路径）。 */
+            private const val PIPE_SETTLE_MS = 1_000L
         }
     }
 }

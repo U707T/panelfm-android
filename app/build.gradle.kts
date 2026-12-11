@@ -2,7 +2,8 @@ import java.io.File
 import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
-// 发布签名：优先读 android/key.properties（本地或 CI 注入）；本地可回退 debug，CI 缺 key 时硬失败，禁止发布 debug 签名 APK。
+// 发布签名：优先读 android/key.properties（本地或 CI 注入）；debug 恒用 debug 密钥，release 缺 key 时硬失败（本地与 CI 同口径），
+// 禁止产出 debug 签名 / 未签名的 release APK。
 val keystoreProps = Properties().apply {
     val f = rootProject.file("key.properties")
     if (f.exists()) f.inputStream().use { load(it) }
@@ -15,17 +16,35 @@ val releaseStoreFile = configuredStoreFile?.let { path ->
 val hasReleaseKey = releaseStoreFile?.isFile == true
 val isCi = System.getenv("CI")?.equals("true", ignoreCase = true) == true
 
-// CI 缺 keystore 时必须硬失败（禁止发布 debug 签名的 release APK），
-// 但**只能在真的要出 release 时才失败**。
+// 真要出 release 产物时会命中的任务名（**精确名**，不用前缀匹配）。
+// 用 `name.contains("Release")` 或前缀匹配会把 `testReleaseUnitTest`、`lintRelease`、
+// `packageReleaseResources`、`assembleReleaseUnitTest` 这类**不打包**的任务也算进来，
+// 于是「只跑测试 / 只跑 lint」在没有 keystore 的本机上会莫名变红 —— 既有行为必须保住。
+val releaseArtifactTasks = setOf(
+    "assembleRelease",
+    "bundleRelease",
+    "packageRelease",
+    "packageReleaseBundle",
+    "installRelease",
+)
+
+// 缺 keystore 时必须硬失败（禁止发布 debug 签名的 release APK），
+// 但**只能在真的要出 release 产物时才失败**。
 //
 // 旧实现把校验写在 `buildTypes { release { ... } }` 里 = 配置期无条件执行：
 // CI 的 `testDebugUnitTest` job 并不解码 keystore（那是 android job 的事），
 // 于是「跑单元测试」也会直接抛 GradleException —— 整个 CI 因为一个跟测试无关的
-// 签名问题全红。改为在任务图解析完成后、且图里确实有 release 任务时才失败。
+// 签名问题全红。改为在任务图解析完成后、且图里确实有 release 打包任务时才失败。
+//
+// 现在把口径从「仅 CI」扩到「本地 + CI 一致」：本地缺 keystore 时 `assembleRelease`
+// 以前会静默产出 debug 签名的 release 包（装上后装正式版必然签名冲突、只能卸载），
+// 同样应当场红。只跑测试 / lint 依旧不受影响。
 gradle.taskGraph.whenReady {
-    if (isCi && !hasReleaseKey && allTasks.any { it.name.contains("Release", ignoreCase = true) }) {
+    val wantsReleaseArtifact = allTasks.any { it.name in releaseArtifactTasks }
+    if (!hasReleaseKey && wantsReleaseArtifact) {
         throw GradleException(
-            "CI release build requires key.properties and an existing release keystore",
+            "${if (isCi) "CI" else "Local"} release build requires key.properties and an existing release keystore " +
+                "(debug builds, unit tests and lint are unaffected)",
         )
     }
 }
@@ -44,8 +63,8 @@ android {
         applicationId = "com.u707t.panelfm"
         minSdk = 26
         targetSdk = 37
-        versionCode = 157
-        versionName = "2.8.9"
+        versionCode = 158
+        versionName = "2.9.0"
     }
 
     // 单元测试里 call android.util.Log / org.json 桩不抛「not mocked」；
@@ -64,21 +83,31 @@ android {
     }
 
     buildTypes {
-        val stable = if (hasReleaseKey) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
         release {
-            // 缺 keystore 的 CI 硬失败已上移到 taskGraph.whenReady（见文件头注释）
-            signingConfig = stable
+            // 缺 keystore 的硬失败见文件头的 taskGraph.whenReady（本地与 CI 同口径）。
+            // 这里**只**在有发布密钥时绑定 release 签名：绝不能回退 debug 密钥 ——
+            // 那样产出的包与正式版签名不同，用户装正式版必然冲突、只能卸载重装。
+            signingConfig = if (hasReleaseKey) signingConfigs.getByName("release") else null
             isMinifyEnabled = false
             isShrinkResources = false
         }
         debug {
-            signingConfig = stable
+            // debug 恒用 AGP 内置的 debug 密钥：本机存在 key.properties 时也**不能**用发布密钥签名，
+            // 否则 `assembleDebug` 装到手机上会直接覆盖正式版（等于拿调试包顶替线上安装）。
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    // lint：CI 的 lint job 跑 `:app:lintDebug`，issue 严重级别统一在仓库根目录的 lint.xml 里维护。
+    // 必须显式指过去 —— 模块级 lint 任务默认只找 `app/lint.xml`，根目录那份（含 Media3
+    // UnsafeOptInUsageError 的 opt-in 白名单）此前**从未被读到**，"配了等于没配"。
+    lint {
+        lintConfig = rootProject.file("lint.xml")
     }
 
     // 分 ABI 出包（CI 出 3 个 release APK，与 panelfm / mp4fix 一致）

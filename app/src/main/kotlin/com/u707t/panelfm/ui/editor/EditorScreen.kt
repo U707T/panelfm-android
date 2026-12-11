@@ -69,7 +69,19 @@ import kotlinx.coroutines.withContext
  * 本文件只做页面装配：状态 / 读取装载 / 动作分发 / 编辑器视图 / 对话框编排。
  */
 @Composable
-fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
+fun EditorScreen(
+    container: AppContainer,
+    uri: VfsUri,
+    onBack: () -> Unit,
+    /**
+     * 「这次装载已走完」（成功 / 拒绝 / 失败 / 大文件确认后装载结束）时回调一次。
+     *
+     * 预览页的加载租约靠它提前撤回：租约若只按固定时长撤，远程 / 压缩包 / 大文本的装载
+     * 超过那个时长后就没有保护了（见 `PreviewResumePolicy.previewLeaseHoldMs`）；反过来由
+     * 装载结束驱动，才能真正对上「装载是否走完」。
+     */
+    onLoadSettled: () -> Unit = {},
+) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -246,6 +258,7 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
      * 这里收成结果由调用方展示：压缩包内文件超限直接建议「先解压」。
      *
      * @param blocked 读取完成、真正灌入之前的检查（重载用它判断「期间有没有新修改」）；
+     *                在「正在装载」那一帧（48 ms）之后、`pushText` 之前复核，
      *                返回非 null 表示放弃本次灌入并展示该提示。
      * @return null = 成功；否则是可展示的失败原因。
      */
@@ -262,13 +275,19 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
             recordEditorFailure("openWhole", t, 0)
             return editorFailureText("打开文件", t, 0, inArchive)
         } ?: return openTooLargeText(inArchive, readLimitBytes)
-        blocked()?.let { return it }
         // 大文本的 setText 会占住主线程数秒：先把「正在装载」这一帧画出来，
         // 否则用户看到的是一块空白/冻结的界面，以为应用卡死了。
         val notice = decoded.text.length > LOADING_NOTICE_CHARS
         if (notice) {
             status = "正在装载 ${decoded.text.length} 字符…"
             delay(48)
+        }
+        // 复核必须放在 delay **之后**：48 ms 里编辑器已经可以接收输入，旧写法在 delay 前复核，
+        // 这段时间里的输入会被随后的 setText 覆盖、`dirty` 还被清零，且没有任何提示（审计 🔵）。
+        val blockedReason = blocked()
+        if (blockedReason != null) {
+            if (notice && status?.startsWith("正在装载") == true) status = null
+            return blockedReason
         }
         val failure = pushText(decoded.text)
         if (failure != null) return failure
@@ -873,6 +892,12 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
         }
     }
 
+    // ---- 装载结束（成功 / 拒绝 / 失败 / 大文件确认后装载完毕）：通知外壳撤回加载租约。
+    // `loading` 在「等用户确认大文件」期间保持 true，正好对应「装载还没走完」。
+    LaunchedEffect(loading) {
+        if (!loading) onLoadSettled()
+    }
+
     val findHistory = settings.inputHistory[PrefsStore.RecordKeys.EDITOR_FIND].orEmpty()
     val replaceHistory = settings.inputHistory[PrefsStore.RecordKeys.EDITOR_REPLACE].orEmpty()
 
@@ -1061,7 +1086,7 @@ fun EditorScreen(container: AppContainer, uri: VfsUri, onBack: () -> Unit) {
                 onPrevious = { editorHolder[0]?.let { find.jump(it, backward = true) } },
                 onNext = { editorHolder[0]?.let { find.jump(it, backward = false) } },
                 onReplace = { editorHolder[0]?.let { find.replaceCurrent(it) } },
-                onReplaceAll = { editorHolder[0]?.let { find.replaceAll(it) } },
+                onReplaceAll = { editorHolder[0]?.let { find.replaceAll(it, inArchive) } },
                 focusTarget = findFocus,
             )
         }

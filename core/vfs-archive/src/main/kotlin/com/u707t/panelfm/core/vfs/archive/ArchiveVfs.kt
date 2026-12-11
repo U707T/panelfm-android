@@ -184,6 +184,9 @@ class ArchiveVfs(
     /** ZIP：是否存在加密条目（决定是否需要口令、探测能否走中央目录，第 5 批 🔴1） */
     private var zipHasEncryptedEntries = false
 
+    /** ZIP：是否存在 AES 加密条目（本实现只有 ZipCrypto：可浏览不可读，别让口令探测把它挡在门外） */
+    private var zipHasAesEntries = false
+
     /** 条目索引：`/dir/file` → 元数据 */
     private val index = LinkedHashMap<String, Entry>()
 
@@ -250,6 +253,7 @@ class ArchiveVfs(
         zipFile = null
         sevenZ = null
         zipHasEncryptedEntries = false
+        zipHasAesEntries = false
         index.clear()
         uncheckableEntries = false
         when (kind) {
@@ -261,6 +265,7 @@ class ArchiveVfs(
                     // 大包（几万条目）建索引是秒级到分钟级：每个条目给协程一次取消机会
                     currentCoroutineContext().ensureActive()
                     if (e.generalPurposeBit.usesEncryption()) zipHasEncryptedEntries = true
+                    if (e.isAesEncrypted()) zipHasAesEntries = true
                     val path = normalize(e.name, e.isDirectory)
                     if (path == null || index.containsKey(path)) uncheckableEntries = true
                     if (path != null) {
@@ -613,6 +618,8 @@ class ArchiveVfs(
      * 探测当前口令状态（挂载后由应用侧调用）：
      *  - ZIP：加密标志来自中央目录；口令已给出时试读一个加密条目 —— ZipCrypto 的校验字节
      *    在流打开时即验证，所以这一步就能判出口令对错；
+     *  - ZIP + AES：一律 OK —— 本仓解不了 AES，但条目名是明文，不该因此挡掉挂载；
+     *    真正读取时由 [openEntryStream] 抛「不支持」（可浏览不可读）；
      *  - 7z：试读第一个文件条目。未给口令 = [PasswordRequiredException]（内容加密，
      *    commons-compress 不加密文件头，条目名可见）；已给口令仍失败 = 口令错误或数据损坏；
      *  - 其它格式：永远 OK（没有口令概念）。
@@ -620,10 +627,23 @@ class ArchiveVfs(
     suspend fun checkPassword(): PasswordCheck = withContext(env.dispatchers.io) {
         when (kind) {
             ArchiveKind.ZIP -> when {
+                // AES 包：口令对不对都读不出来（格式不支持），但也**不该挡住挂载** ——
+                // ZIP 中央目录是明文，条目名本来可见（旧行为：取消口令后仍可浏览）。
+                // 这里按 OK 放行，真正 openEntryStream 时才抛「不支持」（见该函数）。
+                zipHasAesEntries -> PasswordCheck.OK
                 !zipHasEncryptedEntries -> PasswordCheck.OK
                 password.isNullOrEmpty() -> PasswordCheck.NEEDED
-                runCatching { readFirstEncryptedZipEntry() }.isSuccess -> PasswordCheck.OK
-                else -> PasswordCheck.WRONG
+                else -> when (val err = runCatching { readFirstEncryptedZipEntry() }.exceptionOrNull()) {
+                    null -> PasswordCheck.OK
+                    is VfsException.Auth -> PasswordCheck.WRONG
+                    // 「不支持」与「读写失败」都不是口令问题：如实上抛，UI 才能给出可执行文案
+                    // （旧实现把一切失败都当 WRONG → 无限重试「口令不正确」，第 6 批 🟡2）。
+                    is VfsException.Unsupported -> throw err
+                    is VfsException.Io -> throw err
+                    // 数据级失败（ZipCrypto 校验字节 1/256 会放过错口令 → 之后 inflate 才炸、
+                    // 或条目数据损坏）：维持「口令不正确 / 数据已损坏」口径，交给用户重试。
+                    else -> PasswordCheck.WRONG
+                }
             }
             ArchiveKind.SEVEN_Z -> {
                 val first = index.values.firstOrNull {
@@ -823,11 +843,21 @@ class ArchiveVfs(
             return n
         }
 
-        /** 读尽后校验一次（重复调用只校验一次，EOF 会被反复探测） */
+        /**
+         * 读尽后校验一次（重复调用只校验一次，EOF 会被反复探测）。
+         *
+         * **尺寸校验与 CRC 分家**：位置与声明大小对不上同样说明内容不完整，即使本次读取没能
+         * 建校验器（非零起点，见 [verifiesCrcFrom]）也必须判失败 —— 旧实现把两种校验写在
+         * 同一个 `crc ?: return` 后面，续传式读取连尺寸都不查（第 6 批 🔵6 复核）。
+         */
         private fun verifyCrcOnce() {
-            val c = crc ?: return
+            val c = crc
+            val expectedSize = size
+            if (c == null && expectedSize == null) return
             crc = null
-            if ((crcExpected >= 0 && c.value != crcExpected) || (size != null && pos != size)) {
+            val sizeMismatch = expectedSize != null && pos != expectedSize
+            val crcMismatch = c != null && crcExpected >= 0 && c.value != crcExpected
+            if (sizeMismatch || crcMismatch) {
                 throw VfsException.ProtocolError(
                     "条目内容校验失败：${path.substringAfterLast('/')}（口令错误或数据已损坏）",
                 )
@@ -864,11 +894,18 @@ class ArchiveVfs(
             if (stream != null) return
             crc = null
             stream = withContext(env.dispatchers.io) { openEntryStream(path, pos) }
-            // 只在「从头顺序读到尾」时校验 CRC；seek 后续读会重开流、CRC 不完整，不校验
             val ze = index[path]?.source as? org.apache.commons.compress.archivers.zip.ZipArchiveEntry
-            if (pos == 0L && ze != null && !ze.isDirectory) {
+            if (ze == null || ze.isDirectory) return
+            if (verifiesCrcFrom(pos)) {
+                // 只有「从头顺序读到尾」才可能校验整条内容
                 crc = java.util.zip.CRC32()
                 crcExpected = ze.crc
+            } else {
+                // 非零起点：前缀字节拿不到，CRC 覆盖不了整条内容；EOF 处仍要做尺寸校验
+                Logx.d(
+                    "ArchiveVfs",
+                    "非零起点读取 ${path.substringAfterLast('/')}（起点 $pos）：本次读取只做尺寸校验",
+                )
             }
         }
 
@@ -878,13 +915,25 @@ class ArchiveVfs(
         }
     }
 
-    /** 打开某个条目的输入流；[skip] 用于非 zip 顺序格式的续读 */
+    /**
+     * 从 [start] 起读取能否覆盖到**整条内容**的 CRC（第 6 批 🔵6）。
+     *
+     * 只有「从 0 顺序读到尾」成立：续传式读取（`start > 0`）拿不到前缀字节，代价最低的做法是
+     * 不假装校验过，而不是为了校验去重读一遍前缀（随机读会退化成 O(n²)，见 `ensureOpen` 的注释）。
+     * 上层想拒绝续传时问这里；EOF 处的**尺寸**校验与 CRC 无关，任何起点都会执行。
+     */
+    fun verifiesCrcFrom(start: Long): Boolean = start == 0L
+
+    /** 打开某个条目的输入流；[skip] 用于非 zip 顺序格式的续读。AES 条目由 [isAesEncrypted] 拦下。 */
     fun openEntryStream(path: String, skip: Long = 0L): InputStream {
         val entry = index[path] ?: throw VfsException.NotFound(VfsUri.of("archive", kind.id, "/$path"))
         val raw: InputStream = when (kind) {
             ArchiveKind.ZIP -> {
                 val zf = zipFile ?: throw VfsException.ProtocolError("压缩包未打开")
                 val ze = entry.source as org.apache.commons.compress.archivers.zip.ZipArchiveEntry
+                // AES 包（WinZip AES）是**另一套容器格式**，不是 ZipCrypto：按传统加密去校验字节
+                // 只会得到「不匹配」→ 误诊成「口令不正确」（第 6 批 🟡2）。必须在开流前区分并给出口。
+                if (ze.isAesEncrypted()) throw VfsException.Unsupported(AES_UNSUPPORTED)
                 if (ze.generalPurposeBit.usesEncryption()) {
                     // 加密条目：commons-compress 读不了（1.27.1 无加密读实现），走自研解密。
                     // getRawInputStream 给出的正是「12 字节加密头 + 密文」，与写侧格式对齐。
@@ -1087,6 +1136,9 @@ class ArchiveVfs(
     companion object {
         /** RAR 口令验签上限：最小的加密条目超过它就跳过挂载期验签（留给实际读取时报错） */
         private const val RAR_VERIFY_MAX_BYTES = 64L * 1024 * 1024
+
+        /** AES 包的可执行出口文案（读条目时使用；AES 判据见顶层 [isAesEncrypted]） */
+        private const val AES_UNSUPPORTED = "AES 加密 ZIP 暂不支持，请用 7z 或传统加密重打包"
 
         /** `archive://zip/<encoded host>!/inner` → `inner` */
         fun parseInner(path: String): String {

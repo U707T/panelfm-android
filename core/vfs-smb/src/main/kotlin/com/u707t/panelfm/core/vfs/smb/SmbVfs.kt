@@ -109,7 +109,8 @@ class SmbVfs(
     private var client: SMBClient? = null
     private var connection: Connection? = null
     private var session: Session? = null
-    private val shareCache = mutableMapOf<String, DiskShare>()
+    // 并发容器：commit / abort 不在 mutex 内调 shareOf，普通 map 会有 CME 与「同名共享开两次」。
+    private val shareCache = java.util.concurrent.ConcurrentHashMap<String, DiskShare>()
 
     override suspend fun connect() {
         _state.value = VfsState.Connecting
@@ -154,21 +155,30 @@ class SmbVfs(
         client = c
         connection = conn
         session = sess
+        // 旧连接上的共享必须真正关掉：否则重连后那份 DiskShare 既不在 map 里（close() 遍历不到），
+        // 也没人再引用它 —— 每次重连泄漏一个共享句柄。
+        shareCache.values.forEach { old -> runCatching { old.close() } }
         shareCache.clear()
         Logx.i("SmbVfs", "connected ${cfg.user}@${cfg.host}:${cfg.port} (domain=${cfg.domain})")
     }
 
+    /**
+     * 打开（或复用）共享。
+     *
+     * `computeIfAbsent` 让「检查 + 打开 + 落表」对同一个共享名原子化：并发首开只会
+     * `connectShare` 一次，不会出现后写覆盖前写、多出来的 [DiskShare] 永不 close。
+     */
     private fun shareOf(shareName: String): DiskShare {
         shareCache[shareName]?.let { return it }
         val sess = session ?: throw VfsException.Network(VfsException.Network.Kind.DISCONNECTED, "SMB 会话已关闭")
-        val share = try {
-            sess.connectShare(shareName) as? DiskShare
-                ?: throw VfsException.ProtocolError("不是磁盘共享：$shareName")
-        } catch (e: Exception) {
-            throw mapError(e, "打开共享失败：$shareName")
+        return shareCache.computeIfAbsent(shareName) {
+            try {
+                sess.connectShare(it) as? DiskShare
+                    ?: throw VfsException.ProtocolError("不是磁盘共享：$it")
+            } catch (e: Exception) {
+                throw mapError(e, "打开共享失败：$it")
+            }
         }
-        shareCache[shareName] = share
-        return share
     }
 
     /** `/share/a/b` → (share, "a\\b")；根路径且无默认共享时抛出引导文案（见 [NO_SHARE_MESSAGE]）。 */

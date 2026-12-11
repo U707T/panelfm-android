@@ -1,0 +1,155 @@
+package com.u707t.panelfm.ui.browser
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 压缩包内条目路径推导 + 加载失败是否保留列表：两条都是**纯字符串逻辑**
+ * （见 BrowserPureLogic.kt，之所以抽出来就是为了能被这里直接钉住）。
+ *
+ * 背景（🟡1）：旧实现用「执行那一刻的窗格路径 + item.name」反推条目名，
+ * 而 `archiveEditor()` 里的 `container.openArchive()` 是 suspend（远程包可能整包重下），
+ * 这期间列表仍可点、可导航 —— 用户在 `/b` 里选中屏幕上那行 `/a/file.txt` 按删除，
+ * 实际删掉的是 `/b/file.txt`（同名条目 = 删错数据）。
+ */
+class BrowserPureLogicTest {
+
+    /**
+     * 真机形态：宿主压缩包 URI 被 `VfsUri.encodeHost` 编成一串。
+     * ⚠️ 这些函数吃的是 **`VfsUri.path`**（`"/<encoded host>!/inner"`，不含 `archive://zip` 前缀），
+     * 与 `ArchiveVfs.parseInner` / `parseEncodedHost` 完全同一口径。
+     */
+    private val hostPath = "/local%3A%2F%2Femulated%2F%2FDownload%2Fx.zip"
+
+    private fun archivePath(inner: String) = "$hostPath!/$inner"
+
+    @Test
+    fun `条目路径只依赖条目自身 URI`() {
+        // 同一个条目，不论用户此刻在包内哪个目录，推导结果都一样 ——
+        // 函数签名里根本没有「当前窗格路径」这个入参，这就是修复本身。
+        val item = archivePath("a/file.txt")
+        assertEquals("a/file.txt", archiveEntryPathOf(item))
+        assertEquals("a/file.txt", archiveEntryPathOf(item))
+    }
+
+    @Test
+    fun `同名条目在不同目录不会互相串位`() {
+        // 旧实现：窗格在 /b 时，选中列表里的 /a/file.txt 会算出 "b/file.txt"
+        val a = archiveEntryPathOf(archivePath("a/file.txt"))
+        val b = archiveEntryPathOf(archivePath("b/file.txt"))
+        assertEquals("a/file.txt", a)
+        assertEquals("b/file.txt", b)
+    }
+
+    @Test
+    fun `深层目录与包根的条目都按完整条目名给出`() {
+        assertEquals("x/y/z.bin", archiveEntryPathOf(archivePath("x/y/z.bin")))
+        assertEquals("root.txt", archiveEntryPathOf(archivePath("root.txt")))
+        // 目录条目（URI 末尾带 / 或条目名带尾斜杠）也要归一化
+        assertEquals("dir/sub", archiveEntryPathOf(archivePath("dir/sub/")))
+    }
+
+    @Test
+    fun `不是压缩包路径时给出空串而不是猜一个名字`() {
+        // item.name 猜测会让写操作删到包里同名的根条目 —— 宁可空串（调用方跳过并提示）
+        assertEquals("", archiveEntryPathOf("local://emulated/Download/a/file.txt"))
+        assertEquals("", archiveEntryPathOf(""))
+    }
+
+    @Test
+    fun `包内路径解析与 ArchiveVfs parseInner 同规则`() {
+        // 与 com.u707t.panelfm.core.vfs.archive.ArchiveVfs.parseInner 对齐的固定期望值
+        // （那边写着 `path.substring(idx + 2).trim('/')`；若分隔约定变化，两处一起改）
+        assertEquals("a/b", archiveInnerPathOf(archivePath("a/b")))
+        assertEquals("a/b", archiveInnerPathOf(archivePath("/a/b/")))
+        assertEquals("", archiveInnerPathOf("$hostPath!/"))
+        assertEquals("", archiveInnerPathOf(hostPath))
+    }
+
+    @Test
+    fun `宿主编码串提取`() {
+        assertEquals("local%3A%2F%2Femulated%2F%2FDownload%2Fx.zip", archiveEncodedHostOf(archivePath("a")))
+        assertNull(archiveEncodedHostOf("/!/"))
+        // 只有宿主、没有 `!/`：整段就是宿主（与 ArchiveVfs.parseEncodedHost 同口径）
+        assertEquals("local%3A%2F%2Femulated%2F%2FDownload%2Fx.zip", archiveEncodedHostOf(hostPath))
+    }
+
+    @Test
+    fun `同一个包内换目录仍算同一个包`() {
+        assertTrue(
+            sameArchiveLocation(
+                "archive", archivePath("b"),
+                "archive", archivePath("a/deep"),
+            )
+        )
+    }
+
+    @Test
+    fun `切到另一个包或切出压缩包都不再是同一个包`() {
+        val otherHost = "/local%3A%2F%2Femulated%2F%2FDownload%2Fy.zip"
+        assertFalse(
+            sameArchiveLocation(
+                "archive", "$otherHost!/a",
+                "archive", archivePath("a"),
+            )
+        )
+        assertFalse(sameArchiveLocation("local", "/Download/x.zip", "archive", archivePath("a")))
+        assertFalse(sameArchiveLocation("archive", archivePath("a"), "local", "/Download/x.zip"))
+    }
+
+    @Test
+    fun `同一目录刷新失败要保留列表`() {
+        val key = "local://emulated//Download"
+        assertTrue(keepsListingOnLoadFailure(key, key, null, null))
+        // 同一条连接（含「有一侧未知」）都算同一目录
+        assertTrue(keepsListingOnLoadFailure(key, key, 7L, 7L))
+        assertTrue(keepsListingOnLoadFailure(key, key, null, 7L))
+    }
+
+    @Test
+    fun `换目录失败与从未加载过都不保留`() {
+        assertFalse(keepsListingOnLoadFailure("local://emulated//Download", "local://emulated//DCIM", null, null))
+        // loadedUri == null（第一次加载就失败）：没有可保留的内容
+        assertFalse(keepsListingOnLoadFailure(null, "local://emulated//Download", null, null))
+    }
+
+    @Test
+    fun `同主机两个账号不能互相保留列表`() {
+        // `VfsUris.stripped` 去掉了 ?c=：A 账号的列表不能留在 B 账号的窗格里
+        val key = "dav://nas:5244/dav"
+        assertFalse(keepsListingOnLoadFailure(key, key, 1L, 2L))
+    }
+
+    // ---------------------------------------------------------------- 活动标签下标映射（P1）
+
+    @Test
+    fun `活动下标按原始 tab_index 映射到紧凑列表`() {
+        // 3 个标签、第 0 个不可达 → restored 只剩 2 项；库说 active=2 → 应落在紧凑下标 1
+        assertEquals(1, resolveActiveIndex(listOf(1, 2), 2))
+        // 全部可达：原样对应
+        assertEquals(0, resolveActiveIndex(listOf(0, 1, 2), 0))
+        assertEquals(2, resolveActiveIndex(listOf(0, 1, 2), 2))
+        // 首尾被跳过：只剩中间那条时，库说 0（首）和 2（尾）都落到同一项
+        assertEquals(0, resolveActiveIndex(listOf(1), 0))
+        assertEquals(0, resolveActiveIndex(listOf(1), 2))
+    }
+
+    @Test
+    fun `库里的活动标签本身不可达时落到最近的前一条`() {
+        // 库里 active = 1，但 tab_index=1 那条本轮不可达（列表是 [0,2]）
+        assertEquals(0, resolveActiveIndex(listOf(0, 2), 1))
+        // 越过末尾 → 最后一条（位置语义：至少在列表尾端附近）
+        assertEquals(1, resolveActiveIndex(listOf(0, 2), 9))
+    }
+
+    @Test
+    fun `库值为 null 或越界时给出可回落的结果`() {
+        assertEquals(-1, resolveActiveIndex(listOf(0, 1), null))
+        assertEquals(-1, resolveActiveIndex(emptyList(), 0))
+        // 下标比所有存活项都小（记录的是已被删掉的最前面那条）→ 0
+        assertEquals(0, resolveActiveIndex(listOf(3, 4), 0))
+    }
+}

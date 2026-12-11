@@ -125,11 +125,18 @@ class ApkSigningKeyStore(private val dir: File) {
 object ApkSignerService {
 
     /**
+     * 读不到 minSdk 时的保守值：走 `sdk < 24` 分支补 v1 签名。
+     * 猜大（例如 26）会让真实 minSdk < 24 的产物只有 v2/v3，Android 6 及以下直接装不上，
+     * 而对话框只会提示「签名身份不同」—— 所以宁可多签一层 v1。
+     */
+    const val CONSERVATIVE_MIN_SDK = 21
+
+    /**
      * 用 apksig 重签：v2 + v3（Android 7+ 覆盖 v2，9+ 覆盖 v3），minSdk < 24 时补 v1。
      * `.so` 按 16 KB 页对齐 —— Android 15 的 16 KB 页设备要求库在 APK 里按 16 KB 对齐。
      */
     fun sign(input: File, output: File, key: ApkSigningKey, minSdk: Int) {
-        val sdk = minSdk.coerceIn(21, 35)
+        val sdk = minSdk.coerceIn(CONSERVATIVE_MIN_SDK, 35)
         val config = ApkSigner.SignerConfig.Builder(
             "PANELFM",
             key.privateKey,

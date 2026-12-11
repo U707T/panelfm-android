@@ -1,9 +1,71 @@
 package com.u707t.panelfm.core.apk
 
 import java.io.File
+import java.util.concurrent.CancellationException
 import java.util.zip.ZipFile
 
 enum class ConvertStage { EXTRACT, MERGE, SIGN }
+
+/** work 目录里同一批字节最多会出现 3 份（解压产物 / merged / 签名产物，见 [requiredSpaceBytes]） */
+private const val PEAK_SPACE_FACTOR = 3L
+
+/** 单个条目解压上限的**地板**：正常 APK 远小于此值，只挡「声明 1 KB、实际写满磁盘」的构造包 */
+private const val MIN_EXTRACT_BUDGET = 4L * 1024 * 1024 * 1024
+
+/** 声明大小不可信时按压缩比给的宽松上限（正常 APK 的 dex/so 压缩比都远低于 200） */
+private const val MAX_COMPRESSION_RATIO = 200L
+
+/**
+ * 转换期间 [ApksToApk] 的 work 目录所在卷的峰值占用估算。
+ *
+ * 同一批字节在 work 里依次落三份，任何时刻最多同时存在 3 份：
+ *  1. 解压：base + 全部分包（1×）；
+ *  2. 合并：`merged.apk`，而解压产物还没删（2×）；
+ *  3. 签名：`sign()` 写产物，此时 merged 还在；生产里产物也落在同一个 tmpDir（3×）。
+ *
+ * 例：base 100 MB + 分包 30 MB → 峰值约 390 MB。按这个值预检；偏低只会让
+ * `FileOutputStream` 的 ENOSPC 变成用户眼里的「包坏了」，所以宁可略高。
+ *
+ * @param baseBytes 基础包大小（解压后）
+ * @param splitBytes 要合并的分包大小之和（解压后）
+ */
+internal fun requiredSpaceBytes(baseBytes: Long, splitBytes: Long): Long {
+    val base = baseBytes.coerceAtLeast(0L)
+    val splits = splitBytes.coerceAtLeast(0L)
+    val peak = saturatingAdd(base, splits)
+    return saturatingMul(peak, PEAK_SPACE_FACTOR)
+}
+
+/** 「可用空间不足，需要约 X MB，当前 Y MB」——单位 MB，四舍五入到整兆，避免 0.4 MB 这种噪音 */
+internal fun insufficientSpaceMessage(neededBytes: Long, availableBytes: Long): String =
+    "可用空间不足：需要约 ${megabytes(neededBytes)} MB，当前 ${megabytes(availableBytes)} MB"
+
+/**
+ * 单个条目的解压上限（宽松地板，只拦**畸形构造包**）。
+ *
+ * 一句话定位：**这不是体积上限**。4 GiB 地板意味着对绝大多数真实包恒不生效；
+ * 真正的屏障是 [requiredSpaceBytes] 的磁盘预检 + 写入时的 ENOSPC 报错，
+ * 这里只挡「声明 1 KB、实际能吐出几百 GB」的那种包。
+ *
+ * 压缩包里声明的解压后大小可以是任意值：`entry.size` 报 1 KB，解压流却能上千 GB。
+ * 上限取 `max(4 GiB, 2 × 声明大小, 200 × 压缩后大小)`。
+ */
+internal fun extractBudget(declaredSize: Long, compressedSize: Long): Long {
+    val declared = if (declaredSize > 0) declaredSize else 0L
+    val compressed = if (compressedSize > 0) compressedSize else 0L
+    val fromDeclared = saturatingMul(declared, 2L)
+    val fromRatio = saturatingMul(compressed, MAX_COMPRESSION_RATIO)
+    return maxOf(MIN_EXTRACT_BUDGET, fromDeclared, fromRatio)
+}
+
+private fun saturatingAdd(a: Long, b: Long): Long =
+    if (a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
+
+private fun saturatingMul(value: Long, factor: Long): Long =
+    if (value > Long.MAX_VALUE / factor) Long.MAX_VALUE else value * factor
+
+private fun megabytes(bytes: Long): Long =
+    if (bytes <= 0L) 0L else (bytes + 1024L * 1024L - 1L) / (1024L * 1024L)
 
 data class ConvertProgress(val stage: ConvertStage, val done: Long, val total: Long) {
     val fraction: Float
@@ -45,9 +107,14 @@ class ApksToApk(private val workRoot: File, signingKeyDir: File) {
 
     fun plan(bundle: ApkBundle, options: ConvertOptions): ConvertPlan = ApkPlanner.plan(bundle, options)
 
+    /**
+     * @param isActive 取消检查点：签名是 apksig 的一次阻塞调用，中途没法打断，
+     *                 所以进入签名前先问一次（UI 在签名阶段把「取消」置灰并改文案）
+     */
     fun convert(
         plan: ConvertPlan,
         output: File,
+        isActive: () -> Boolean = { true },
         onProgress: (ConvertProgress) -> Unit = {},
     ): ConvertResult {
         // 先拒绝，不要「存在就先删」：这是 core 的公共入口，调用方传错路径就是静默删用户文件
@@ -56,7 +123,7 @@ class ApksToApk(private val workRoot: File, signingKeyDir: File) {
         try {
             output.parentFile?.mkdirs()
             plan.direct?.let { direct ->
-                extract(plan.source, direct.path, output) { done, total ->
+                extract(plan.source, direct.path, output, 0L, direct.size.coerceAtLeast(0L)) { done, total ->
                     onProgress(ConvertProgress(ConvertStage.EXTRACT, done, total))
                 }
                 val info = direct.manifest
@@ -76,13 +143,21 @@ class ApksToApk(private val workRoot: File, signingKeyDir: File) {
             }
 
             val base = plan.base ?: error("找不到基础包（base.apk）")
+            // 磁盘预检：work 里会同时存在 base + 全部分包 + merged，签名再写一份产物 ——
+            // 空间不足时只会在 FileOutputStream 上炸出 ENOSPC，用户看着像「包坏了」
+            requireFreeSpace(requiredSpaceBytes(base.size, plan.merging.sumOf { it.size.coerceAtLeast(0L) }))
+
+            // EXTRACT 的分母是外层累计大小：旧实现每个分包都从 (0, entry.size) 重新上报，
+            // 5 个分包时进度条要回落 5 次
+            val extractTotal = base.size.coerceAtLeast(0L) +
+                plan.merging.sumOf { it.size.coerceAtLeast(0L) }
             val baseFile = File(work, "base.apk")
-            extract(plan.source, base.path, baseFile) { done, total ->
+            var extracted = extract(plan.source, base.path, baseFile, 0L, extractTotal) { done, total ->
                 onProgress(ConvertProgress(ConvertStage.EXTRACT, done, total))
             }
             val splitFiles = plan.merging.mapIndexed { index, apk ->
                 File(work, "split-$index.apk").also { dest ->
-                    extract(plan.source, apk.path, dest) { done, total ->
+                    extracted = extract(plan.source, apk.path, dest, extracted, extractTotal) { done, total ->
                         onProgress(ConvertProgress(ConvertStage.EXTRACT, done, total))
                     }
                 }
@@ -94,8 +169,12 @@ class ApksToApk(private val workRoot: File, signingKeyDir: File) {
             }
 
             onProgress(ConvertProgress(ConvertStage.SIGN, 0, 1))
+            if (!isActive()) throw CancellationException("已取消转换")
             val key = keys.loadOrCreate()
-            ApkSignerService.sign(merged, output, key, base.manifest?.minSdk ?: 26)
+            // minSdk 用合并时从 base 清单读到的值：inspect 是限量扫描（8 MB / 4096 条目），
+            // 清单排在打包顺序后面就读不到，兜底猜 26 会让 minSdk < 24 的产物跳过 v1、Android 6 装不上
+            val minSdk = stats.minSdk ?: ApkSignerService.CONSERVATIVE_MIN_SDK
+            ApkSignerService.sign(merged, output, key, minSdk)
             onProgress(ConvertProgress(ConvertStage.SIGN, 1, 1))
 
             return ConvertResult(
@@ -121,28 +200,67 @@ class ApksToApk(private val workRoot: File, signingKeyDir: File) {
         }
     }
 
+    /**
+     * 预检 work 目录所在卷的可用空间。
+     *
+     * 用 [File.usableSpace] 而不是 `android.os.StatFs`：core:apk 保持纯 JVM（本地单测里
+     * StatFs 全是默认值 0，会把每次转换都判成空间不足）。取不到（返回 0，例如某些网络卷）就不拦。
+     */
+    private fun requireFreeSpace(neededBytes: Long) {
+        val available = runCatching { workRoot.usableSpace }.getOrDefault(0L)
+        if (available <= 0L) return
+        if (neededBytes > available) {
+            throw IllegalStateException(insufficientSpaceMessage(neededBytes, available))
+        }
+    }
+
+    /**
+     * 从压缩包里取出一个 APK 写到 [dest]。
+     *
+     * @param doneStart 外层累计已完成字节（多个分包共用同一个分母，进度才不会回落）
+     * @param total     外层累计总字节（<= 0 时退回单条目的声明大小）
+     * @return 累计已完成字节
+     */
     private fun extract(
         bundleFile: File,
         path: String,
         dest: File,
+        doneStart: Long,
+        total: Long,
         onProgress: (Long, Long) -> Unit,
-    ) {
+    ): Long {
         ZipFile(bundleFile).use { zip ->
             val entry = zip.getEntry(path) ?: error("压缩包里找不到 $path")
-            val total = entry.size
-            var done = 0L
-            zip.getInputStream(entry).use { input ->
-                dest.outputStream().buffered(512 * 1024).use { out ->
-                    val buffer = ByteArray(256 * 1024)
-                    while (true) {
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        out.write(buffer, 0, n)
-                        done += n
-                        onProgress(done, total)
+            // 条目声明的大小也可能撒谎：给一个上限，超了按「声明大小异常」报，别把共用 cache 塞满
+            val budget = extractBudget(entry.size, entry.compressedSize)
+            val denominator = if (total > 0L) total else entry.size.coerceAtLeast(1L)
+            var done = doneStart
+            var written = 0L
+            try {
+                zip.getInputStream(entry).use { input ->
+                    dest.outputStream().buffered(512 * 1024).use { out ->
+                        val buffer = ByteArray(256 * 1024)
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            out.write(buffer, 0, n)
+                            written += n
+                            if (written > budget) {
+                                throw IllegalArgumentException(
+                                    "条目声明大小异常：$path 解压超过 ${megabytes(budget)} MB 上限",
+                                )
+                            }
+                            done += n
+                            onProgress(done, denominator)
+                        }
                     }
                 }
+            } catch (t: Throwable) {
+                // 超限 / 中断都会留下半个文件，先删掉再抛（外层还会整目录删一次）
+                runCatching { if (dest.isFile) dest.delete() }
+                throw t
             }
+            return done
         }
     }
 }

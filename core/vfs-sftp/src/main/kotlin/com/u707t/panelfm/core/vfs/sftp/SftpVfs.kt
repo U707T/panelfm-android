@@ -354,9 +354,12 @@ class SftpVfs(
                 throw mapSftp(e, uri)
             }
             if (size == null) {
-                size = runCatching {
-                    session.meta().stat(uri.path).size
-                }.getOrNull()?.takeIf { it >= 0 }
+                // 用自己的 channel + handle 做 fstat（SSH_FXP_FSTAT），不要借共享的 meta channel：
+                // meta channel 上的每个请求都必须持 session.metaMutex 串行，这里不持锁去 stat，
+                // 会与列表 / stat 的请求交错、回复错配（共享 channel 的回复靠顺序匹配）。
+                size = runCatching { withContext(env.dispatchers.vfs) { ch.stat(handle!!).size } }
+                    .onFailure { Logx.d("SftpVfs", "fstat 失败，size 未知：${uri.path}：${it.message}") }
+                    .getOrNull()?.takeIf { it >= 0 }
             }
         }
 

@@ -461,7 +461,8 @@ internal fun BrowserActionSheets(
                         "swap_name" -> controller.swapSelectedNames(focusSide)
                         "select_all" -> controller.selectAll(focusSide)
                         "invert" -> controller.invertSelection(focusSide)
-                        "same_type" -> controller.selectSameType(focusSide)
+                        // 🔵6：长按菜单里的「类选」以**按下的这一项**为样本（此前没有选择集时静默无动作）
+                        "same_type" -> controller.selectSameType(focusSide, item)
                         "exit" -> controller.clearSelection(focusSide)
                     }
                 },

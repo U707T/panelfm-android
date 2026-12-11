@@ -64,8 +64,21 @@ class IncomingFileReceiver(
     private val generation = AtomicInteger(0)
     private val operationLock = Any()
     private val active = LinkedHashMap<Int, ActiveReceive>()
-    // Files handed to previews/editors or accumulated by a batch remain live for this app session.
-    private val protectedNames = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * 只在「正在写」期间受保护的名字（`.part` 与即将 rename 的目标名）。
+     *
+     * 旧实现把成功接收的 `target.name` 永久留在保护集合里，`IncomingCache.cleanup` 命中后
+     * 连年龄和容量两条规则一起跳过 —— 同一文件「用其他应用打开」三次就会常驻三份
+     * （1.5 GB 视频 ≈ 4.5 GB），与 `docs/OPEN-WITH.md` 承诺的 512 MB 上限矛盾。
+     * 现在保护范围只到「写入中 + 当前 Ready/Batch 引用」，状态离开 Ready/Batch 后
+     * 立刻可以被清理（判定见 [IncomingCache.protectionNames]）。
+     */
+    private val writingNames = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** 本次清理要保护的名字：写入中的临时名 + 当前状态引用的副本名。 */
+    private fun protectionNames(): Set<String> = IncomingCache.protectionNames(_state.value, writingNames)
+
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private class ReceiveOperation {
@@ -274,6 +287,8 @@ class IncomingFileReceiver(
             entry.job = scope.launch {
                 val items = mutableListOf<IncomingState.BatchItem>()
                 val failed = mutableListOf<String>()
+                // 本批已写出的副本名：Batch 状态要等全部项处理完才发布，期间它们仍需受保护。
+                val batchCopied = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
                 try {
                     withContext(dispatchers.io) {
                         contentUris.forEachIndexed { index, uri ->
@@ -309,8 +324,8 @@ class IncomingFileReceiver(
                                 )
                                 return@forEachIndexed
                             }
-                            val copied = runCatching { copyForBatch(uri, name, mime, gen) }
-                            copied.onSuccess { items += it }
+                            val copied = runCatching { copyForBatch(uri, name, mime, gen, batchCopied) }
+                            copied.onSuccess { items += it; batchCopied += it.name }
                                 .onFailure { failed += "$name：${friendlyMessage(it)}" }
                         }
                     }
@@ -327,6 +342,9 @@ class IncomingFileReceiver(
                 } finally {
                     synchronized(operationLock) { active.remove(gen) }
                     operation.finish()
+                    // 状态已发布：仍被 Batch 引用的名字由 protectionNames() 继续保护，
+                    // 其余名字立即交还清理规则（旧实现让它们永久豁免，与容量上限矛盾）。
+                    writingNames.removeAll(batchCopied)
                 }
             }
         }
@@ -392,22 +410,26 @@ class IncomingFileReceiver(
      * 结果「分享 3 个 1.5 GB 文件」能把应用私有目录写满，点取消也要等整项写完。
      *
      * @param gen 本次批量接收的代际号；用它做 `.part` 后缀，避免与其它批次撞名。
+     * @param batchCopied 本批已经写好的副本名，写入期间的清理要绕开它们。
      */
     private fun copyForBatch(
         uri: Uri,
         name: String,
         mime: String?,
         gen: Int,
+        batchCopied: Set<String>,
     ): IncomingState.BatchItem {
         val dir = File(appDirs.incomingDir)
         if (!dir.exists() && !dir.mkdirs()) throw IOException("无法创建缓存目录")
-        IncomingCache.cleanup(dir, protectedNames = protectedNames)
+        // 本批已经写好的副本也要保护：Batch 状态要等全部项处理完才发布，
+        // 中途清理不能把前面的成果删掉。
+        IncomingCache.cleanup(dir, protectedNames = protectionNames() + batchCopied)
         val initialFree = dir.usableSpace
         if (initialFree <= 0L) throw IOException("无法确认缓存可用空间，已停止接收以保护设备存储")
         val target = uniqueIncomingTarget(dir, name)
         val part = File(dir, "${target.name}.$gen$PART_SUFFIX")
-        protectedNames += target.name
-        protectedNames += part.name
+        writingNames += target.name
+        writingNames += part.name
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(part).use { output ->
@@ -446,10 +468,12 @@ class IncomingFileReceiver(
             )
         } catch (e: Exception) {
             part.delete()
-            protectedNames.remove(target.name)
+            writingNames.remove(target.name)
             throw e
         } finally {
-            protectedNames.remove(part.name)
+            // 只有 `.part` 一定退出保护；成功接收的目标名由调用方在 Batch 状态发布时交还，
+            // 未发布（失败 / 取消）的名字在 handleSend 的 finally 里统一清理。
+            writingNames.remove(part.name)
         }
     }
 
@@ -483,7 +507,7 @@ class IncomingFileReceiver(
     fun cleanupNow() {
         scope.launch {
             runCatching {
-                withContext(dispatchers.io) { IncomingCache.cleanup(File(appDirs.incomingDir), protectedNames = protectedNames) }
+                withContext(dispatchers.io) { IncomingCache.cleanup(File(appDirs.incomingDir), protectedNames = protectionNames()) }
             }.onFailure { Logx.w("Incoming", "cleanup failed: ${it.message}", it) }
         }
     }
@@ -499,7 +523,7 @@ class IncomingFileReceiver(
     ) {
         val dir = File(appDirs.incomingDir)
         if (!dir.exists() && !dir.mkdirs()) throw IOException("无法创建缓存目录")
-        IncomingCache.cleanup(dir, protectedNames = protectedNames)
+        IncomingCache.cleanup(dir, protectedNames = protectionNames())
 
         val persistedTarget = prefs.getString(KEY_PENDING_TARGET, null)
             ?.takeIf { prefs.getString(KEY_PENDING_URI, null) == uri.toString() }
@@ -507,11 +531,14 @@ class IncomingFileReceiver(
             ?.takeIf { it.parentFile == dir && !it.exists() }
             ?: uniqueIncomingTarget(dir, name)
         val part = File(dir, "${target.name}.${gen}$PART_SUFFIX")
-        protectedNames += target.name
-        protectedNames += part.name
+        // 先落 pending 偏好，再登记保护名：commit 失败会抛 IOException，
+        // 若名字已经进了集合，这次失败就会把两个名字永久留在保护集合里 ——
+        // 正是本次要消灭的「永久豁免」同型 bug。
         if (!prefs.edit().putString(KEY_PENDING_NAME, name).putString(KEY_PENDING_MIME, mime)
                 .putLong(KEY_PENDING_SIZE, declaredSize).putString(KEY_PENDING_TARGET, target.name).commit()
         ) throw IOException("无法保存接收文件状态")
+        writingNames += target.name
+        writingNames += part.name
 
         var copied = 0L
         try {
@@ -599,7 +626,6 @@ class IncomingFileReceiver(
             if (generation.get() == gen) _state.value = ready
         } catch (e: CancellationException) {
             part.delete()
-            protectedNames.remove(target.name)
             throw e
         } catch (e: Exception) {
             part.delete()
@@ -609,8 +635,11 @@ class IncomingFileReceiver(
                 clearPersistedRequest()
             }
         } finally {
-            protectedNames.remove(part.name)
-            if (!target.exists()) protectedNames.remove(target.name)
+            // 写入结束（成功 / 失败 / 取消）：两个名字都交还清理规则。
+            // 成功时 Ready 状态已发布，protectionNames() 会继续保护这一份当前引用；
+            // 失败时文件已删除，也不该再豁免。
+            writingNames.remove(part.name)
+            writingNames.remove(target.name)
         }
     }
 
@@ -647,7 +676,8 @@ class IncomingFileReceiver(
         val name = prefs.getString(KEY_READY_NAME, null) ?: return null
         val file = File(appDirs.incomingDir, name)
         if (!file.isFile) return null
-        protectedNames += file.name
+        // 不再把名字塞进保护集合：返回的 Ready 一旦发布，protectionNames() 会按状态保护它；
+        // 这里加进去等于永久豁免，正是审计 🟡5 的根因。
         return IncomingState.Ready(
             VfsUri.of("local", LocalVolumes.AUTHORITY_INCOMING, "/${file.name}"),
             name,
@@ -661,7 +691,7 @@ class IncomingFileReceiver(
         val name = prefs.getString(KEY_PENDING_TARGET, null) ?: return null
         val target = File(appDirs.incomingDir, name)
         if (target.parentFile != File(appDirs.incomingDir) || !target.isFile) return null
-        protectedNames += target.name
+        // 同上：不在恢复路径里永久豁免，Ready 发布后由状态来决定保护期。
         // rename is the final data operation. If the process died before writing the Ready marker,
         // absence of this request's .part file means the completed cache object can be replayed.
         val hasPart = target.parentFile?.listFiles()?.any {
@@ -702,7 +732,9 @@ class IncomingFileReceiver(
         val extension = mime?.takeIf { it.isNotBlank() && it != "*/*" }
             ?.let { runCatching { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }.getOrNull() }
             ?.takeIf { it.isNotBlank() }
-        return if (extension == null) sanitized else "$sanitized.$extension"
+        // 补扩展名后要再收敛一次：sanitizeIncomingName 的字节预算会被这里追加的扩展名打破（审计 🔵6），
+        // 统一在最后一步按 UTF-8 字节截断，保证落盘名不超 NAME_MAX。
+        return if (extension == null) sanitized else sanitizeIncomingName("$sanitized.$extension")
     }
 
     /**

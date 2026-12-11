@@ -367,6 +367,15 @@ fun PaneView(
                 controller.setFilter(side, null)
             },
         )
+        // 🟡2「同一目录刷新失败」：列表仍是上一次成功的内容，只在顶部挂一条可重试的提示。
+        // 与下面的整屏 ErrorState 分工：整屏只在「目录里什么都没加载出来」时出现。
+        pane.errorNotice?.let { notice ->
+            PaneErrorNotice(
+                message = notice,
+                onRetry = { controller.refresh(side) },
+                onDismiss = { controller.clearErrorNotice(side) },
+            )
+        }
         // ---- 列表
         Box(Modifier.weight(1f)) {
             when {
@@ -392,6 +401,15 @@ fun PaneView(
                                     controller.setSearch(side, "")
                                     controller.setFilter(side, null)
                                 },
+                            )
+                            // 刷新失败且一个条目都没有（例如上次就是空目录）：说「空文件夹」等于打脸
+                            // —— 用户看到的是「目录是空的」，实际是「这次没读到」。给中性空态，
+                            // 重试入口在上面的提示条上。
+                            pane.errorNotice != null -> EmptyState(
+                                title = "本次刷新没有读到内容",
+                                subtitle = "列表暂时无法确认，可点上方「重试」再试一次。",
+                                actionLabel = "重试",
+                                onAction = { controller.refresh(side) },
                             )
                             else -> EmptyState(
                                 title = "空文件夹",
@@ -940,5 +958,33 @@ private fun FastScroller(
                 .height(thumbHeight)
                 .background(thumbColor, RoundedCornerShape(3.dp)),
         )
+    }
+}
+
+/**
+ * 「同一目录刷新失败」的非破坏性提示条（🟡2）。
+ *
+ * 为什么不是整屏 [ErrorState]：那会把**仍然可用的上一次列表**顶掉 —— 后台刷新 / 下拉刷新
+ * 失败时用户正在看的目录会瞬间变成一屏错误，选择集也一起消失。这里是列表上方的一条细条：
+ * 说清「这次刷新没成功」，给「重试」与「关闭」，列表与选择集原样保留。
+ */
+@Composable
+private fun PaneErrorNotice(message: String, onRetry: () -> Unit, onDismiss: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onRetry) { Text("重试") }
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
     }
 }

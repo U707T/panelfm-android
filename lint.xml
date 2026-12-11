@@ -1,7 +1,26 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!--
+  lint 配置。由 `app/build.gradle.kts` 的 `lint { lintConfig = rootProject.file("lint.xml") }` 生效，
+  CI 的 lint job 执行 `:app:lintDebug`（见 .github/workflows/ci.yml）。
+
+  原则：**只把真正会出事、且当前代码已经守住的几类钉成 error**。
+  不要一次性把 warning 全开成 error —— 那会让 CI 立刻大红，最后大家就把 lint 关掉了。
+-->
 <lint>
     <!-- Media3 的播放器与 DataSource 实现集中在 preview 模块，项目明确接受其 UnstableApi 契约。 -->
     <issue id="UnsafeOptInUsageError">
         <option name="opt-in" value="androidx.media3.common.util.UnstableApi" />
     </issue>
+
+    <!-- 1. minSdk 26 的 API 误用（升级 Kotlin / AGP / compose-bom 时最容易回归，且 release 下没有 logcat，
+            这类崩溃只能靠代码检查兜住）。 -->
+    <issue id="NewApi" severity="error" />
+
+    <!-- 2. 权限检查：调用受权限保护的 API 前没有 checkSelfPermission / 没有处理 SecurityException。
+            targetSdk 37 上这类问题直接是运行时崩溃。 -->
+    <issue id="MissingPermission" severity="error" />
+
+    <!-- 3. targetSdk 34+ 动态注册广播必须显式给 RECEIVER_EXPORTED / RECEIVER_NOT_EXPORTED，
+            漏了就是启动即抛 SecurityException。当前代码没有动态注册点，钉成 error 只为挡住以后新增的。 -->
+    <issue id="UnspecifiedRegisterReceiverFlag" severity="error" />
 </lint>

@@ -455,7 +455,10 @@ class ArchiveCompressor(private val locator: VfsLocator) {
                             zip.putFileStreaming(
                                 name = name,
                                 epochMillis = meta.lastModified.takeIf { it > 0 } ?: System.currentTimeMillis(),
-                                uncompressedSize = meta.size.coerceAtLeast(0),
+                                // 「大小未知」原样传 -1（WebDAV 缺 getcontentlength、FTP 未声明时都是 -1）：
+                                // 折成 0 会被写侧的「实际 vs 声明」硬校验判成截断，本来能压的源 100% 失败。
+                                // -1 = 未声明 → 写侧跳过校验（与 BoundedRead / 非加密路径同口径）。
+                                uncompressedSize = meta.size,
                             ) { buf ->
                                 // 阻塞式读取（已在本模块的 IO 上下文里）
                                 val n = kotlinx.coroutines.runBlocking { reader.read(buf, 0, buf.size) }
@@ -464,7 +467,14 @@ class ArchiveCompressor(private val locator: VfsLocator) {
                                     doneBytes += n
                                     onProgress?.onProgress(doneBytes, -1)
                                 }
-                                if (n <= 0) -1 else n
+                                // 0 读 ≠ EOF（第 6 批 🟡1）：一次 0 读就当 EOF 会让 CRC 只覆盖已写部分，
+                                // 包结构自洽、回读也不报错 = 静默截断。与 VfsCopy / TransferTask 同口径，
+                                // 「连续多次 0 读」由写侧 [EncryptedZipWriter] 计数判定。
+                                when {
+                                    n < 0 -> -1
+                                    n == 0 -> 0
+                                    else -> n
+                                }
                             }
                         } finally {
                             runCatching { reader.close() }
@@ -479,13 +489,18 @@ class ArchiveCompressor(private val locator: VfsLocator) {
                 }
                 zip.finish()
             }
+            // 与 compressStoredZip / ZipEditor 同口径：finish 完到 commit 之间还有一道窄缝，
+            // 取消落在这里会变成「已报取消、目标却被替换」。
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             writer.commit()
             Logx.i(
                 "ArchiveCompressor",
                 "compressed $entries entries → $destFile (level=${level.label}, encrypted=true, zipcrypto)",
             )
         } catch (e: kotlinx.coroutines.CancellationException) {
-            runCatching { writer.abort() }
+            // 已取消的 job 里直接 abort 会立刻再抛 CancellationException，远端半成品（S3 分片 /
+            // WebDAV .part）就留在那了：清理必须脱离取消状态执行（与 compressStoredZip 对齐）。
+            withContext(kotlinx.coroutines.NonCancellable) { runCatching { writer.abort() } }
             throw e
         } catch (e: Exception) {
             runCatching { writer.abort() }

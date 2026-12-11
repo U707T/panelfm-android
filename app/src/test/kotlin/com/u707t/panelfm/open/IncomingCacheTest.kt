@@ -1,5 +1,6 @@
 package com.u707t.panelfm.open
 
+import com.u707t.panelfm.core.vfs.VfsUri
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -98,5 +99,55 @@ class IncomingCacheTest {
         assertTrue("刚收到的文件必须保留", newest.exists())
         assertFalse(older.exists())
         assertEquals(1, deleted)
+    }
+
+    /**
+     * 审计 🟡5：「用其他应用打开」同一文件 N 次后，只有当前 Ready 引用的那一份受保护。
+     *
+     * 旧实现把每个成功接收的名字永久塞进保护集合，`cleanup` 命中就跳过年龄与容量两条规则：
+     * 1.5 GB 视频打开三次会常驻 ~4.5 GB，与 `docs/OPEN-WITH.md` 承诺的 512 MB 上限矛盾。
+     * 这条用例走的就是 [IncomingCache.protectionNames] 的真实判定（接收器用它算保护集合）。
+     */
+    @Test
+    fun `重复接收同一文件后只有当前引用受保护且总量受容量约束`() {
+        val d = dir()
+        val now = System.currentTimeMillis()
+        // a.pdf → a (1).pdf → a (2).pdf，最后一次仍在 Ready 状态里等着被打开
+        val first = file(d, "a.pdf", 300, 3000, now)
+        val second = file(d, "a (1).pdf", 300, 2000, now)
+        val current = file(d, "a (2).pdf", 300, 1000, now)
+        val ready = IncomingState.Ready(
+            VfsUri.of("local", "incoming", "/a (2).pdf"),
+            current.name,
+            "application/pdf",
+            300,
+        )
+
+        val protect = IncomingCache.protectionNames(ready, emptySet())
+        assertEquals(setOf(current.name), protect)
+        val deleted = IncomingCache.cleanup(d, now = now, maxBytes = 500, protectedNames = protect)
+
+        assertEquals("超出 500 字节上限的两份旧副本必须被清掉", 2, deleted)
+        assertTrue("当前引用的一份必须保留", current.exists())
+        assertFalse(first.exists())
+        assertFalse(second.exists())
+        assertEquals("清理后总量受容量上限约束", 300L, d.listFiles()!!.sumOf { it.length() })
+
+        // consume() 之后状态回到 Idle：连当前引用也解除保护，不会再有任何永久豁免。
+        assertTrue(IncomingCache.protectionNames(IncomingState.Idle, emptySet()).isEmpty())
+        // 正在写的 .part 仍然受保护（不然并发清理会删掉半截文件）。
+        assertEquals(setOf("x.part"), IncomingCache.protectionNames(IncomingState.Idle, setOf("x.part")))
+    }
+
+    @Test
+    fun `Batch 只保护接收目录里的副本`() {
+        val ready = IncomingState.Batch(
+            items = listOf(
+                IncomingState.BatchItem("a.pdf", VfsUri.of("local", "incoming", "/a.pdf"), isCopy = true, mime = null, size = 1),
+                IncomingState.BatchItem("b.pdf", VfsUri.of("local", "emulated", "/b.pdf"), isCopy = false, mime = null, size = 1),
+            ),
+            failed = emptyList(),
+        )
+        assertEquals(setOf("a.pdf"), IncomingCache.protectionNames(ready, emptySet()))
     }
 }

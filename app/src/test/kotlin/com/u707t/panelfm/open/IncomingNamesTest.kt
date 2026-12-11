@@ -30,10 +30,37 @@ class IncomingNamesTest {
     }
 
     @Test
-    fun `超长名字截断但保留扩展名`() {
-        val name = sanitizeIncomingName("a".repeat(200) + ".pdf")
-        assertTrue("长度必须受限：${name.length}", name.length <= 120)
+    fun `超长名字按 UTF-8 字节截断但保留扩展名`() {
+        val name = sanitizeIncomingName("a".repeat(400) + ".pdf")
+        val bytes = name.toByteArray(Charsets.UTF_8).size
+        assertTrue("字节数必须受限：$bytes", bytes <= 255)
         assertTrue("扩展名必须保留：$name", name.endsWith(".pdf"))
+    }
+
+    /**
+     * 审计 🔵6：120 是**字符**数，121 个汉字截断后仍 363 字节，超过 ext4 `NAME_MAX = 255` 字节，
+     * 接收必然 ENAMETOOLONG。现在按 UTF-8 字节截断，任何语言的名字都能落盘。
+     */
+    @Test
+    fun `CJK 长名按字节截断后不超过 NAME_MAX`() {
+        val cjk = "测试文件名".repeat(60) // 300 个汉字 = 900 字节
+        val name = sanitizeIncomingName("$cjk.pdf")
+        val bytes = name.toByteArray(Charsets.UTF_8).size
+        assertTrue("CJK 名字的字节数必须 <= 200：$bytes", bytes <= 200)
+        assertTrue("扩展名必须保留：$name", name.endsWith(".pdf"))
+        assertTrue("不能截出半个汉字（替换符）", !name.contains('\uFFFD'))
+        assertTrue("截断后仍是完整的前缀", cjk.startsWith(name.removeSuffix(".pdf")))
+    }
+
+    /** 追加冲突后缀「 (1)」之后仍要在 NAME_MAX 以内。 */
+    @Test
+    fun `长名加冲突后缀也不超字节上限`() {
+        val dir = Files.createTempDirectory("incoming").toFile()
+        val long = sanitizeIncomingName("测".repeat(200) + ".pdf")
+        File(dir, long).writeText("old")
+        val next = uniqueIncomingTarget(dir, long)
+        assertTrue("冲突后缀后仍要 <= 255 字节", next.name.toByteArray(Charsets.UTF_8).size <= 255)
+        assertTrue(next.name.endsWith(".pdf"))
     }
 
     @Test

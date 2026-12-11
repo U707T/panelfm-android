@@ -21,7 +21,27 @@ import java.nio.file.StandardCopyOption
 /** A copied payload is recoverable before source cleanup starts. */
 internal enum class TrashCopyFinish { NOT_PUBLISHED, SOURCE_REMOVED, SOURCE_CLEANUP_FAILED }
 
-internal data class TrashMoveResult(val recoverable: Int, val sourceCleanupFailed: Int)
+/**
+ * @param recoverable 已进回收站、可还原的项数
+ * @param sourceCleanupFailed 副本已保留但源清理不完整的项数
+ * @param rejected 归属校验拒绝的项数（回收站目录本身 / 它的祖先 / 它内部的一项），这些项**没有被搬走**
+ */
+internal data class TrashMoveResult(
+    val recoverable: Int,
+    val sourceCleanupFailed: Int,
+    val rejected: Int = 0,
+)
+
+/** 还原的真实结果：UI 需要区分「副本已经没了」和「原位置写不进去」。 */
+internal enum class TrashRestoreOutcome {
+    RESTORED,
+    /** 回收站里的副本已不存在（索引里的死条目）。 */
+    PAYLOAD_MISSING,
+    /** 原位置不可创建 / 不可写，或移动失败。 */
+    TARGET_UNWRITABLE,
+    /** 文件已还原，但索引写失败且已回滚。 */
+    INDEX_FAILED,
+}
 
 internal fun finishCompletedTrashCopy(
     publishRecoverablePayload: () -> Boolean,
@@ -104,13 +124,26 @@ class TrashService(
      */
     private val indexMutex = kotlinx.coroutines.sync.Mutex()
 
+    /** 上一次列表里发现多少个死条目（payload 已不在）；只在数量变化时记一条日志，避免刷屏。 */
+    @Volatile
+    private var lastDeadEntries = 0
+
     @Synchronized
     fun list(): List<Entry> {
         val arr = runCatching { JSONArray(indexFile.readText()) }.getOrDefault(JSONArray())
         val out = LinkedHashMap<String, Entry>()
+        var dead = 0
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            parseEntry(o)?.let { out[it.trashName] = it }
+            val entry = parseEntry(o) ?: continue
+            // 索引条目同样要校验 payload（审计 🟡4）：purge 先删文件再写索引、save 失败都会留下死条目。
+            // 死条目不能进列表 —— 旧实现原样返回，用户点还原永远失败、文案却说是「原位置不可写」。
+            // 这里只跳过并计数，下一次任意 save() 会按 list() 的结果把它从索引里摘掉。
+            if (!payloadExists(File(dir, entry.trashName))) {
+                dead++
+                continue
+            }
+            out[entry.trashName] = entry
         }
         metadataDir.listFiles()?.filter { it.isFile && it.name.endsWith(".json") }?.forEach { file ->
             runCatching {
@@ -118,17 +151,28 @@ class TrashService(
                 val entry = parseEntry(o) ?: return@runCatching
                 val payload = File(dir, entry.trashName)
                 // 未完成的跨卷复制仍有源文件，不能把半截副本当成已删除条目。
+                // 存在性判断必须含断链符号链接：`exists()` 跟随链接，断链的 payload 会判成不存在，
+                // 于是一条真实条目被藏起来、之后被 save() 连 sidecar 一起删成永久孤儿（审计 🟡2）。
                 val complete = !o.optBoolean("pending", true) || !File(entry.originalPath).exists()
-                if (payload.exists() && complete) out.putIfAbsent(entry.trashName, entry)
+                if (payloadExists(payload) && complete) out.putIfAbsent(entry.trashName, entry)
             }
+        }
+        if (dead != lastDeadEntries) {
+            lastDeadEntries = dead
+            if (dead > 0) Logx.w("TrashService", "skipped $dead trash entr(y/ies) whose payload is gone")
         }
         return out.values.map { entry ->
             val payload = File(dir, entry.trashName)
-            if (entry.isDirectory && payload.isDirectory) {
-                entry.copy(size = runCatching { diskBytes(payload) }.getOrDefault(entry.size))
+            // 目录容量优先用索引里记的值：list() 在索引锁内被反复调用（move/restore/purge/UI），
+            // 每次都对整棵树 Files.walk 太贵。只有旧索引没记过容量时才现场统计。
+            if (entry.isDirectory && payload.isDirectory && entry.size <= 0L) {
+                entry.copy(size = runCatching { diskBytes(payload) }.getOrDefault(0L))
             } else entry
         }.sortedByDescending { it.deletedAt }
     }
+
+    /** payload 是否存在：**不跟随**符号链接，断链条目也算存在。 */
+    private fun payloadExists(file: File): Boolean = file.exists() || file.isSymlinkNoFollow()
 
     private fun save(entries: List<Entry>): Boolean {
         val arr = JSONArray()
@@ -163,7 +207,9 @@ class TrashService(
             val retained = entries.map { it.trashName }.toSet()
             metadataDir.listFiles()?.filter { it.isFile && it.name.endsWith(".json") }?.forEach { meta ->
                 val name = meta.name.removeSuffix(".json")
-                if (name !in retained && !File(dir, name).exists()) runCatching { meta.delete() }
+                // 断链符号链接也算「回收站里还有东西」：旧实现用 exists() 判断，删掉断链后
+                // 任何一次 save() 都会把它的 sidecar 一起删掉 → payload 变成不显示、不计费、不清理的孤儿。
+                if (name !in retained && !payloadExists(File(dir, name))) runCatching { meta.delete() }
             }
             true
         }.onFailure {
@@ -181,17 +227,34 @@ class TrashService(
             val renamedPairs = ArrayList<Pair<File, File>>()
             val copiedEntries = ArrayList<Entry>()
             var cleanupFailed = 0
+            var rejected = 0
 
             uris.forEach { uri ->
                 if (uri.scheme != "local") return@forEach
                 val originalPath = localVfs.absolutePath(uri)
                 val src = File(originalPath)
                 if (!src.exists() && !src.isSymlinkNoFollow()) return@forEach
+                // 归属校验（审计 🔴1）：删回收站目录本身、它的祖先、或它内部的一项时不能搬。
+                // 旧实现直接往下走：`renameTo` 把目录搬进自己的子树必然失败，于是退化成
+                // copyTreeNoFollow（FileTrees 里**没有**包含性护栏，只有 copyThenDeleteNoFollow 有），
+                // 逐层把副本拷进副本直到路径超长/分区写满；万一"成功"，
+                // deleteTreeNoFollow(src) 又会把刚写出的 src/trash/<uuid> 一起删掉，
+                // 索引里留下指向已不存在 payload 的条目。护栏放在这里，不动 vfs-api。
+                if (isInTrashScope(src)) {
+                    rejected++
+                    Logx.w("TrashService", "refused to trash an entry that contains or is inside the trash directory")
+                    return@forEach
+                }
                 val trashName = "${System.currentTimeMillis()}-${java.util.UUID.randomUUID()}"
                 val dest = File(dir, trashName)
                 val entry = Entry(
                     id = trashName, name = src.name, originalPath = originalPath, trashName = trashName,
-                    size = diskBytes(src), deletedAt = System.currentTimeMillis(),
+                    // 量容量失败不该中断整批（审计 🟡3）：旧实现裸调 diskBytes，遍历中遇到并发删除
+                    // 或不可读目录会抛异常穿出 withLock，排在后面的选中项全部不处理。
+                    size = runCatching { diskBytes(src) }
+                        .onFailure { Logx.w("TrashService", "size probe failed: ${it.javaClass.simpleName}") }
+                        .getOrDefault(0L),
+                    deletedAt = System.currentTimeMillis(),
                     // 不跟随链接：链接本身按文件处理（v2.7.6，审计 🔵2）
                     isDirectory = src.isDirectory && !src.isSymlinkNoFollow(),
                 )
@@ -224,10 +287,10 @@ class TrashService(
                 copiedEntries += entry
                 if (finish == TrashCopyFinish.SOURCE_CLEANUP_FAILED) cleanupFailed++
             }
-            if (pending.isEmpty()) return@withLock TrashMoveResult(0, cleanupFailed)
+            if (pending.isEmpty()) return@withLock TrashMoveResult(0, cleanupFailed, rejected)
 
             if (save(entries + pending)) {
-                TrashMoveResult(pending.size, cleanupFailed)
+                TrashMoveResult(pending.size, cleanupFailed, rejected)
             } else {
                 // Keep copied complete payloads: their completed sidecars make them recoverable even
                 // when index.json cannot be written. Only roll back same-volume renames.
@@ -237,9 +300,32 @@ class TrashService(
                     if (!restored) renameRollbackFailed++
                 }
                 Logx.e("TrashService", "index save failed; retained ${copiedEntries.size} recoverable copied payload(s)")
-                TrashMoveResult(copiedEntries.size + renameRollbackFailed, cleanupFailed)
+                TrashMoveResult(copiedEntries.size + renameRollbackFailed, cleanupFailed, rejected)
             }
         }
+    }
+
+    /**
+     * `src` 与回收站目录有包含关系：就是回收站目录 / 是它的祖先 / 位于它内部。
+     *
+     * 用 canonical 路径比较，`files/trash`、`files`（回收站的祖先）、`files/trash/<uuid>`
+     * 三种「腾空间」时最常被选中的目标都会命中。链接按链接解析后的位置比较：
+     * 指向回收站的链接也算命中，宁可拒绝并提示，也不让递归复制把回收站写爆。
+     *
+     * **fail-closed**：canonical 解析失败时返回 true（拒绝这次删除）。解析不出真实路径就
+     * 无法证明它不与回收站重叠，而判断错误的代价是「把副本拷进副本直到分区写满」；
+     * 拒绝只让这一次删除失败并留一条日志，用户可看到并重试。
+     */
+    private fun isInTrashScope(src: File): Boolean {
+        val root = runCatching { dir.canonicalFile.toPath() }.getOrElse {
+            Logx.w("TrashService", "cannot resolve trash dir; refusing move: ${it.javaClass.simpleName}")
+            return true
+        }
+        val own = runCatching { src.canonicalFile.toPath() }.getOrElse {
+            Logx.w("TrashService", "cannot resolve source path; refusing move: ${it.javaClass.simpleName}")
+            return true
+        }
+        return own.startsWith(root) || root.startsWith(own)
     }
 
     /**
@@ -253,23 +339,33 @@ class TrashService(
                     com.u707t.panelfm.core.vfs.CopyMoveResult.SOURCE_REMOVED
             }.getOrDefault(false)
 
-    suspend fun restore(entry: Entry): Boolean = withContext(Dispatchers.IO) {
+    /** 兼容布尔接口：[restoreResult] 的 `RESTORED` 才是 true。 */
+    suspend fun restore(entry: Entry): Boolean = restoreResult(entry) == TrashRestoreOutcome.RESTORED
+
+    /**
+     * 还原一条回收站条目，并返回真实结果。
+     *
+     * 旧实现只返回 false，UI 只好写死「还原失败：原位置不可写」——
+     * 而最常见的原因其实是「副本已经不存在」（索引死条目，见 [list]），永远不可能成功。
+     * 需要准确文案的调用方改用本方法并按 [TrashRestoreOutcome] 分支。
+     */
+    internal suspend fun restoreResult(entry: Entry): TrashRestoreOutcome = withContext(Dispatchers.IO) {
         indexMutex.withLock {
             val src = File(dir, entry.trashName)
-            if (!src.exists() && !src.isSymlinkNoFollow()) return@withLock false
+            // 副本已不存在（含断链符号链接判为存在）→ 与「原位置不可写」区分开。
+            if (!payloadExists(src)) return@withLock TrashRestoreOutcome.PAYLOAD_MISSING
             var dest = File(entry.originalPath)
             dest.parentFile?.mkdirs()
             // 原位置已有同名文件时**不要覆盖**（旧实现会先删掉再还原，等于静默销毁用户数据）；
             // 改为还原成「name (1).ext」保留两者
             if (dest.exists() || dest.isSymlinkNoFollow()) dest = uniqueSibling(dest)
-            val ok = moveFile(src, dest)
-            if (!ok) return@withLock false
+            if (!moveFile(src, dest)) return@withLock TrashRestoreOutcome.TARGET_UNWRITABLE
             val remaining = list().filterNot { it.id == entry.id }
-            if (save(remaining)) return@withLock true
+            if (save(remaining)) return@withLock TrashRestoreOutcome.RESTORED
             // 索引落盘失败：把已还原的文件放回回收站，避免出现「文件已离开但索引仍指向旧位置」。
             val rolledBack = moveFile(dest, src)
             if (!rolledBack) Logx.e("TrashService", "restore index failed and rollback failed: ${entry.name}")
-            false
+            TrashRestoreOutcome.INDEX_FAILED
         }
     }
 

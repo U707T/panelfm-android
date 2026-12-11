@@ -47,9 +47,11 @@ import androidx.core.graphics.createBitmap
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.materializeToCache
 import com.u707t.panelfm.core.common.Fmt
+import com.u707t.panelfm.core.common.CrashLog
 import com.u707t.panelfm.core.common.nextPdfZoom
 import com.u707t.panelfm.core.common.pdfViewportRenderSize
 import com.u707t.panelfm.core.data.PrefsStore
+import com.u707t.panelfm.core.data.ReaderPositionRetention
 import com.u707t.panelfm.core.ui.ErrorState
 import com.u707t.panelfm.core.ui.LoadingState
 import com.u707t.panelfm.core.ui.MtIcon
@@ -280,7 +282,14 @@ private fun PdfPager(
                 currentPage = index.coerceIn(0, pages - 1)
                 kotlinx.coroutines.delay(600)
                 val fraction = if (pages > 1) currentPage.toFloat() / (pages - 1) else 0f
-                container.prefs.saveReadingPosition(uriKey, currentPage, fraction)
+                container.prefs.saveReadingPosition(
+                    uri = uriKey,
+                    index = currentPage,
+                    fraction = fraction,
+                    // 「读完」= 停在最后一页（按页判定，不看比例：2 页文档第 1 页的 fraction
+                    // 也是 0，过去会被当成读完而永远不记忆 —— 审计 P1-1）
+                    finished = ReaderPositionRetention.pdfFinished(currentPage, pages),
+                )
             }
     }
 
@@ -431,13 +440,26 @@ private fun PdfPage(
         val r = renderer ?: return@LaunchedEffect
         failed = false
         var pending: Bitmap? = null
+        // 供失败日志用：预算前想要的像素 / 实际尝试分配的像素（0 = 还没算到那一步）
+        var desiredW = 0
+        var desiredH = 0
+        var pixelW = 0
+        var pixelH = 0
         try {
             val rendered = withContext(Dispatchers.IO) {
                 lock.withLock {
                     currentCoroutineContext().ensureActive()
                     r.openPage(index).use { page ->
-                        // 以实际视口宽度和缩放档确定像素数，保留单页内存预算。
-                        val (w, h) = pdfViewportRenderSize(page.width, page.height, viewportWidth, zoom)
+                        // 以实际视口宽度和缩放档确定像素数，再压进单页内存预算。
+                        // 旧上限是 4M 像素（一页 ARGB_8888 = 16 MiB），滚动时 LazyColumn 会同时
+                        // 保有多页、放大档峰值几十 MB —— 直接分发 OOM。这里的预算见
+                        // `pdfPageSizeWithinBudget`（3M 像素 ≈ 12 MiB 一页）。
+                        val desired = pdfViewportRenderSize(page.width, page.height, viewportWidth, zoom)
+                        val (w, h) = pdfPageSizeWithinBudget(desired.first, desired.second)
+                        desiredW = desired.first
+                        desiredH = desired.second
+                        pixelW = w
+                        pixelH = h
                         val bmp = createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         pending = bmp
                         bmp.eraseColor(AndroidColor.WHITE)
@@ -451,8 +473,30 @@ private fun PdfPage(
             pending = null
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
+            // `createBitmap` / `eraseColor` / `invertInPlace` 分配失败抛的是 `OutOfMemoryError`
+            // （`Error`）。旧代码只 catch `Exception`，它会从 `LaunchedEffect` 冒到主线程默认
+            // 处理器 → 进程闪退，而且 `CrashLog` 里没有任何上下文（审计 🟡）。
             failed = true
+            // 上一帧先放掉：滚动时同时驻留多页位图，失败之后继续留着旧帧等于继续吃内存。
+            bitmap = null
+            runCatching {
+                CrashLog.record(
+                    "pdf",
+                    t,
+                    thread = Thread.currentThread().name,
+                    extra = pdfRenderFailureExtra(
+                        pageIndex = index,
+                        pageCount = total,
+                        zoom = zoom,
+                        desiredWidth = desiredW,
+                        desiredHeight = desiredH,
+                        width = pixelW,
+                        height = pixelH,
+                        error = t,
+                    ),
+                )
+            }
         } finally {
             pending?.recycle()
         }

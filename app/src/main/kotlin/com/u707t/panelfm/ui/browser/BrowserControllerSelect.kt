@@ -71,15 +71,30 @@ fun BrowserController.invertSelection(side: PaneSide) = updatePane(side) { pane 
     pane.copy(selection = MtSelection.invert(pane.selection, keysOf(pane)), selectionAnchor = null)
 }
 
-/** MT 的「类选」：与当前选中项同类型（同扩展名分类）的全部选中 */
-fun BrowserController.selectSameType(side: PaneSide) = updatePane(side) { pane ->
-    val sample = pane.selectedItems.firstOrNull() ?: return@updatePane pane
-    val kind = if (sample.isDirectory) "dir" else com.u707t.panelfm.core.common.MimeTypes.kindOf(sample.extension).name
+/** MT 的「类选」：与样本项同类型（同扩展名分类）的全部选中 */
+fun BrowserController.selectSameType(side: PaneSide, sample: FileMetadata? = null) {
+    val pane = pane(side)
+    // 🔵6：样本 = 长按菜单按下的那一项（[sample]）；底栏入口没有「按下的项」，退回当前选择集。
+    // 旧实现在没有选择集时直接 `return@updatePane pane` —— 点了没有任何反应，也没提示。
+    val probe = sample ?: pane.selectedItems.firstOrNull()
+    if (probe == null) {
+        showStatus("先选中一项再类选（或长按要当样本的那一项 → 工具 → 类选）")
+        return
+    }
+    if (pane.items.isEmpty()) {
+        showStatus("当前目录还没有可类选的项")
+        return
+    }
+    val kind = if (probe.isDirectory) "dir" else com.u707t.panelfm.core.common.MimeTypes.kindOf(probe.extension).name
     val same = pane.items.filter {
         if (kind == "dir") it.isDirectory
         else !it.isDirectory && com.u707t.panelfm.core.common.MimeTypes.kindOf(it.extension).name == kind
     }.map { it.uri.toString() }.toSet()
-    pane.copy(selection = pane.selection + same, selectionAnchor = null)
+    if (same.isEmpty()) {
+        showStatus("当前目录没有与「${probe.name}」同类型的项")
+        return
+    }
+    updatePane(side) { current -> current.copy(selection = current.selection + same, selectionAnchor = null) }
 }
 
 // ---- 滑动选中（MT `0x7f1106f3` 左右滑动文件可直接选择 / `0x7f11062f` 滑动选择两个文件连选）
@@ -307,11 +322,31 @@ fun BrowserController.clearRecentPaths() {
     }
 }
 
-/** MT 的「设为首页」 */
+/**
+ * MT 的「设为首页」。
+ *
+ * 🟡3：只写 `homePath` 不生效 —— 启动恢复读的是 `settings.startAtHome` 这个**独立开关**
+ * （默认 false，见 [com.u707t.panelfm.core.data.PrefsStore] 的 `startAtHome` 与
+ * `BrowserController` 启动段），旧实现只提示「已设为首页」，重启后还是老路径。
+ * 所以这里连开关一起打开；两个 DataStore 写入都包在 runCatching 里（写失败不该崩，
+ * 也不该在提示里谎报成功）。
+ *
+ * 注：`setStartAtHome` 的返回类型可能被改成 Boolean，这里忽略返回值即兼容两种签名。
+ */
 fun BrowserController.setAsHome(side: PaneSide) {
     val uri = pane(side).uri.toString()
-    container.scope.launch { container.prefs.setHomePath(uri) }
-    showStatus("已设为首页：${pane(side).uri.displayPath}")
+    val shown = pane(side).uri.displayPath
+    container.scope.launch {
+        val saved = runCatching {
+            container.prefs.setHomePath(uri)
+            container.prefs.setStartAtHome(true)
+        }
+        if (saved.isFailure) {
+            showStatus("设为首页失败：${saved.exceptionOrNull()?.message ?: "设置不可写"}")
+        } else {
+            showStatus("已设为首页并启用「启动时进入首页」：$shown")
+        }
+    }
 }
 
 /**

@@ -9,6 +9,10 @@ data class Bookmark(val id: Long, val connectionId: Long?, val uri: VfsUri, val 
 
 class BookmarkDao(private val db: PanelDb) {
 
+    /** 上一次「回收路径历史」的时间戳（0 = 本进程还没回收过 → 首次访问就兜一次）。 */
+    @Volatile
+    private var lastPruneAt = 0L
+
     fun all(): List<Bookmark> {
         val out = ArrayList<Bookmark>()
         db.readableDatabase.query("bookmark", null, null, null, null, null, "sort_order ASC, created_at DESC").use { c ->
@@ -91,6 +95,36 @@ class BookmarkDao(private val db: PanelDb) {
         } else {
             dbw.execSQL("UPDATE path_history SET hits = hits + 1 WHERE uri = ?", arrayOf<Any?>(uriStr))
         }
+        // 回收（审计 🔵4 / P3）：这张表每次目录加载都写一行，旧实现只有手动「清空最近记录」
+        // 一个出口，用久了只增不减。按**时间戳**节流（不是进程内计数：计数在频繁冷启动时
+        // 不断归零，可能长时间不触发）；清理失败绝不影响「记录访问」本身。
+        if (PathHistoryRetention.shouldPrune(now, lastPruneAt)) {
+            lastPruneAt = now
+            runCatching { pruneHistory(now) }
+        }
+    }
+
+    /**
+     * 回收路径历史：先丢过期行，再把行数压回 [PathHistoryRetention.MAX_ROWS] 条。
+     *
+     * @return 实际删除的行数（0 = 没什么可删）
+     */
+    fun pruneHistory(
+        now: Long = System.currentTimeMillis(),
+        maxRows: Int = PathHistoryRetention.MAX_ROWS,
+    ): Int {
+        val dbw = db.writableDatabase
+        var removed = dbw.delete(
+            "path_history",
+            PathHistoryRetention.expiredWhere(),
+            arrayOf(PathHistoryRetention.cutoffMillis(now).toString()),
+        )
+        removed += dbw.delete(
+            "path_history",
+            PathHistoryRetention.trimWhere(),
+            arrayOf(maxRows.toString()),
+        )
+        return removed
     }
 
     fun recentPaths(limit: Int = 40): List<VfsUri> {

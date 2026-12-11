@@ -66,12 +66,13 @@ import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.local.LocalVolumes
 import com.u707t.panelfm.open.selfExclusion
 import com.u707t.panelfm.ui.browser.PaneSide
-import com.u707t.panelfm.ui.browser.enqueueGuarded
+import com.u707t.panelfm.ui.browser.enqueueDetailed
 import com.u707t.panelfm.ui.browser.revealIn
 import com.u707t.panelfm.ui.browser.transferRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
 import com.u707t.panelfm.core.ui.ClaudeDropdownMenu
@@ -91,6 +92,9 @@ fun PreviewScreen(container: AppContainer, request: PreviewRequest, onBack: () -
     // 租约撤不掉，下次启动据此跳过自动恢复 —— 避免「打开就卡死 → 重启又打开」的循环。
     // 用户主动返回（onDispose）会清掉这条记录与租约，所以「看完返回列表再退出」不会自动跳回。
     val leaseAt = remember { arrayOfNulls<Long>(1) }
+    // 「这次装载真的走完」的标记：由查看器回调（编辑器整篇装载结束时最慢，见 EditorScreen 的
+    // onLoadSettled；其余查看器在元数据 / 模式解析完成后就算走完）。
+    val contentReady = remember(request) { mutableStateOf(false) }
     LaunchedEffect(request) {
         // 压缩包内文件不写自动恢复记录 / 加载租约：重启后宿主包要先重新挂载（远程包还要整包下载）
         // 才能 stat，挂载时序不确定；而包内文本往往很大，自动恢复会把「解压 + 整篇装载 +
@@ -102,7 +106,21 @@ fun PreviewScreen(container: AppContainer, request: PreviewRequest, onBack: () -
         leaseAt[0] = at
         runCatching { container.prefs.markPreviewOpenLease(at) }
         try {
-            kotlinx.coroutines.delay(PREVIEW_LOAD_LEASE_MILLIS)
+            // 撤租约改由「内容就绪」驱动：旧实现固定 delay(5 s) 后无条件撤，与这次装载是否走完
+            // 无关 —— 远程 / 压缩包 / 大文本预览超过 5 秒时，第 5 秒就失去保护，v2.8.9 想堵的
+            // 崩溃循环仍可能复现（审计 🟡）。
+            //
+            // 但「就绪」只是元数据 / 模式解析完（编辑器是整篇装载结束），不等于首帧内容已画出来：
+            // PDF / 图片 / EPUB 的解码与渲染排在后面几帧，被 native OOM / ANR 杀掉时没有 uncaught
+            // 日志，只能靠租约识别。所以分两段：先等就绪（最多 30 秒），就绪后再守
+            // [PREVIEW_LOAD_LEASE_MIN_HOLD_MILLIS]（首帧渲染窗口），不能一到就撤（复核阻塞 1）。
+            if (!contentReady.value) {
+                kotlinx.coroutines.withTimeoutOrNull(previewLeaseHoldMs(contentReady = false)) {
+                    androidx.compose.runtime.snapshotFlow { contentReady.value }
+                        .first { it }
+                }
+            }
+            kotlinx.coroutines.delay(previewLeaseHoldMs(contentReady = true))
         } finally {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                 runCatching { container.prefs.clearPreviewOpenLease(at) }
@@ -125,12 +143,20 @@ fun PreviewScreen(container: AppContainer, request: PreviewRequest, onBack: () -
 
     // 同一路由调用点可能切换文件或显式模式。重新创建整个查看器子树，
     // 不只清外壳状态，也取消旧媒体/编辑器/WebView 的效果。
-    key(request) { PreviewRequestContent(container, request, onBack) }
+    key(request) {
+        PreviewRequestContent(container, request, onBack, onContentReady = { contentReady.value = true })
+    }
 }
 
 @androidx.media3.common.util.UnstableApi
 @Composable
-private fun PreviewRequestContent(container: AppContainer, request: PreviewRequest, onBack: () -> Unit) {
+private fun PreviewRequestContent(
+    container: AppContainer,
+    request: PreviewRequest,
+    onBack: () -> Unit,
+    /** 这次装载走完（元数据 / 模式解析完成，或查看器自己报就绪）→ 外壳撤回加载租约。 */
+    onContentReady: () -> Unit = {},
+) {
     val uri = request.uri
     val context = LocalContext.current
     var meta by remember { mutableStateOf<FileMetadata?>(null) }
@@ -185,6 +211,11 @@ private fun PreviewRequestContent(container: AppContainer, request: PreviewReque
         }
         r
     } else null
+    // 非编辑器查看器：元数据 + 模式都解析完，这次打开就算「装载走完」，可以提前撤加载租约。
+    // 编辑器整篇装载（setText 建文档）最慢，继续由它装载结束后自己回调（onLoadSettled）。
+    LaunchedEffect(item, resolved) {
+        if (item != null && resolved != null && resolved != PreviewMode.EDITOR) onContentReady()
+    }
     // 独立整屏界面（自带顶栏）：播放器 / 编辑器 / 字体预览
     if (item != null && resolved != null) {
         when (resolved) {
@@ -193,7 +224,12 @@ private fun PreviewRequestContent(container: AppContainer, request: PreviewReque
                 return
             }
             PreviewMode.EDITOR -> {
-                com.u707t.panelfm.ui.editor.EditorScreen(container, item.uri, onBack = onBack)
+                com.u707t.panelfm.ui.editor.EditorScreen(
+                    container,
+                    item.uri,
+                    onBack = onBack,
+                    onLoadSettled = onContentReady,
+                )
                 return
             }
             PreviewMode.FONT -> {
@@ -660,10 +696,10 @@ private fun saveIncomingToCurrentPane(container: AppContainer, item: FileMetadat
     // 空间不足 / 冲突的确认对话框挂在 BrowserDialogHost，预览页在它上面时不会被组合，
     // 用户会看到「已加入」却永远不开始。这里用 KEEP_BOTH 把冲突变成自动改名，
     // 空间不足则让任务正常失败并在任务页给出原因。
-    // 走 enqueueGuarded 而不是裸 enqueue：引擎的「仅 Wi-Fi」门禁拒绝时不抛异常，
+    // 走 enqueueDetailed 而不是裸 enqueue：引擎的「仅 Wi-Fi」门禁拒绝时不抛异常，
     // 裸调会走到 onSuccess 弹「已提交传输任务」，但任务列表里什么都没有。
     runCatching {
-        container.browser.enqueueGuarded(
+        container.browser.enqueueDetailed(
             container.browser.transferRequest(
                 sources = listOf(item.uri),
                 destDir = dest,
@@ -671,9 +707,10 @@ private fun saveIncomingToCurrentPane(container: AppContainer, item: FileMetadat
                 conflict = ConflictPolicy.KEEP_BOTH,
             ),
         )
-    }.onSuccess { task ->
-        // null = 被门禁拒绝，原因已由 enqueueGuarded 提示，不要再报一次「已提交」
-        if (task != null) {
+    }.onSuccess { enqueued ->
+        // null = 被门禁拒绝，原因已由 enqueueGuarded 提示，不要再报一次「已提交」；
+        // merged = 已有相同请求在跑，此时也已有「已合并到进行中的任务」提示。
+        if (enqueued != null && !enqueued.merged) {
             container.browser.showStatus("已提交传输任务：保存到 ${dest.displayPath}")
         }
     }.onFailure {

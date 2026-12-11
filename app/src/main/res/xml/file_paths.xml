@@ -1,5 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  FileProvider 白名单（`open/ExternalOpen.kt` 的 fileProviderUri 是唯一入口）。
+  provider 本身 `exported=false`，每个调用点都临时授予读权限；但清单里的路径决定
+  「万一某处把变量路径喂进 fileProviderUri」时最多能漏出什么 —— 所以按真正需要的子目录收窄。
+  新增分享路径时必须同时在这里补条目，否则运行时 FileProvider 会抛 IllegalArgumentException。
+-->
 <paths>
+    <!-- 分享 / 打开方式 / 安装：用户在多窗格里选中的任意本地文件都在外部存储，
+         这条必须保留整个外部存储根（收窄会让「分享内部存储里的文件」直接失败）。
+         授权面 = 用户选中的那一个文件（content:// URI 按文件生成，不是整盘目录），
+         以及读权限仅给当次 Intent 的目标应用。 -->
     <external-path name="external" path="." />
-    <cache-path name="cache" path="." />
+
+    <!-- 接收文件：cache/incoming（「用其他应用打开 / 分享」的落盘中转站，也是侧栏的「接收文件」卷）。
+         IncomingFileReceiver 落盘 → shareItems / openWithSystem / installApk 都从这里取文件。 -->
+    <cache-path name="incoming" path="incoming/" />
+
+    <!-- APK 信息卡片「安装」：远端 APK 解析时缓存在 cache/apk（ApkInfoModel → materializeToCache），
+         DialogsApkInfo 直接把这个缓存文件交系统安装器。 -->
+    <cache-path name="apk" path="apk/" />
 </paths>

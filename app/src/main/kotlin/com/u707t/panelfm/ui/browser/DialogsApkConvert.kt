@@ -81,6 +81,9 @@ internal fun ApkConvertDialog(
     var job by remember(item) { mutableStateOf<Job?>(null) }
     var stageText by remember(item) { mutableStateOf("") }
     var fraction by remember(item) { mutableStateOf(0f) }
+    // 签名阶段是 apksig 的一次阻塞调用：这期间点「取消」也要等整包重写完才生效，
+    // 所以直接把取消置灰并改文案，别让用户以为点了就停
+    var signing by remember(item) { mutableStateOf(false) }
     var errorText by remember(item) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(item) {
@@ -123,6 +126,7 @@ internal fun ApkConvertDialog(
     fun start(plan: ConvertPlan) {
         if (running) return
         running = true
+        signing = false
         errorText = null
         val merging = plan.needsMerge
         stageText = if (merging) "正在解压分包…" else "正在取出完整 APK…"
@@ -133,8 +137,16 @@ internal fun ApkConvertDialog(
             try {
                 var lastPercent = -1
                 val result = withContext(Dispatchers.IO) {
-                    container.apkConvert.convert(plan, tmp) { progress ->
+                    container.apkConvert.convert(
+                        plan,
+                        tmp,
+                        // 进入签名前由 core 查一次：签名本身不可中断，先确认用户没点取消
+                        isActive = { self?.isActive != false },
+                    ) { progress ->
                         if (self?.isActive == false) throw CancellationException("已取消")
+                        // 每回调都要更新：合并恰好停在 85% 时，SIGN(0,1) 的百分数不变，
+                        // 若只在百分数变化时更新，签名阶段就会漏掉「无法中断」的状态
+                        signing = progress.stage == ConvertStage.SIGN
                         val overall = overallOf(progress.stage, progress.fraction, merging)
                         val percent = (overall * 100).toInt()
                         if (percent != lastPercent) {
@@ -143,11 +155,15 @@ internal fun ApkConvertDialog(
                             stageText = when (progress.stage) {
                                 ConvertStage.EXTRACT -> if (merging) "正在解压分包…" else "正在取出完整 APK…"
                                 ConvertStage.MERGE -> "正在合并（原生库 / assets / dex）…"
-                                ConvertStage.SIGN -> "正在签名（内置测试证书）…"
+                                ConvertStage.SIGN -> "正在签名（内置测试证书，无法中断）…"
                             }
                         }
                     }
                 }
+                // 签名已结束（convert 返回 = SIGN 1/1 之后的工作都做完了）。这里必须立刻复位：
+                // 写盘阶段（远端 VFS 可能几十秒到几分钟）还挂着 signing 的话，界面会说「正在签名」
+                // 而实际在拷文件，而且 onDismissRequest / 取消按钮都被禁掉 —— 写盘本身是可取消的
+                signing = false
                 stageText = "正在写入目标目录…"
                 val parent = item.uri.parent ?: item.uri
                 val target = container.uniqueChild(parent, outputNameOf(item.name))
@@ -185,6 +201,7 @@ internal fun ApkConvertDialog(
                 errorText = "转换失败：${t.message ?: t::class.java.simpleName}"
             } finally {
                 running = false
+                signing = false
                 job = null
                 runCatching { if (tmp.exists()) tmp.delete() }
             }
@@ -193,10 +210,11 @@ internal fun ApkConvertDialog(
 
     AlertDialog(
         onDismissRequest = {
-            if (running) {
-                job?.cancel()
-            } else {
-                onDismiss()
+            when {
+                // 签名不可中断：这时点外面 / 返回只当没点，不然用户以为取消了其实还在写
+                signing -> Unit
+                running -> job?.cancel()
+                else -> onDismiss()
             }
         },
         title = { Text("转为 APK") },
@@ -286,8 +304,17 @@ internal fun ApkConvertDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = { if (running) job?.cancel() else onDismiss() }) {
-                Text(if (running) "取消转换" else "取消")
+            TextButton(
+                onClick = { if (running) job?.cancel() else onDismiss() },
+                enabled = !signing,
+            ) {
+                Text(
+                    when {
+                        signing -> "正在签名，无法中断"
+                        running -> "取消转换"
+                        else -> "取消"
+                    },
+                )
             }
         },
     )

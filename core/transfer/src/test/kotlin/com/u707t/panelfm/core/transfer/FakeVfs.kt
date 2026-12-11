@@ -70,6 +70,20 @@ class FakeVfs(
      */
     var silentlyIgnoreDelete: Boolean = false
     var failServerSideCopy: Boolean = false
+
+    /**
+     * 模拟「服务端快路径已写一半才失败」（v2.8.10，审计 🟡2）：
+     * 目录复制时先落一个后代文件，然后**返回 false**（真实协议里可能是磁盘满 / 中途断连）。
+     * 引擎降级慢路径后，那个已存在的目标文件正是「引擎自己写的」，不能再弹 ASK 确认框。
+     */
+    var partialServerSideCopy: Boolean = false
+
+    /**
+     * 服务端快路径执行瞬间目标才冒出来（并发创建 / 悬空链接）：抛 `Conflict` 而不是返回 false。
+     * 用于钉住「快路径冲突要降级慢路径，不能把整批任务判失败」（v2.8.10 复核 N8）。
+     */
+    var conflictOnServerSideCopy: Boolean = false
+
     var failRename: Boolean = false
     var openedReaders: Int = 0
     var closedReaders: Int = 0
@@ -168,7 +182,20 @@ class FakeVfs(
 
     override suspend fun serverSideCopy(from: VfsUri, to: VfsUri): Boolean {
         if (failServerSideCopy) return false
+        if (conflictOnServerSideCopy) throw VfsException.Conflict(to)
         val node = nodes[from.path] ?: return false
+        if (partialServerSideCopy) {
+            // 只落一个后代文件，然后声称「不支持」—— 留下「已写一半」的目标。
+            val base = from.path.trimEnd('/')
+            val descendant = nodes.entries.firstOrNull {
+                it.key.startsWith("$base/") && !it.value.isDirectory
+            } ?: return false
+            val targetKey = to.path.trimEnd('/') + descendant.key.removePrefix(base)
+            val partial = Node(false, descendant.value.size)
+            partial.content.write(descendant.value.content.toByteArray())
+            nodes[targetKey] = partial
+            return false
+        }
         val copy = Node(node.isDirectory, node.size)
         copy.content.write(node.content.toByteArray())
         nodes[to.path] = copy

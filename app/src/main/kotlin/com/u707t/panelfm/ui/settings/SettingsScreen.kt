@@ -84,6 +84,14 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
     var showCrashLog by remember { mutableStateOf(false) }
     var editUserAgent by remember { mutableStateOf(false) }
 
+    // 写设置失败的可见出口（审计 🟡2）：`PrefsStore` 的 set* 现在返回 Boolean，失败会广播一条
+    // `writeFailures`。旧行为是磁盘满时异常逃进 rememberCoroutineScope（进程退出），
+    // 或开关静默弹回、用户以为已保存 —— 这里必须明确告诉用户「没写进磁盘」。
+    var writeFailed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        container.prefs.writeFailures.collect { writeFailed = true }
+    }
+
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
         MtScreenTopBar(title = "设置", onBack = onBack)
         Column(
@@ -495,6 +503,15 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
         )
 
         null -> Unit
+    }
+
+    if (writeFailed) {
+        MessageDialog(
+            title = "设置未保存",
+            message = "设置未保存：存储不可写（可能磁盘已满或数据目录不可用）。\n" +
+                "这次改动没有写进磁盘，开关会停在原来的状态。释放空间后重试即可。",
+            onDismiss = { writeFailed = false },
+        )
     }
 
     if (showCrashLog) {

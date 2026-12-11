@@ -23,6 +23,7 @@ import com.u707t.panelfm.core.vfs.VirtualFileSystem
 import com.u707t.panelfm.core.vfs.copyTreeNoFollow
 import com.u707t.panelfm.core.vfs.deleteTolerant
 import com.u707t.panelfm.core.vfs.deleteTreeNoFollow
+import com.u707t.panelfm.core.vfs.isSymlinkNoFollow
 import com.u707t.panelfm.core.vfs.VfsFileIdentityResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -250,25 +251,14 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
     override suspend fun serverSideCopy(from: VfsUri, to: VfsUri): Boolean = withContext(env.dispatchers.io) {
         val src = toFile(from)
         val dst = toFile(to)
-        if (dst.exists()) throw VfsException.Conflict(to)
+        if (dst.exists() || dst.isSymlinkNoFollow()) throw VfsException.Conflict(to)
         runCatching {
             dst.parentFile?.mkdirs()
-            if (src.isDirectory) {
-                // 目录：递归复制（本地秒级，无需走「读流→写流」慢路径）
-                java.nio.file.Files.walk(src.toPath()).use { stream ->
-                    stream.forEach { p ->
-                        val target = dst.toPath().resolve(src.toPath().relativize(p))
-                        if (java.nio.file.Files.isDirectory(p)) {
-                            java.nio.file.Files.createDirectories(target)
-                        } else {
-                            java.nio.file.Files.copy(p, target, StandardCopyOption.REPLACE_EXISTING)
-                        }
-                    }
-                }
-            } else {
-                java.nio.file.Files.copy(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            }
-            true
+            // ⚠️ 不能再用 Files.walk + Files.isDirectory / Files.copy（v2.8.10，审计 🟡3）：
+            // 它们默认**跟随符号链接** —— 指向目录的链接会在目标处变成空目录且复制报告成功，
+            // 指向文件的链接会被整份复制（体积翻倍，还可能把链接指向的私有文件搬进目标）。
+            // 语义收敛到 core:vfs-api 的 copyTreeNoFollow：链接按链接复制，绝不进入链接目标。
+            src.copyTreeNoFollow(dst, overwrite = true)
         }.getOrDefault(false)
     }
 

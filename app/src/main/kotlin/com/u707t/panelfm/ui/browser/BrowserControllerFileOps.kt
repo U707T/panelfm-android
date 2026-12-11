@@ -143,10 +143,15 @@ fun BrowserController.deleteSelected(
             val remoteOnly = if (fastDelete || !moveToTrash) sources else sources.filter { it.scheme != "local" }
             var trashed = 0
             var trashCleanupFailed = 0
+            // v2.8.10（审计 🔴1）：删到回收站自身 / 其祖先 / 其内部时 TrashService 会拒绝搬运，
+            // 否则「把回收站目录移进自己」会变成自包含递归复制。这里必须把被拒绝的项数报出来，
+            // 否则用户只看到「已删除 0 项」。
+            var trashRejected = 0
             if (localOnly.isNotEmpty()) {
                 val result = container.trash.moveToTrashDetailed(localOnly)
                 trashed = result.recoverable
                 trashCleanupFailed = result.sourceCleanupFailed
+                trashRejected = result.rejected
             }
             // 远端删除：逐项容错（v2.7.6，审计 🟡5）。旧实现任意一项失败就抛出，
             // 后面的分组 / 后面的项都不再处理，且只报一句「删除失败」。
@@ -185,6 +190,8 @@ fun BrowserController.deleteSelected(
             }
             showStatus(
                 when {
+                    trashRejected > 0 ->
+                        "已移入回收站 $trashed 项；$trashRejected 项没有移动：它们包含回收站目录（或位于回收站里），请在回收站页里还原或彻底删除"
                     trashCleanupFailed > 0 -> "回收站已保留 $trashed 项完整副本；另有 $trashCleanupFailed 项源清理不完整（原处可能仍有剩余内容）"
                     fastDelete -> "已极速删除 ${sources.size} 项"
                     remoteOnly.isEmpty() -> "已移入回收站 $trashed 项（可还原）"

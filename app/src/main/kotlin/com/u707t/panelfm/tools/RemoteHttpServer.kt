@@ -10,6 +10,7 @@ import com.u707t.panelfm.core.vfs.local.LocalVfs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -20,6 +21,7 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.nio.file.Files
 import java.security.MessageDigest
@@ -27,6 +29,7 @@ import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Read-only shares use a revocable, per-start capability URL and one selected interface. */
 class RemoteHttpServer(
@@ -34,13 +37,17 @@ class RemoteHttpServer(
     private val protectedRoots: List<File> = emptyList(),
     private val bindAddress: () -> InetAddress = { lanAddress() },
 ) {
-    private class Client(val socket: Socket) {
+    private class Client(val socket: Socket, private val session: Share) {
         val job = Job()
         val acceptedAt = System.nanoTime()
         @Volatile var progressAt = acceptedAt
         @Volatile var headersRead = false
         @Volatile var reader: VfsReader? = null
         fun revoke() {
+            // 槽位与线程解耦（审计 🟡7）：旧实现只在 handler 线程的 finally 里
+            // `clients.remove`，而阻塞式存储（SMB）上的 runBlocking 可能很久不返回 ——
+            // 8 个槽位被 8 个僵尸线程占住，新浏览器一律被拒。
+            session.clients.remove(socket)
             job.cancel()
             runCatching { socket.close() }
             runCatching { reader?.close() }
@@ -48,7 +55,11 @@ class RemoteHttpServer(
     }
     private class Share(val socket: ServerSocket, val root: VfsUri, val token: String) {
         @Volatile var active = true
+        /** 最近一次 accept 失败的原因（只有异常类名，不含路径或令牌）；null = 一直正常。 */
+        @Volatile var failure: String? = null
+        val address: InetAddress = socket.inetAddress
         val clients = ConcurrentHashMap<Socket, Client>()
+        val rejected = AtomicInteger()
         val timer = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "panelfm-remote-timeouts").apply { isDaemon = true }
         }
@@ -59,9 +70,36 @@ class RemoteHttpServer(
     val url: String get() = currentUrl
     val servedRoot: VfsUri? get() = share?.root
 
+    /** 分享被 accept 连续失败停掉时的原因；null = 正常。UI 用它解释「为什么链接打不开了」。 */
+    val failureReason: String? get() = share?.failure
+
+    /**
+     * 运行中但绑定地址已不是设备当前地址（换 Wi-Fi / DHCP 换 IP / 关掉热点）。
+     *
+     * 旧实现只显示「运行中 + 一条链接」，用户浏览器却 connection refused；`start()` 里的重绑定
+     * 只在用户再点一次启动时生效，所以这里要给 UI 一个明确的失效信号。
+     */
+    val networkChanged: Boolean
+        get() {
+            val s = share ?: return false
+            val alive = runCatching { bindAddress() }.getOrNull() ?: return false
+            return alive != s.address
+        }
+
     @Synchronized
     fun start(root: VfsUri): String? {
-        if (running) return currentUrl
+        // 因 accept 连续失败而停止的残留分享（share 仍留着好让 UI 读到 failureReason）：
+        // 先收回它的 timer 与客户端，再重新绑定。否则 `running == false` 会让下面的
+        // `if (running)` 整块跳过，旧 Share 的看门狗线程就永远留着（每次重启漏一个线程）。
+        share?.let { session -> if (!session.active) stop() }
+        // 绑定地址要跟随网络变化（审计 🟡7）：`bindAddress()` 只在 start() 求值一次，
+        // 网络切换后旧 socket 仍绑在失效地址上，旧实现遇到 running 就直接返回旧 URL，
+        // 浏览器永远连不上。地址变了就重新绑定。
+        if (running) {
+            val alive = runCatching { bindAddress() }.getOrNull()
+            if (alive != null && alive == share?.address) return currentUrl
+            stop()
+        }
         var socket: ServerSocket? = null
         return runCatching {
             val vfs = locator.find(root) ?: error("会话不可用")
@@ -113,17 +151,77 @@ class RemoteHttpServer(
     }
 
     private fun serve(session: Share) {
+        var consecutiveFailures = 0
         while (session.active) {
-            val socket = runCatching { session.socket.accept() }.getOrNull() ?: continue
-            val client = Client(socket)
-            synchronized(this) {
-                if (share !== session || !session.active || session.clients.size >= MAX_CLIENTS) {
-                    socket.close()
-                    return@synchronized
+            val socket = try {
+                session.socket.accept()
+            } catch (_: SocketTimeoutException) {
+                // soTimeout 到点：正常轮询，回到 while 条件重新看 active。
+                continue
+            } catch (failure: Exception) {
+                // 主动 stop() 会先置 active=false 再关监听 socket，此时 accept 抛出的
+                // SocketException / ClosedChannelException 都是预期退出。
+                // **不能**把「其它 SocketException」也当成主动停止：JDK 与 Android libcore 把
+                // EMFILE/ENFILE 映射成 SocketException，旧实现直接 break 就是「分享静默死亡」——
+                // running 仍为 true、failureReason 为 null、旧 URL 永远打不开，点「启动」也因地址未变
+                // 直接返回旧链接。分类规则抽成 acceptFailurePolicy()（有单测）。
+                consecutiveFailures++
+                when (
+                    acceptFailurePolicy(
+                        stopRequested = !session.active,
+                        consecutiveFailures = consecutiveFailures,
+                        maxFailures = MAX_ACCEPT_FAILURES,
+                    )
+                ) {
+                    AcceptFailurePolicy.STOPPED -> break
+                    AcceptFailurePolicy.RETRY -> {
+                        session.failure = "网络服务异常（${failure.javaClass.simpleName}）"
+                        if (consecutiveFailures == 1 || consecutiveFailures % 50 == 0) {
+                            Logx.w("RemoteHttp", "accept failed ${failure.javaClass.simpleName} x$consecutiveFailures")
+                        }
+                        runCatching { Thread.sleep(ACCEPT_BACKOFF_MS) }
+                        continue
+                    }
+                    AcceptFailurePolicy.GIVE_UP -> {
+                        Logx.w("RemoteHttp", "accept kept failing; stopping share")
+                        // 连同 timer 与在途客户端一起收回：只置 active=false 会让
+                        // panelfm-remote-timeouts 守护线程一直活着，而 start() 因 running==false
+                        // 不会再 stop()，每次失败都漏一个线程。
+                        session.failure = "网络服务异常（${failure.javaClass.simpleName}），连续 $consecutiveFailures 次"
+                        session.active = false
+                        runCatching { session.socket.close() }
+                        session.clients.values.forEach { it.revoke() }
+                        runCatching { session.timer.shutdownNow() }
+                        break
+                    }
                 }
-                session.clients[socket] = client
+            }
+            // 成功接下一次：连续失败计数与「最近一次失败」都清掉，
+            // 瞬时故障恢复后不该继续在 UI 上挂着红字。
+            consecutiveFailures = 0
+            session.failure = null
+            val client = Client(socket, session)
+            var rejected = false
+            synchronized(this) {
+                if (share !== session || !session.active) {
+                    runCatching { socket.close() }
+                } else if (session.clients.size >= MAX_CLIENTS) {
+                    rejected = true
+                    val count = session.rejected.incrementAndGet()
+                    if (count == 1 || count % 50 == 0) {
+                        Logx.w("RemoteHttp", "client limit reached ($MAX_CLIENTS); rejected $count")
+                    }
+                } else {
+                    session.clients[socket] = client
+                }
             }
             if (socket.isClosed) continue
+            if (rejected) {
+                // 超上限先尽力回一个 503 短响应再关：旧实现直接 close，
+                // 浏览器只看到「连接被重置」，分不清是服务没开还是并发满了。
+                respondBusy(socket)
+                continue
+            }
             Thread({
                 try {
                     socket.soTimeout = 10_000
@@ -131,12 +229,32 @@ class RemoteHttpServer(
                 } catch (_: Exception) {
                     // Malformed, cancelled and timed-out clients have no user-visible side effects.
                 } finally {
+                    // revoke() 自己会释放槽位，这里只做清理。
                     client.revoke()
-                    session.clients.remove(socket)
                 }
             }, "panelfm-remote-conn").apply { isDaemon = true; start() }
         }
     }
+
+    /** 并发超限时的兜底响应：短、不碰 VFS、不返回任何路径信息。 */
+    private fun respondBusy(socket: Socket) {
+        runCatching {
+            val body = "共享连接数已满，请稍后重试。".toByteArray()
+            val head = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\n" +
+                "Content-Length: ${body.size}\r\nRetry-After: 2\r\nCache-Control: no-store\r\n" +
+                "Connection: close\r\n\r\n"
+            socket.getOutputStream().run {
+                write(head.toByteArray())
+                write(body)
+                flush()
+            }
+            runCatching { socket.shutdownOutput() }
+        }
+        runCatching { socket.close() }
+    }
+
+    /** 当前已占用的并发槽位数（诊断 / 单测用）。 */
+    internal val activeClientCount: Int get() = share?.clients?.size ?: 0
 
     private fun requireActive(session: Share, client: Client) {
         if (!session.active || share !== session || client.socket.isClosed) throw IOException("Share stopped")
@@ -185,8 +303,19 @@ class RemoteHttpServer(
         }
         val meta = try {
             runBlocking(client.job) {
-                checkBoundary(session, vfs, target)
-                vfs.stat(target)
+                withTimeoutOrNull(STORAGE_TIMEOUT_MS) {
+                    checkBoundary(session, vfs, target)
+                    vfs.stat(target)
+                }
+            } ?: run {
+                // 语义（别写错）：20 秒是**观察窗口**，不是中断手段。runBlocking 里的
+                // stat/list/openRead 是阻塞调用、没有挂起点，取消只能在它返回之后生效
+                //（同仓 MainActivity.persistTabsOnStop 记录了同一个坑）。
+                // 真正兜底的是 session.timer 的 30 秒停滞看门狗：它 revoke() 关 socket/reader
+                // 并立刻释放槽位；这里的超时只负责「能及时返回的实现按 503 响应」。
+                if (!session.active) return
+                respondRemoteError(out, session, path, 503, "共享暂不可用", "共享存储 20 秒内没有响应，请稍后重试。")
+                return
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -208,12 +337,17 @@ class RemoteHttpServer(
         if (meta.isSymlink) { respond(out, 403, "text/plain", ByteArray(0)); return }
         if (meta.isDirectory) {
             val items = try {
-                runBlocking(client.job) { vfs.list(target) }
+                runBlocking(client.job) { withTimeoutOrNull(STORAGE_TIMEOUT_MS) { vfs.list(target) } }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 if (!session.active) return
                 respondRemoteError(out, session, path, 500, "读取目录失败", "存储返回了错误，请稍后重试。")
+                return
+            }
+            if (items == null) {
+                if (!session.active) return
+                respondRemoteError(out, session, path, 503, "共享暂不可用", "共享存储 20 秒内没有响应，请稍后重试。")
                 return
             }
             requireActive(session, client)
@@ -226,18 +360,33 @@ class RemoteHttpServer(
             // 只有白名单扩展名 inline；`?download=1` 或其它类型一律 attachment。
             val forceDownload = hasRemoteDownloadFlag(query)
             val previewType = if (forceDownload) null else previewContentType(meta.name)
+            // 迟到的 reader 必须有人关：withTimeoutOrNull 不能中断阻塞式 openRead，
+            // 超时返回 null 时 openRead 往往已经成功并返回了一个 reader（挂在已取消的协程上）。
+            // 旧实现直接丢掉它 —— 每个超时请求泄漏一个 FD。
+            val opened = java.util.concurrent.atomic.AtomicReference<VfsReader?>()
             val reader = try {
                 runBlocking(client.job) {
-                    checkBoundary(session, vfs, target)
-                    vfs.openRead(target)
+                    withTimeoutOrNull(STORAGE_TIMEOUT_MS) {
+                        checkBoundary(session, vfs, target)
+                        vfs.openRead(target).also { opened.set(it) }
+                    }
                 }
             } catch (cancelled: CancellationException) {
+                opened.getAndSet(null)?.let { runCatching { it.close() } }
                 throw cancelled
             } catch (_: Exception) {
+                opened.getAndSet(null)?.let { runCatching { it.close() } }
                 if (!session.active) return
                 respondRemoteError(out, session, path, 500, "无法读取文件", "存储返回了错误，请稍后重试。")
                 return
             }
+            if (reader == null) {
+                opened.getAndSet(null)?.let { runCatching { it.close() } }
+                if (!session.active) return
+                respondRemoteError(out, session, path, 503, "共享暂不可用", "共享存储 20 秒内没有响应，请稍后重试。")
+                return
+            }
+            opened.set(null)
             client.reader = reader
             try {
                 requireActive(session, client)
@@ -251,7 +400,12 @@ class RemoteHttpServer(
                 var emptyReads = 0
                 while (true) {
                     requireActive(session, client)
-                    val n = runBlocking(client.job) { reader.read(buffer, 0, buffer.size) }
+                    // 同 stat：这里的超时不能中断阻塞读，只能让本线程不再无限等待；
+                    // 响应头已经发出去了，卡住时按连接失败处理（内容可能被截断），
+                    // 卡死的那次读由看门狗 revoke()（socket + reader）收回。
+                    val n = runBlocking(client.job) {
+                        withTimeoutOrNull(STORAGE_TIMEOUT_MS) { reader.read(buffer, 0, buffer.size) }
+                    } ?: throw IOException("Storage read timed out")
                     if (n < 0) break
                     if (n == 0) {
                         if (++emptyReads >= 3) throw IOException("Reader made no progress")
@@ -307,6 +461,14 @@ class RemoteHttpServer(
 
     private companion object {
         const val MAX_CLIENTS = 8
+        /**
+         * 单次存储调用的**观察窗口**。它不能中断阻塞式 IO（见 handle() 里的说明）：
+         * 能及时返回的实现超过这个时间就按 503 响应；真的卡死由 30 秒停滞看门狗收回槽位与 reader。
+         */
+        const val STORAGE_TIMEOUT_MS = 20_000L
+        /** accept 连续失败多少次后停掉分享（同时收回 timer、写 failureReason 交给 UI 提示重启）。 */
+        const val MAX_ACCEPT_FAILURES = 5
+        const val ACCEPT_BACKOFF_MS = 200L
         fun lanAddress(): InetAddress = runCatching {
             NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
                 .flatMap { it.inetAddresses.toList() }.filterIsInstance<Inet4Address>()
@@ -328,6 +490,35 @@ internal fun checkedLocalSharePath(vfs: LocalVfs, root: VfsUri, target: VfsUri, 
         require(!Files.isSymbolicLink(cursor)) { "Symbolic links cannot be shared" }
         cursor = cursor.parent
     }
+}
+
+/**
+ * accept 抛异常后的处置方式。
+ *
+ * 这条分类规则正是「分享静默死亡」的根因所在：JDK 与 Android libcore 会把 EMFILE/ENFILE
+ * 这类资源耗尽映射成 [java.net.SocketException]，和「主动 stop() 关掉监听 socket」抛的是同一个类型。
+ * 只看类型就 break，会让分享停在 `active` 仍为 true、`failureReason` 为 null 的状态，
+ * 链接永久打不开且点「启动」也救不回来。
+ */
+internal enum class AcceptFailurePolicy {
+    /** 主动 stop()：退出 accept 循环，不算失败，也不写 failure。 */
+    STOPPED,
+
+    /** 单次失败：记原因 + 200ms 退避后重试（不能让循环无延迟空转占满一核）。 */
+    RETRY,
+
+    /** 连续失败到上限：停掉分享、收回 timer 与在途客户端，并把原因暴露给 UI。 */
+    GIVE_UP,
+}
+
+internal fun acceptFailurePolicy(
+    stopRequested: Boolean,
+    consecutiveFailures: Int,
+    maxFailures: Int,
+): AcceptFailurePolicy = when {
+    stopRequested -> AcceptFailurePolicy.STOPPED
+    consecutiveFailures >= maxFailures -> AcceptFailurePolicy.GIVE_UP
+    else -> AcceptFailurePolicy.RETRY
 }
 
 internal fun readRemoteLine(input: java.io.InputStream, maxBytes: Int): String? {

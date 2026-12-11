@@ -153,17 +153,40 @@ class TransferEngine(
     @Volatile
     var enqueueGate: ((TransferRequest) -> String?)? = null
 
-    /** 被门禁拒绝时的最近一次原因（调用方取走并清空；null = 没有被拒）。 */
-    @Volatile
-    var lastRejection: String? = null
+    /**
+     * 入队结论（v2.8.10，审计 🟡1）。
+     *
+     * 旧实现用引擎上的**共享可变字段** `lastRejection` 把「被拒原因」传给调用方：
+     * `enqueue()` 内部要建任务并同步落库（毫秒级窗口），A（放行）与 B（被拒）并发时
+     * B 写下的原因会被 A 读到 —— 任务其实已经入队，调用方却拿到「被拒」并
+     * `fileClipboard.releaseMove(revision)` 提前释放移动占位（同一批源可以被再粘一次）；
+     * 反向交错则丢掉拒绝原因，`extractArchiveTo` 打出「解压 N 项」却没有任务。
+     * 现在拒绝原因**只作为本次调用的返回值**传递，引擎不再保存跨调用状态。
+     */
+    sealed interface EnqueueOutcome {
+        /**
+         * 已接受。[merged] = true 表示命中「相同 (op, sources, destDir) 的未完成任务」，
+         * 没有新建任务（连点两次粘贴不会传两遍）。
+         */
+        data class Accepted(val task: TransferTask, val merged: Boolean = false) : EnqueueOutcome
 
-    fun enqueue(request: TransferRequest): TransferTask {
-        // 门禁在**最前面**：被拒时立刻返回一个「已取消」的占位任务 ——
-        // 保持返回类型不变（30+ 处调用与测试都依赖非空），但任务不进队列、不落库。
-        enqueueGate?.invoke(request)?.let { reason ->
-            Logx.w("TransferEngine", "enqueue rejected: $reason")
-            lastRejection = reason
-            return TransferTask(
+        /** 被门禁拒绝（「仅 Wi-Fi」等）；[reason] 是给用户的原因，任务不建、不落库。 */
+        data class Rejected(val reason: String) : EnqueueOutcome
+    }
+
+    /** 入队串行化：查重 + 落库 + 进列表必须是一个原子段（并发入队不能各建一个任务）。 */
+    private val enqueueLock = Any()
+
+    /**
+     * 入队（兼容入口，30+ 处调用与测试依赖「非空返回」）。
+     *
+     * 被门禁拒绝时仍是旧语义：返回一个**已取消的占位任务**（不进队列、不落库）。
+     * 拒绝原因只有 [enqueueOrReject] 会交出来，需要区分「接受 / 拒绝 / 合并」的调用方应直接用那个。
+     */
+    fun enqueue(request: TransferRequest): TransferTask =
+        when (val outcome = enqueueOrReject(request)) {
+            is EnqueueOutcome.Accepted -> outcome.task
+            is EnqueueOutcome.Rejected -> TransferTask(
                 request = request,
                 planner = planner,
                 locator = locator,
@@ -171,6 +194,22 @@ class TransferEngine(
                 destinationLocks = destinationLocks,
                 interruptScope = interruptScope,
             ).also { it.cancel() }
+        }
+
+    /**
+     * 入队并返回结论（唯一收口）：相同请求合并 / 门禁 / 新建任务都在这里判定。
+     *
+     * 顺序是**先查重、后门禁**：已经在跑的任务不可能再被「仅 Wi-Fi」拦一次，
+     * 用户连点两次拿到的必须是同一个任务，而不是「第二次被拒」。
+     */
+    fun enqueueOrReject(request: TransferRequest): EnqueueOutcome = synchronized(enqueueLock) {
+        findActiveDuplicate(request)?.let { existing ->
+            Logx.i("TransferEngine", "enqueue merged into ${existing.id.take(8)} (${existing.title})")
+            return@synchronized EnqueueOutcome.Accepted(existing, merged = true)
+        }
+        enqueueGate?.invoke(request)?.let { reason ->
+            Logx.w("TransferEngine", "enqueue rejected: $reason")
+            return@synchronized EnqueueOutcome.Rejected(reason)
         }
         val task = TransferTask(
             request = request
@@ -196,8 +235,36 @@ class TransferEngine(
         watchers[task.id] = watcher
         watcher.invokeOnCompletion { watchers.remove(task.id) }
         Logx.i("TransferEngine", "enqueue ${task.title} (${task.id.take(8)})")
-        return task
+        EnqueueOutcome.Accepted(task)
     }
+
+    /**
+     * 相同请求的**仍在推进中**的任务（入队去重，v2.8.10 审计 🟡4）。
+     *
+     * 只比较 `op + sources + destDir + destinations + conflict + verify`：这些字段决定
+     * 「同一批源、同样的策略搬到同一个目录」，连点两次「粘贴」/ 双击「复制到对面」产生的正是
+     * 完全相同的请求。移动本来有 `fileClipboard.reserveMove` 守门，复制没有任何守卫，
+     * 旧实现会把同一批源传两遍（网络翻倍、目标互相覆盖）。
+     *
+     * 只合并 `Queued` / `Running`（v2.8.10 复核 N2）：`isActive` 还包含 `Paused` 与 `Cancelling`，
+     * 合并进 `Paused` 的任务等于「提示已合并、实际什么都不发生」（用户得手动继续），
+     * 合并进 `Cancelling` 的任务则是请求被彻底吞掉（终态 Cancelled，一个文件都不传）。
+     * 已结束的请求同样不拦截：用户可能就是想再传一次。
+     */
+    private fun findActiveDuplicate(request: TransferRequest): TransferTask? =
+        _tasks.value.firstOrNull { existing ->
+            val state = existing.state.value
+            (state is TaskState.Queued || state is TaskState.Running) && sameRequest(existing.request, request)
+        }
+
+    private fun sameRequest(left: TransferRequest, right: TransferRequest): Boolean =
+        left.op == right.op &&
+            left.destDir == right.destDir &&
+            left.sources == right.sources &&
+            left.destinations == right.destinations &&
+            // 冲突策略 / 校验档位不同的请求不是一个请求：合并会让后者静默沿用前者的策略。
+            left.conflict == right.conflict &&
+            left.verify == right.verify
 
     // ------------------------------------------------------------------ 任务持久化钩子（v2.7.0）
     //

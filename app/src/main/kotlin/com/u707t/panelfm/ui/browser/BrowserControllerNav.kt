@@ -50,7 +50,7 @@ fun BrowserController.load(side: PaneSide) {
     // ⚠️ 不能把规则回写到 pane.sort：否则离开该目录后，规则会「泄漏」到所有无规则目录。
     val effSort = sortSpecFor(side)
     // MT 加载遮罩（0x7f0c0033 的 09020D/09020E）：连接 → 枚举 → 过滤 → 完成 分阶段上报百分比
-    updateLoad(side, generation, uri) { it.copy(loading = true, loadProgress = 0.05f, error = null) }
+    updateLoad(side, generation, uri) { it.copy(loading = true, loadProgress = 0.05f, error = null, errorNotice = null) }
     loadJobs[side] = container.scope.launch {
         try {
             val vfs = container.locator.find(uri) ?: throw VfsException.Unsupported("未连接：${uri.authority}（请先在主页添加/打开该存储）")
@@ -75,27 +75,53 @@ fun BrowserController.load(side: PaneSide) {
             throw e
         } catch (e: Exception) {
             Logx.w("Browser", "list failed ${uri}: ${e.message}", e)
+            val message = (e as? VfsException)?.userMessage ?: (e.message ?: "加载失败")
+            val failedKey = VfsUris.stripped(uri).toString()
+            // 连接身份也要比：`VfsUris.stripped` 会去掉 `?c=`，同主机两个账号的路径串完全相同
+            val failedConnId = pane.tab.connectionId
             updateLoad(side, generation, uri) {
-                it.copy(
-                    loading = false,
-                    loadProgress = null,
-                    error = (e as? VfsException)?.userMessage ?: (e.message ?: "加载失败"),
-                    items = emptyList(),
-                    unfilteredItems = emptyList(),
-                    loadedUri = null,
-                    selectionAnchor = null,
-                    tapAnchor = null,
-                    // 目录都没加载成功，定位请求不可能落成；留着会在下次加载时误选同名项
-                    revealUri = null,
-                    // 高亮同理：列表已经空了，留着就是一条指向空气的提示
-                    locatedUri = null,
-                    // 列表已经空了：选择集留着就是「已选 N 但一个都点不到」的假状态
-                    selection = emptySet(),
-                ).withSelectionPruned(emptyList())
+                // 🟡2：区分「同一目录的刷新失败」与「换了目录的加载失败」。
+                // 前者旧实现也清空 —— 一次网络抖动就把用户正在看的目录清成「空文件夹」，
+                // 选择集一起没（顶栏「已选 N」归零、批量动作全成空操作）。
+                if (keepsListingOnLoadFailure(it.loadedUri, failedKey, it.tab.connectionId, failedConnId)) {
+                    it.copy(
+                        loading = false,
+                        loadProgress = null,
+                        // 非破坏性提示：列表仍是上一次成功的内容，顶部给一条可「重试」的条
+                        errorNotice = message,
+                        error = null,
+                    )
+                } else {
+                    it.copy(
+                        loading = false,
+                        loadProgress = null,
+                        error = message,
+                        errorNotice = null,
+                        items = emptyList(),
+                        unfilteredItems = emptyList(),
+                        loadedUri = null,
+                        selectionAnchor = null,
+                        tapAnchor = null,
+                        // 目录都没加载成功，定位请求不可能落成；留着会在下次加载时误选同名项
+                        revealUri = null,
+                        // 高亮同理：列表已经空了，留着就是一条指向空气的提示
+                        locatedUri = null,
+                        // 列表已经空了：选择集留着就是「已选 N 但一个都点不到」的假状态
+                        selection = emptySet(),
+                    ).withSelectionPruned(emptyList())
+                }
             }
         }
     }
 }
+
+/** 关掉「同一目录刷新失败」那条非破坏性提示（用户点了「关闭」） */
+fun BrowserController.clearErrorNotice(side: PaneSide) =
+    updatePane(side) { if (it.errorNotice == null) it else it.copy(errorNotice = null) }
+
+/** 收掉还没落成的定位请求（早退路径用：否则就是个「幽灵定位」，见 [PaneState.revealUri]） */
+internal fun BrowserController.clearPendingReveal(side: PaneSide) =
+    updatePane(side) { if (it.revealUri == null) it else it.copy(revealUri = null) }
 
 /** 取消当前加载（MT 加载遮罩的「取消」，0x7f0c0033 09020F/090210） */
 fun BrowserController.cancelLoad(side: PaneSide) {
@@ -136,6 +162,10 @@ fun BrowserController.open(side: PaneSide, uri: VfsUri, connectionId: Long? = nu
     if (uri.scheme != "local" && uri.scheme != "archive" &&
         (identities > 1 || (identities == 1 && VfsUris.connectionId(uri) == null))
     ) {
+        // 🔵5：早退必须把「定位请求」一起收掉 —— [revealIn] 是**先写 revealUri 再 open**，
+        // 请求留在状态里，之后任何一次刷新命中同名目标就会莫名高亮滚动，并（见
+        // [PaneState.applyPendingReveal]）顺手清空用户当前的选择集。
+        clearPendingReveal(side)
         showStatus("路径包含无效的连接标识")
         return
     }

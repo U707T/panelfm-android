@@ -70,8 +70,16 @@ class ZipEditor(
         }
 
         // Validate the complete final namespace before opening any output or changing the host.
+        // 条目身份是 `(name, ordinal)`：同名重复条目在 ZIP 里是合法内容（见 ArchiveDuplicateEntryTest），
+        // 未变动的条目必须按原样保留、不参与查重 —— 旧实现连既有条目也 reserve，于是
+        // 「删掉一个文件」会被无关的重复条目挡成「压缩包内目标已存在」（第 6 批 🟡4）。
         val targets = linkedMapOf<String, Boolean>()
-        fun reserve(raw: String, directory: Boolean) {
+        /** 未变动的既有条目：只登记名字（重名照常放行），供改名结果 / 新增文件查重 */
+        fun keepExisting(raw: String, directory: Boolean) {
+            targets.putIfAbsent(safeEntryName(raw).trimEnd('/'), directory)
+        }
+        /** 只有新命名空间（additions + rename 结果）才查重 */
+        fun reserveNew(raw: String, directory: Boolean) {
             val name = safeEntryName(raw).trimEnd('/')
             if (targets.putIfAbsent(name, directory) != null) {
                 throw VfsException.IllegalArgument("压缩包内目标已存在：$name")
@@ -79,8 +87,17 @@ class ZipEditor(
         }
         withContext(Dispatchers.IO) {
             ZipFile.builder().setFile(archive.localFile).get().use { zip ->
-                zip.entries.asSequence().forEach { entry ->
-                    if (!matchesPrefix(entry.name, remove)) reserve(applyRename(entry.name, rename), entry.isDirectory)
+                // 两遍走完：先把既有名字全部登记，再让改名结果与之查重（与条目在包内的先后无关）
+                val entries = zip.entries.toList()
+                entries.forEach { entry ->
+                    if (!matchesPrefix(entry.name, remove) && applyRename(entry.name, rename) == entry.name) {
+                        keepExisting(entry.name, entry.isDirectory)
+                    }
+                }
+                entries.forEach { entry ->
+                    if (matchesPrefix(entry.name, remove)) return@forEach
+                    val renamed = applyRename(entry.name, rename)
+                    if (renamed != entry.name) reserveNew(renamed, entry.isDirectory)
                 }
             }
             val traversal = ArchiveTraversal()
@@ -88,7 +105,7 @@ class ZipEditor(
                 val vfs = locator.find(uri) ?: throw VfsException.Unsupported("源位置不可用")
                 val meta = vfs.stat(uri)
                 traversal.check(meta, depth)
-                reserve(name, meta.isDirectory)
+                reserveNew(name, meta.isDirectory)
                 if (meta.isDirectory) vfs.list(uri).forEach { inspectAddition("$name/${it.name}", it.uri, depth + 1) }
             }
             additions.forEach { (name, source) -> inspectAddition(name, source, 0) }
@@ -186,6 +203,9 @@ class ZipEditor(
                             onProgress?.onProgress(uploaded, tmp.length())
                         }
                     }
+                    // 上传循环每块都检查取消，但「读完最后一块 → commit」之间还剩一道窄缝：
+                    // 取消正好落在那里会变成「已报取消，原包却已被替换」（第 6 批 🔵5）。
+                    currentCoroutineContext().ensureActive()
                     writer.commit()
                 } catch (e: Exception) {
                     runCatching { writer.abort() }
@@ -214,11 +234,16 @@ class ZipEditor(
         }
     }
 
-    /** 包内是否有加密条目（有则整包重写会失败，必须提前拦下） */
+    /**
+     * 包内是否有加密条目（有则整包重写会失败，必须提前拦下）。
+     *
+     * 判据与读侧共用 [isAesEncrypted]：只看 bit0 会漏掉「只有 bit6 / method 99」的 AES 包，
+     * 预检放行后由 commons-compress 抛英文技术异常（第 6 批 🟡2 复核）。
+     */
     private fun hasEncryptedEntries(): Boolean = runCatching {
         org.apache.commons.compress.archivers.zip.ZipFile.builder()
             .setFile(archive.localFile).get().use { zf ->
-                zf.entries.asSequence().any { it.generalPurposeBit.usesEncryption() }
+                zf.entries.asSequence().any { it.generalPurposeBit.usesEncryption() || it.isAesEncrypted() }
             }
     }.getOrDefault(false)
 

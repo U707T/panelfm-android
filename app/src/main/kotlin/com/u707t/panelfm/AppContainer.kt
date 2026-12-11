@@ -240,8 +240,13 @@ class AppContainer(val app: Application) {
 
     private val archives = ConcurrentHashMap<String, ArchiveVfs>()
     private val archiveVersions = ConcurrentHashMap<String, CacheSourceVersion>()
-    /** Replaced mounts stay alive so background readers holding them are not interrupted. */
-    private val retiredArchives = ConcurrentHashMap.newKeySet<ArchiveVfs>()
+    /**
+     * 被替换掉的挂载**延迟回收**（第 6 批 🟡3）：旧实现是个无上限集合、且唯一清理点是进程退出，
+     * 每次「包内增删改名 / 口令重试 / 源版本变化」都泄漏一代句柄与 cache 副本。
+     * 现在：宽限期（给后台 reader 收尾）+ 有界（超过 [com.u707t.panelfm.core.vfs.archive.RetiredArchiveRecycler.DEFAULT_MAX_RETIRED]
+     * 代就关最旧的）。当前在用的实例只走 [archives]，永远不经过这里。
+     */
+    private val retiredArchives = com.u707t.panelfm.core.vfs.archive.RetiredArchiveRecycler<ArchiveVfs>()
 
     private data class OpeningArchive(
         val version: CacheSourceVersion,
@@ -691,6 +696,14 @@ class AppContainer(val app: Application) {
             forgetArchive(key)
             val vfs = openArchiveInner(host, onProgress, password)
             mine.result.complete(vfs)
+            // 宽限期到了再回收上一代（第 6 批 🟡3）：挂在 scope 上做定时清理，
+            // 用 NonCancellable 兜住 —— scope 被取消时若跳过这一步，句柄就再没人关。
+            if (retiredArchives.size > 0) {
+                scope.launch {
+                    kotlinx.coroutines.delay(com.u707t.panelfm.core.vfs.archive.RetiredArchiveRecycler.DEFAULT_GRACE_MILLIS)
+                    withContext(kotlinx.coroutines.NonCancellable) { retiredArchives.sweep() }
+                }
+            }
             return vfs
         } catch (t: Throwable) {
             mine.result.completeExceptionally(t)
@@ -772,7 +785,10 @@ class AppContainer(val app: Application) {
         val key = runCatching { com.u707t.panelfm.core.vfs.VfsUri.parse(host).toString() }.getOrDefault(host)
         archives.remove(key)?.let {
             archiveVersions.remove(key)
-            retiredArchives += it
+            // 只是「退役」，不能立刻 close：后台 reader 可能还在读（第 6 批 🟡3）
+            retiredArchives.retire(it)
+            // 退役时顺手做一次时间判定，避免宽限期已过的旧代一直挂着
+            retiredArchives.sweep()
         }
     }
 
@@ -791,10 +807,9 @@ class AppContainer(val app: Application) {
         runCatching { remote.stop() }
         disconnectAll()
         archives.values.toList().forEach { runCatching { it.close() } }
-        retiredArchives.toList().forEach { runCatching { it.close() } }
+        retiredArchives.closeAll()
         archives.clear()
         archiveVersions.clear()
-        retiredArchives.clear()
         Logx.i("AppContainer", "closed")
     }
 }

@@ -127,6 +127,7 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
               uri TEXT NOT NULL,
               connection_id INTEGER,
               scroll_index INTEGER NOT NULL DEFAULT 0,
+              is_active INTEGER NOT NULL DEFAULT 0,
               updated_at INTEGER NOT NULL DEFAULT 0,
               PRIMARY KEY(pane, tab_index)
             )
@@ -239,15 +240,29 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
             }
             if (!present) db.execSQL("ALTER TABLE task_record ADD COLUMN destinations TEXT NOT NULL DEFAULT '{}'")
         }
+        if (oldVersion < 8) {
+            // 标签页活动下标（审计 🔵6）：`tab_session` 补 is_active。
+            // 加法式迁移（带 DEFAULT，老行 = 0 = 「未记录」）—— 不丢已有标签页数据；
+            // 老库升级后半途失败也只是这一列缺失，DAO 侧按「未记录」回落，不影响恢复。
+            // 注意：ALTER TABLE 不支持 IF NOT EXISTS，重复列用 runCatching 吞掉（与 v5 同口径）。
+            runCatching {
+                db.execSQL("ALTER TABLE tab_session ADD COLUMN is_active INTEGER NOT NULL DEFAULT 0")
+            }
+        }
     }
 
     companion object {
         /**
+         * v8（v2.9.0 修复批）：`tab_session` 补 `is_active` —— 冷启动要停在哪个标签
+         * 与标签组同事务落库（审计 🔵6，过去只写 DataStore，onStop 同步路径漏写）。
          * v7（v2.8.6）：`task_record` 补 `destinations`，重跑保留子目录与冲突改名。
          * v6（v2.8.0）：`task_record` 再补 `verified_count` / `failed_verify`（Wave B · A1）。
          * v5（v2.7.0）：`task_record` 补列 —— 任务持久化 + 冷启动恢复。
          * 老库走 [onUpgrade] 的加法式迁移，新装库直接建全量列。
+         *
+         * ⚠️ 迁移语句（写进升级说明/审计报告时要一致）：
+         * `ALTER TABLE tab_session ADD COLUMN is_active INTEGER NOT NULL DEFAULT 0`
          */
-        const val DB_VERSION = 7
+        const val DB_VERSION = 8
     }
 }

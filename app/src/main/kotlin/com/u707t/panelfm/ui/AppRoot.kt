@@ -146,6 +146,16 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
         }
     }
 
+    // 写设置失败的统一出口（审计 🟡2 / P2-2）：`PrefsStore.writeFailures` 没有 replay，
+    // 只在设置页收集会漏掉主题快捷按钮 / 文件夹排序 / 编辑器开关这些入口 —— 磁盘满时它们
+    // 仍然静默弹回。挂在 AppRoot（所有页面都在它下面）保证「无论从哪儿写失败都看得见」，
+    // 设置页的「设置未保存」弹窗仍然保留（那里还要说明怎么处理）。
+    LaunchedEffect(Unit) {
+        container.prefs.writeFailures.collect {
+            container.browser.showStatus("设置未保存：存储不可写")
+        }
+    }
+
     /**
      * 「定位此文件」：打开所在目录并高亮它（只是指路，**不进多选**）。
      *

@@ -25,7 +25,7 @@ internal const val LOADING_NOTICE_CHARS = 500_000
  * 超过整篇操作上限时的提示；未超限返回 null。
  *
  * 文案带上动作名与实际字符数，用户能判断是自己文件太大还是功能不支持；
- * 同时给出可行动的替代方案（查找替换分片处理）。
+ * 出路只有一个：把文档变小（解压 / 拆分）。**不再提「改用查找替换」** —— 见 [tooLargeText]。
  *
  * [inArchive]：压缩包内（`archive://`）的文档另有更保守的上限，文案要说明原因与出路。
  */
@@ -86,16 +86,31 @@ internal fun editorReadLimitBytes(plainLimit: Long, inArchive: Boolean): Long =
  * 超过体积上限时的提示（纯函数）：动作名 + 实际字符数 + 上限 + 可行动替代方案。
  *
  * 压缩包内额外说明原因（解压副本占内存）并建议先解压 —— 这是用户反馈里唯一直观的出路。
+ *
+ * **不再把「改用查找替换」当出路**：「全部替换」本身也是主线程整篇替换 + 撤销栈重建，
+ * 同口径限流之后，它同样会拒绝超大文档；让用户照做等于再撞一次同类 ANR。
+ * 出路只能是「把文档变小」（解压 / 拆分 / 另存副本）。
  */
 internal fun tooLargeText(label: String, chars: Int, limit: Int, inArchive: Boolean): String {
     val subject = if (inArchive) "压缩包内的文档" else "文档"
     val advice = if (inArchive) {
-        "压缩包内编辑还要同时保留解压副本，建议先把文件解压到本地再编辑，或改用查找替换分片处理"
+        "压缩包内编辑还要同时保留解压副本，建议先把文件解压到本地再编辑，或拆分成更小的文件后分片处理"
     } else {
-        "可改用查找替换分片处理"
+        "建议先拆分成更小的文件（或另存为更小的副本）后再处理"
     }
     return "${subject}有 $chars 字符，超过「$label」的处理上限（$limit）；$advice"
 }
+
+/**
+ * 「全部替换」的体积门禁（纯函数）：null = 可以执行；否则是可直接展示的拒绝提示。
+ *
+ * 为什么需要它：`ed.searcher.replaceAll()` 与格式化 / 行操作是同一类工作 —— 主线程整篇
+ * 替换 + 撤销栈重建（见文件头的 ANR 说明），却一直零检查。几 MB 的 JSON 一样能把主线程
+ * 占满数秒；而在超限提示里让用户「改用查找替换」，正好把人送进这条路。
+ * 所以这里沿用 [wholeTextOpRefusal] 的同一口径（压缩包内取更保守的上限）。
+ */
+internal fun replaceAllRefusal(chars: Int, inArchive: Boolean = false): String? =
+    wholeTextOpRefusal(chars, "全部替换", inArchive)
 
 /**
  * 压缩包内文本「打开」超限的提示；大小未知（-1，远端 / 单文件压缩流常见）或未超限返回 null。
@@ -148,7 +163,7 @@ internal fun failureReason(throwable: Throwable, chars: Int, inArchive: Boolean)
         } else {
             ""
         }
-        return "内存不足（文档 $chars 字符，整篇操作会同时保留多份文本副本）$where；可改用查找替换分片处理"
+        return "内存不足（文档 $chars 字符，整篇操作会同时保留多份文本副本）$where；建议先拆分成更小的文件后分片处理"
     }
     return throwable.message?.takeIf { it.isNotBlank() } ?: "未知错误（${throwable.javaClass.simpleName}）"
 }
@@ -221,4 +236,108 @@ internal fun <T> runEditorSafe(block: () -> T): Result<T> = try {
     throw e
 } catch (t: Throwable) {
     Result.failure(t)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 保存前 .bak 备份的轮换口径（纯常量 + 纯函数）
+// ---------------------------------------------------------------------------------------------
+
+/*
+ * 背景（审计 🟡）：旧实现每次保存都用 `AppContainer.uniqueChild` 取 `name.bak` / `name.bak (1)`
+ * / …，每保存一次就在源目录多一份**完整副本**，无上限、无清理，而且立刻出现在双窗格列表里
+ * （保存后 `refreshAll`）。编辑一个几 MB 的文件几十次，目录里就堆出几十份同体积副本。
+ *
+ * 现在固定复用 `<name>.bak` / `<name>.bak.2` / `<name>.bak.3` 三代：保存时先把老备份依次后移
+ * 一代、写成功后再清理超出的与 legacy 遗留。名字不带空格括号 —— 列表里看得懂，也不会被当成
+ * 「用户文件」。
+ *
+ * 顺序约束（复核阻塞 2）：**旧备份只能在新备份落盘之后删**。先删后写的话，升级后第一次保存
+ * 只要复制失败（配额 / 权限 / 断连 / 服务端 412），就是「唯一的旧备份被删 + 新备份没生成 +
+ * 源文件已被覆盖」，用户不可恢复。
+ *
+ * 判定放在这里（而不是 `EditorFileIo.kt`）的原因：`EditorFileIo` 依赖 `AppContainer`，
+ * 进不了纯 JVM 回归（`run-text-zoom-tests.ps1` 只编译本文件），轮换算错就等于删错文件。
+ */
+
+/** 备份保留份数（含本次新写的那一份）。 */
+internal const val BACKUP_KEEP_COUNT = 3
+
+/**
+ * 第 [slot] 代备份名（1 = 最新）：`a.txt.bak`、`a.txt.bak.2`、`a.txt.bak.3`…
+ *
+ * 刻意不用空格 / 括号：旧版的 `a.txt.bak (1)` 在列表里既像用户自己的文件，也没法排序清理。
+ */
+internal fun backupNameAt(name: String, slot: Int): String =
+    if (slot <= 1) "$name.bak" else "$name.bak.$slot"
+
+/** 一次保存前的备份轮换计划（纯数据，由 `EditorFileIo.backupBeforeSave` 执行）。 */
+internal data class BackupRotation(
+    /**
+     * 改名前必须腾空的目标位（rename 不覆盖已存在目标）。
+     *
+     * 只有「要挪到最老一代」且那一代确实占着时非空；删的是本轮轮换本来就要淘汰的那一份。
+     */
+    val removeBeforeShift: List<String>,
+    /**
+     * **新备份写成功之后**才删的旧备份：超出保留份数的 `.bak.N` 与旧版 `uniqueChild` 留下的
+     * `name.bak (n)`。
+     *
+     * 顺序很重要（复核阻塞 2）：旧实现先删后写，升级后第一次保存只要复制失败（配额 / 权限 /
+     * 断连 / 服务端 412），就会「唯一的旧备份被删 + 新备份没生成 + 源文件已被覆盖」—— 不可恢复。
+     */
+    val removeAfterWrite: List<String>,
+    /** 保存前要做的改命，从旧到新**倒序**执行（先腾最老的一代，避免互相覆盖） */
+    val shifts: List<Pair<String, String>>,
+    /** 这次备份写入的名字（永远是最新一代 = [backupNameAt] 的 slot 1） */
+    val target: String,
+)
+
+/**
+ * 计算保存前的备份轮换（纯函数）。
+ *
+ * - `removeBeforeShift`：只为腾出改命目标位而删（本轮轮换本就要淘汰的最老一代）；
+ * - `shifts`：从 `BACKUP_KEEP_COUNT - 1` 起往下一代一代挪，保证落盘后总数不超过保留份数；
+ * - `target`：本次写入的 `<name>.bak`；
+ * - `removeAfterWrite`：溢出代与 legacy 备份，**写入成功之后**才删 —— 写失败时历史备份必须还在。
+ *
+ * 协议不支持 rename 时调用方只做「写 target」+ `removeAfterWrite`（退化为只留最新一份），
+ * 因此这里的计划本身与协议能力无关。
+ */
+internal fun backupRotationPlan(name: String, existing: List<String>): BackupRotation {
+    val pool = existing.toSet()
+    val stale = LinkedHashSet<String>()
+    // 序号备份：name.bak.<slot>，超出保留份数的都是上一轮的遗留
+    for (candidate in pool) {
+        val prefix = "$name.bak."
+        if (candidate.startsWith(prefix)) {
+            val slot = candidate.removePrefix(prefix).toIntOrNull()
+            if (slot != null && slot > BACKUP_KEEP_COUNT) stale += candidate
+        }
+    }
+    // 旧版 uniqueChild 留下的 name.bak (1) / name.bak (2)…
+    val legacy = Regex("^" + Regex.escape("$name.bak") + " \\(\\d+\\)$")
+    pool.filterTo(stale) { legacy.matches(it) }
+
+    val beforeShift = LinkedHashSet<String>()
+    val shifts = ArrayList<Pair<String, String>>()
+    for (slot in BACKUP_KEEP_COUNT - 1 downTo 1) {
+        val from = backupNameAt(name, slot)
+        if (from in pool) {
+            val to = backupNameAt(name, slot + 1)
+            // 只有「移到最老一代」时目标位可能还占着一份旧备份（部分协议 rename 不覆盖），
+            // 其余目标位会被本次改命腾空，不必删 —— 否则等于多删一份还能留的备份。
+            if (slot == BACKUP_KEEP_COUNT - 1 && to in pool) beforeShift += to
+            shifts += from to to
+        }
+    }
+    // 第 1 代（最新）的位置也会被本次写入覆盖；它在 pool 里时不用删，覆盖写就行。
+    val target = backupNameAt(name, 1)
+    stale.remove(target)
+    beforeShift.remove(target)
+    return BackupRotation(
+        removeBeforeShift = beforeShift.toList(),
+        removeAfterWrite = stale.toList(),
+        shifts = shifts,
+        target = target,
+    )
 }

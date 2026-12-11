@@ -3,6 +3,40 @@ package com.u707t.panelfm.core.apk
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 
+// ================================================================================================
+// 畸形输入的统一出口
+//
+// AXML 是「别人给的字节」：偏移与计数全是 u32，用 Int 直接算会回绕，用下标直接读会抛裸的
+// ArrayIndexOutOfBoundsException，按 count 直接建列表会 OOM（后者的 message 还是 null，
+// 对话框只能显示「转换失败：null」）。解析失败一律抛
+// IllegalArgumentException("清单结构异常：…")，把「哪一块、偏移多少」带出去。
+// ================================================================================================
+
+private fun badAxml(detail: String): Nothing =
+    throw IllegalArgumentException("清单结构异常：$detail")
+
+/** 读 [o, o+len) 之前先确认落在 `[0, size)` 内（用 Long：`4 * count` 与 `stringsStart + rel` 都可能溢出 Int） */
+private fun needRange(b: ByteArray, o: Long, len: Long, what: String) {
+    if (o < 0L || len < 0L || o + len > b.size.toLong()) {
+        badAxml("$what 越界：偏移 $o 长度 $len 块大小 ${b.size}")
+    }
+}
+
+private fun readU8(b: ByteArray, o: Long, what: String): Int {
+    needRange(b, o, 1, what)
+    return u8(b, o.toInt())
+}
+
+private fun readU16(b: ByteArray, o: Long, what: String): Int {
+    needRange(b, o, 2, what)
+    return u16(b, o.toInt())
+}
+
+private fun readU32u(b: ByteArray, o: Long, what: String): Long {
+    needRange(b, o, 4, what)
+    return u32u(b, o.toInt())
+}
+
 /**
  * AXML（Android 二进制 XML）的最小实现 —— 只为「APKS / XAPK 转 APK」服务，**不是**通用 AXML 编辑器：
  *
@@ -45,22 +79,24 @@ internal class AxmlFile private constructor(
         private const val NO_INDEX = -1
 
         fun parse(bytes: ByteArray): AxmlFile {
-            require(bytes.size >= 8) { "AXML 长度不足" }
-            require(u16(bytes, 0) == TYPE_XML) { "不是 AXML（chunk type=0x${u16(bytes, 0).toString(16)}）" }
+            needRange(bytes, 0, 8, "XML 头")
+            val xmlType = u16(bytes, 0)
+            if (xmlType != TYPE_XML) badAxml("不是 AXML（chunk type=0x${xmlType.toString(16)}）")
             val headerSize = u16(bytes, 2).coerceAtLeast(8)
-            val declared = u32(bytes, 4)
-            val end = if (declared in 8..bytes.size) declared else bytes.size
+            val declared = u32u(bytes, 4)
+            val end = if (declared in 8L..bytes.size.toLong()) declared else bytes.size.toLong()
 
-            var off = headerSize
+            var off = headerSize.toLong()
             var pool: ByteArray? = null
             var resMap: ByteArray? = null
             val nodeChunks = ArrayList<ByteArray>()
             while (off + 8 <= end) {
-                val type = u16(bytes, off)
-                val size = u32(bytes, off + 4)
-                require(size >= 8 && off + size <= end) { "AXML 块越界：off=$off size=$size end=$end" }
-                val chunk = bytes.copyOfRange(off, off + size)
-                when (type) {
+                val chunkType = readU16(bytes, off, "块头 type")
+                val size = readU32u(bytes, off + 4, "块头 size")
+                if (size < 8) badAxml("块大小异常：off=$off size=$size")
+                if (off + size > end) badAxml("AXML 块越界：off=$off size=$size end=$end")
+                val chunk = bytes.copyOfRange(off.toInt(), (off + size).toInt())
+                when (chunkType) {
                     TYPE_STRING_POOL -> if (pool == null) pool = chunk
                     TYPE_RESOURCE_MAP -> resMap = chunk
                     // 其余（命名空间 / 开始 / 结束 / CDATA）原样保留
@@ -68,67 +104,92 @@ internal class AxmlFile private constructor(
                 }
                 off += size
             }
-            val poolBytes = pool ?: error("AXML 缺少字符串池")
+            val poolBytes = pool ?: badAxml("缺少字符串池（0x0001）块")
             return decode(poolBytes, resMap, nodeChunks)
         }
 
         private fun decode(pool: ByteArray, resMap: ByteArray?, nodes: List<ByteArray>): AxmlFile {
+            needRange(pool, 0, 28, "字符串池头")
             val headerSize = u16(pool, 2)
-            val count = u32(pool, 8)
+            val count = u32u(pool, 8)
             val styleCount = u32(pool, 12)
             val flags = u32(pool, 16)
-            val stringsStart = u32(pool, 20)
+            val stringsStart = u32u(pool, 20)
             val utf8 = (flags and 0x100) != 0
-            require(count >= 0 && headerSize + 4 * count <= pool.size) { "AXML 字符串池头异常" }
-            val strings = ArrayList<String>(count)
-            for (i in 0 until count) {
-                val rel = u32(pool, headerSize + 4 * i)
-                strings += readString(pool, stringsStart + rel, utf8)
+            if (headerSize < 8) badAxml("字符串池头大小异常：headerSize=$headerSize")
+            // count 是 u32，索引区长度必须用 Long 算：count = 0x4000_0002 时 `4 * count` 在 Int 里
+            // 会回绕成 8，旧检查通过后 ArrayList(count) 就按 10 亿容量分配 → OutOfMemoryError
+            val indexEnd = headerSize.toLong() + 4L * count
+            if (indexEnd > pool.size.toLong()) {
+                badAxml("字符串池索引越界：count=$count headerSize=$headerSize 块大小 ${pool.size}")
+            }
+            if (count > 0 && stringsStart > pool.size.toLong()) {
+                badAxml("字符串池数据区偏移异常：stringsStart=$stringsStart 块大小 ${pool.size}")
+            }
+            val strings = ArrayList<String>(count.toInt())
+            for (i in 0 until count.toInt()) {
+                val rel = readU32u(pool, headerSize + 4L * i, "字符串 $i 的池内偏移")
+                strings += readString(pool, stringsStart + rel, utf8, i)
             }
             return AxmlFile(strings.toMutableList(), utf8, pool, false, resMap, nodes, styleCount)
         }
 
-        private fun readString(b: ByteArray, offset: Int, utf8: Boolean): String {
+        private fun readString(b: ByteArray, offset: Long, utf8: Boolean, index: Int): String {
             var p = offset
             if (utf8) {
-                var u16Len = u8(b, p)
+                var u16Len = readU8(b, p, "字符串 $index 长度")
                 p += 1
                 if (u16Len and 0x80 != 0) {
-                    u16Len = ((u16Len and 0x7F) shl 8) or u8(b, p)
+                    u16Len = ((u16Len and 0x7F) shl 8) or readU8(b, p, "字符串 $index 长度")
                     p += 1
                 }
-                var u8Len = u8(b, p)
+                var u8Len = readU8(b, p, "字符串 $index 字节长度")
                 p += 1
                 if (u8Len and 0x80 != 0) {
-                    u8Len = ((u8Len and 0x7F) shl 8) or u8(b, p)
+                    u8Len = ((u8Len and 0x7F) shl 8) or readU8(b, p, "字符串 $index 字节长度")
                     p += 1
                 }
-                require(p + u8Len <= b.size) { "AXML 字符串越界" }
-                return String(b, p, u8Len, StandardCharsets.UTF_8)
+                needRange(b, p, u8Len.toLong(), "字符串 $index 内容")
+                return String(b, p.toInt(), u8Len, StandardCharsets.UTF_8)
             }
-            var len = u16(b, p)
+            var len = readU16(b, p, "字符串 $index 长度")
             p += 2
             if (len and 0x8000 != 0) {
-                len = ((len and 0x7FFF) shl 16) or u16(b, p)
+                len = ((len and 0x7FFF) shl 16) or readU16(b, p, "字符串 $index 长度")
                 p += 2
             }
-            require(p + 2 * len <= b.size) { "AXML 字符串越界" }
-            return String(b, p, 2 * len, StandardCharsets.UTF_16LE)
+            // 2 * len 也可能是天文数字（u16 的高位写法允许 0x7FFF_FFFF 个字符）
+            val bytes = 2L * len
+            needRange(b, p, bytes, "字符串 $index 内容")
+            return String(b, p.toInt(), bytes.toInt(), StandardCharsets.UTF_16LE)
         }
     }
 
     /** 文档顺序的全部开始元素（结束元素、命名空间不返回） */
     fun elements(): List<AxmlElement> = nodes.mapNotNull { chunk ->
         if (u16(chunk, 0) != TYPE_START_ELEMENT) return@mapNotNull null
+        // ResXMLTree_attrExt 紧跟在 ResXMLTree_node 之后（16 = 块头 8 + lineNumber 4 + comment 4），
+        // 属性区从 16 + attributeStart 起、共 attributeCount * attributeSize 字节 —— 全部要落在块内，
+        // 否则 u8(chunk, base + 15) 之类会抛裸的 ArrayIndexOutOfBoundsException
+        needRange(chunk, 0, 36, "开始元素头")
         val attrStart = u16(chunk, 24)
         val attrSize = u16(chunk, 26).coerceAtLeast(20)
         val attrCount = u16(chunk, 28)
-        AxmlElement(this, chunk, 16 + attrStart, attrSize, attrCount)
+        val attrBase = 16L + attrStart
+        val attrEnd = attrBase + attrCount.toLong() * attrSize
+        if (attrBase > chunk.size.toLong() || attrEnd > chunk.size.toLong()) {
+            badAxml(
+                "开始元素属性区越界：attributeStart=$attrStart attributeSize=$attrSize " +
+                    "count=$attrCount 块大小 ${chunk.size}",
+            )
+        }
+        AxmlElement(this, chunk, attrBase.toInt(), attrSize, attrCount)
     }
 
     /** 文档顺序的全部结束元素名（只给测试与自检用：改名后开始/结束标签必须一致） */
     internal fun endElementNames(): List<String> = nodes.mapNotNull { chunk ->
         if (u16(chunk, 0) != TYPE_END_ELEMENT) return@mapNotNull null
+        needRange(chunk, 20, 4, "结束元素名")
         stringAt(u32(chunk, 20))
     }
 
@@ -149,6 +210,7 @@ internal class AxmlFile private constructor(
         for (chunk in nodes) {
             val type = u16(chunk, 0)
             if (type != TYPE_START_ELEMENT && type != TYPE_END_ELEMENT) continue
+            needRange(chunk, 20, 4, "元素名下标")
             if (u32(chunk, 20) == fromIndex) {
                 putU32(chunk, 20, toIndex)
                 changed++
@@ -270,7 +332,15 @@ internal class AxmlFile private constructor(
 
         fun attributes(): List<AxmlAttribute> = (0 until attributeCount).map { attribute(it) }
 
-        fun attribute(i: Int): AxmlAttribute = AxmlAttribute(file, chunk, attrBase + i * attrSize)
+        fun attribute(i: Int): AxmlAttribute {
+            if (i < 0 || i >= attributeCount) {
+                badAxml("元素属性下标越界：$i（count=$attributeCount）")
+            }
+            // 每个属性 20 字节（ResXMLTree_attribute：ns/name 各 4 + Res_value 8 + 尾部 4）
+            val base = attrBase.toLong() + i.toLong() * attrSize
+            needRange(chunk, base, 20, "元素属性 $i")
+            return AxmlAttribute(file, chunk, base.toInt())
+        }
 
         /** 按属性名找（忽略命名空间：清单里同名属性不会跨命名空间重复出现） */
         fun attr(name: String): AxmlAttribute? = attributes().firstOrNull { it.name == name }

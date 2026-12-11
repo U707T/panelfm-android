@@ -137,6 +137,53 @@ class LocalVfsSafetyTest {
     }
 
     @Test
+    fun `serverSideCopy 目录分支不跟随符号链接`() = runBlocking {
+        // v2.8.10（审计 🟡3）：目录分支旧实现用 Files.walk + Files.isDirectory / Files.copy，
+        // 两者默认跟随链接 —— 指向目录的链接在目标处变成**空目录且复制报告成功**，
+        // 指向文件的链接被整份复制（体积翻倍，还可能把链接指向的私有文件搬进目标）。
+        val base = tempDir()
+        val src = File(base, "tree").apply { mkdirs() }
+        File(src, "a.txt").writeText("a")
+        val innerDir = File(base, "inner").apply { mkdirs() }
+        File(innerDir, "private.txt").writeText("secret")
+        val innerFile = File(base, "inner-file.txt").apply { writeText("payload") }
+        Files.createSymbolicLink(File(src, "dir-link").toPath(), innerDir.toPath())
+        Files.createSymbolicLink(File(src, "file-link").toPath(), innerFile.toPath())
+        val dst = File(base, "tree-copy")
+
+        assertTrue(
+            "服务端复制目录应成功",
+            vfs().serverSideCopy(uri(src.absolutePath), uri(dst.absolutePath)),
+        )
+
+        assertEquals("普通文件照常复制", "a", File(dst, "a.txt").readText())
+        val dirLink = File(dst, "dir-link")
+        assertTrue(
+            "指向目录的链接必须仍是链接（旧实现会变成空目录还报成功）",
+            Files.isSymbolicLink(dirLink.toPath()),
+        )
+        assertTrue(
+            "不能是实体目录：旧实现把链接解引用成了空目录",
+            !Files.isDirectory(dirLink.toPath(), LinkOption.NOFOLLOW_LINKS),
+        )
+        assertEquals(
+            "目录链接的目标要保持原样（不再是原来的绝对路径 = 被解引用过）",
+            innerDir.toPath(),
+            Files.readSymbolicLink(dirLink.toPath()),
+        )
+        val fileLink = File(dst, "file-link")
+        assertTrue(
+            "指向文件的链接必须仍是链接（旧实现会整份复制一份内容）",
+            Files.isSymbolicLink(fileLink.toPath()),
+        )
+        assertEquals(
+            "链接目标要保持原样，不能被改写成复制出来的普通文件",
+            innerFile.toPath(),
+            Files.readSymbolicLink(fileLink.toPath()),
+        )
+    }
+
+    @Test
     fun `canonical identity unifies app incoming root aliases and symlinks`() {
         val filesDir = Files.createTempDirectory("identity-files").toFile()
         val cacheDir = Files.createTempDirectory("identity-cache").toFile()

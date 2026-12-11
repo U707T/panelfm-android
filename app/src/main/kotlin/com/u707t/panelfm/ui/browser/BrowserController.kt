@@ -167,28 +167,26 @@ class BrowserController(internal val container: AppContainer) {
             }
             val leftTab = restoredTab(if (settings.startAtHome) settings.homePath else lastLeft)
             val rightTab = if (settings.startAtHome) leftTab else restoredTab(lastRight)
-            // 标签页持久化（v2.7.0）：库里有多标签就整组恢复；没有 / 不可达时回落单标签。
-            // 顺序上先试多标签：它比「只恢复当前路径」信息更全，且失败时回落是无损的。
-            val leftTabs = if (settings.startAtHome) null else restoreTabs(PaneSide.LEFT)
-            val rightTabs = if (settings.startAtHome) null else restoreTabs(PaneSide.RIGHT)
             // 活动标签下标单独存（DataStore）：标签列表在 tab_session 表，两边分开存是为了
-            // 「只切了个标签」不必重写整组行。
+            // 「只切了个标签」不必重写整组行。它同时是「老库（`is_active` 全 0）」的回退来源，
+            // 所以必须**先读**，再交给 restoreTabsDetailed 一起决定停在哪个标签上。
             val (savedActiveLeft, savedActiveRight) = if (settings.startAtHome) 0 to 0
             else container.prefs.activeTabs()
+            // 标签页持久化（v2.7.0）：库里有多标签就整组恢复；没有 / 不可达时回落单标签。
+            // 顺序上先试多标签：它比「只恢复当前路径」信息更全，且失败时回落是无损的。
+            // 活动下标由它算好（库里 `is_active` 优先、老库回落 DataStore、并映射到紧凑列表，
+            // 见 `resolveActiveIndex`）——启动段不再二次换算，也就不需要在恢复后回写 DataStore 镜像
+            // （那种读改写与 `persistPaths()` 的写入并发时可能丢另一侧的值）。
+            val leftRestored = if (settings.startAtHome) null else restoreTabsDetailed(PaneSide.LEFT, savedActiveLeft)
+            val rightRestored = if (settings.startAtHome) null else restoreTabsDetailed(PaneSide.RIGHT, savedActiveRight)
             update { state ->
-                val left = if (leftTabs != null && !state.left.hasNavigated) {
-                    state.left.copy(
-                        tabs = leftTabs,
-                        activeTab = savedActiveLeft.coerceIn(0, leftTabs.lastIndex),
-                    )
+                val left = if (leftRestored != null && !state.left.hasNavigated) {
+                    state.left.copy(tabs = leftRestored.tabs, activeTab = leftRestored.activeIndex)
                 } else {
                     state.left.restoreStartupTab(leftTab)
                 }
-                val right = if (rightTabs != null && !state.right.hasNavigated) {
-                    state.right.copy(
-                        tabs = rightTabs,
-                        activeTab = savedActiveRight.coerceIn(0, rightTabs.lastIndex),
-                    )
+                val right = if (rightRestored != null && !state.right.hasNavigated) {
+                    state.right.copy(tabs = rightRestored.tabs, activeTab = rightRestored.activeIndex)
                 } else {
                     state.right.restoreStartupTab(rightTab)
                 }
@@ -196,8 +194,8 @@ class BrowserController(internal val container: AppContainer) {
             }
             startupFallbacks = (lastLeft.takeIf { leftTab == null } to lastRight.takeIf { rightTab == null })
             // 恢复出来的活动标签也要真的加载（否则窗格停在「空列表」上）
-            if (!pane(PaneSide.LEFT).hasNavigated && (leftTabs != null || leftTab != null)) load(PaneSide.LEFT)
-            if (!pane(PaneSide.RIGHT).hasNavigated && (rightTabs != null || rightTab != null)) load(PaneSide.RIGHT)
+            if (!pane(PaneSide.LEFT).hasNavigated && (leftRestored != null || leftTab != null)) load(PaneSide.LEFT)
+            if (!pane(PaneSide.RIGHT).hasNavigated && (rightRestored != null || rightTab != null)) load(PaneSide.RIGHT)
             schedulePersistPaths()
         }
     }

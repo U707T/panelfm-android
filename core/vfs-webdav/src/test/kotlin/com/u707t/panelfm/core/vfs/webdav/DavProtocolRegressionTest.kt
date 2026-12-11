@@ -56,6 +56,45 @@ class DavProtocolRegressionTest {
         }
     }
 
+    @Test fun writeSurfacesRealUploadFailureInsteadOfPipeClosed() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"probe-v1\"")) // 临时名探测 PUT
+            server.enqueue(MockResponse().setResponseCode(204))                                    // 探测件清理 DELETE
+            // 真正上传的 PUT：服务器在请求体中途断开 → PUT 协程带着真实 IOException 失败，
+            // OkHttp 随即关掉请求体管道，write() 下一次才会看到「Pipe closed」。
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_DURING_REQUEST_BODY))
+            val vfs = WebDavVfs(config(server.port), environment())
+            val writer = vfs.openWrite(
+                VfsUri.of("dav", "127.0.0.1:${server.port}", "/dir/up.bin"),
+                size = 8L * 1024 * 1024,
+            )
+            try {
+                val chunk = ByteArray(256 * 1024)
+                var failure: Throwable? = null
+                for (i in 0 until 128) {
+                    val error = runCatching { writer.write(chunk, 0, chunk.size) }.exceptionOrNull()
+                    if (error != null) { failure = error; break }
+                }
+                assertNotNull("PUT 断链后 write 必须失败，而不是一直写进黑洞", failure)
+                assertTrue("失败应是 VfsException：${failure?.javaClass?.name}", failure is com.u707t.panelfm.core.vfs.VfsException)
+                // 回归点：真实原因（断网 / 连接被重置）不能被「Pipe closed」覆盖掉
+                assertFalse(
+                    "错误文案不能只说 Pipe closed：${failure?.message}",
+                    failure?.message.orEmpty().contains("Pipe closed"),
+                )
+                assertNotNull("必须保留真实原因（cause）", failure?.cause)
+                assertFalse(
+                    "cause 也不能是管道错误：${failure?.cause?.message}",
+                    failure?.cause?.message.orEmpty().contains("Pipe closed"),
+                )
+            } finally {
+                runCatching { writer.abort() }
+                vfs.close()
+            }
+        }
+    }
+
     @Test fun probePreconditionFailuresRetryWithoutDeletingCollidingResource() = runBlocking {
         MockWebServer().use { server ->
             server.start()

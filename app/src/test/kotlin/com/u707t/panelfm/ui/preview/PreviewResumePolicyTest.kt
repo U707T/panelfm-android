@@ -101,4 +101,54 @@ class PreviewResumePolicyTest {
         assertFalse(resumeBlockedForScheme("sftp"))
         assertFalse(resumeBlockedForScheme("smb"))
     }
+
+    @Test fun `load lease is released by readiness and only capped by the backstop`() {
+        // 旧实现固定 5 秒：远程 / 压缩包 / 大文本装载超过 5 秒就没有保护了
+        assertTrue(PREVIEW_LOAD_LEASE_MILLIS >= 30_000L)
+        // 未就绪：守满保底上限（不是无限守，否则一次真卡死会永久挡住自动恢复）
+        assertEquals(PREVIEW_LOAD_LEASE_MILLIS, previewLeaseHoldMs(contentReady = false))
+        // 就绪后仍要留一段最短保护：就绪只代表元数据 / 解析完，PDF / 图片 / EPUB 的首帧解码
+        // 渲染排在后面几帧，被 native OOM 杀掉时没有崩溃日志，只能靠租约识别。
+        // 旧版至少无条件守 5 秒，所以「就绪即撤（0）」比旧版更弱，属回归（复核阻塞 1）。
+        assertEquals(PREVIEW_LOAD_LEASE_MIN_HOLD_MILLIS, previewLeaseHoldMs(contentReady = true))
+        assertTrue(PREVIEW_LOAD_LEASE_MIN_HOLD_MILLIS >= 1_000L)
+        assertTrue(PREVIEW_LOAD_LEASE_MIN_HOLD_MILLIS < PREVIEW_LOAD_LEASE_MILLIS)
+    }
+
+    // ------------------------------------------------------------------ PDF 单页预算
+
+    @Test fun `pdf page stays inside the pixel budget while zoom still adds pixels`() {
+        // 预算内原样保留（放大档要更清晰）
+        assertEquals(720 to 960, pdfPageSizeWithinBudget(720, 960))
+        // 超预算按面积等比缩小：8M 像素（4000×2000）压进 3M 预算
+        val (w, h) = pdfPageSizeWithinBudget(4000, 2000)
+        assertTrue(w.toLong() * h.toLong() <= PDF_PAGE_PIXEL_BUDGET)
+        assertEquals(2449, w)
+        assertEquals(1224, h)
+        // 退化输入不会返回 0（0 宽高会让 createBitmap 直接抛异常）
+        assertEquals(1 to 1, pdfPageSizeWithinBudget(0, 0))
+    }
+
+    @Test fun `pdf render failure records page zoom desired and actual pixels`() {
+        // 之前 OOM 直接从 LaunchedEffect 冒到进程级，CrashLog 里没有页号 / 缩放 / 像素数
+        val oom = pdfRenderFailureExtra(
+            pageIndex = 2,
+            pageCount = 9,
+            zoom = 3f,
+            desiredWidth = 4000,
+            desiredHeight = 2000,
+            width = 2449,
+            height = 1224,
+            error = OutOfMemoryError("Failed to allocate a 9000000 byte allocation"),
+        )
+        assertTrue(oom.contains("page=3/9"))
+        assertTrue(oom.contains("zoom=3.0"))
+        // 预算前 / 预算后都要记：只看实际像素看不出预算有没有生效
+        assertTrue(oom.contains("desired=4000x2000=8000000"))
+        assertTrue(oom.contains("px=2449x1224(2997576)"))
+        assertTrue(oom.contains("oom=true"))
+        val other = pdfRenderFailureExtra(0, 1, 1f, 600, 800, 600, 800, IllegalStateException("文档损坏"))
+        assertTrue(other.contains("px=600x800(480000)"))
+        assertFalse(other.contains("oom=true"))
+    }
 }

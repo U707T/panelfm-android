@@ -120,7 +120,7 @@ internal suspend fun saveText(
             encodedCharset = encoded.charset
             encodedBytes = encoded.bytes.size
             val bytes = encoded.bytes
-            backupName = if (backupEnabled) backupBeforeSave(container, vfs, uri) else null
+            backupName = if (backupEnabled) backupBeforeSave(vfs, uri) else null
             val writer = vfs.openWrite(uri, size = bytes.size.toLong(), offset = 0L)
             try {
                 writer.write(bytes, 0, bytes.size)
@@ -210,38 +210,66 @@ internal suspend fun statQuietly(container: AppContainer, uri: VfsUri): FileMeta
 /**
  * 「保存前自动 .bak 备份」的实际实现。
  *
- * 复制到不冲突的 `.bak` / `.bak.1` / …（复用 [AppContainer.uniqueChild]），
+ * **轮换而不是无限堆积**（审计 🟡）：旧实现用 [AppContainer.uniqueChild] 每次取一个不冲突的
+ * `name.bak` / `name.bak (1)` / …，每保存一次就在源目录多一份**完整副本**，永不清理，
+ * 而且保存后 `refreshAll` 立刻把它们摆进双窗格列表。
+ *
+ * 现在固定复用 `<name>.bak` / `<name>.bak.2` / `<name>.bak.3` 三代，按
+ * [backupRotationPlan]（纯函数，`EditorTextOps.kt`）给出的计划执行：
+ * ① 只腾空改命目标位 → ② 老备份倒序后移一代 → ③ 写出新备份 → ④ 最后才删溢出代与 legacy 遗留。
+ * 「旧备份只能在新备份落盘之后删」（复核阻塞 2）：先删后写时，一次复制失败就等于
+ * 「旧备份没了 + 新备份没生成 + 源文件已被覆盖」。协议不支持 rename 时退化为只留最新一份。
+ *
  * 返回备份名；失败返回 null，由调用方在状态里明确提示。
  */
 internal suspend fun backupBeforeSave(
-    container: AppContainer,
     vfs: VirtualFileSystem,
     uri: VfsUri,
 ): String? {
     val parent = uri.parent ?: return null
     return runCatching {
-        val dest = container.uniqueChild(parent, uri.name + ".bak")
-        // 服务端复制优先（本地 / S3 是秒级）；不支持时退化为「读流 → 写流」
-        if (vfs.capabilities.serverSideCopy && vfs.serverSideCopy(uri, dest)) {
-            return@runCatching dest.name
+        val rotation = backupRotationPlan(
+            uri.name,
+            runCatching { vfs.list(parent).map { it.name } }.getOrDefault(emptyList()),
+        )
+        // ① 只为腾空改命目标位而删（本轮本就要淘汰的最老一代）；rename 不覆盖已存在目标。
+        if (rotation.removeBeforeShift.isNotEmpty()) {
+            runCatching { vfs.delete(rotation.removeBeforeShift.map { parent.child(it) }) }
         }
-        val reader = vfs.openRead(uri)
-        try {
-            val writer = vfs.openWrite(dest, size = reader.size, offset = 0L)
-            try {
-                val buf = ByteArray(256 * 1024)
-                while (true) {
-                    val n = reader.read(buf, 0, buf.size)
-                    if (n < 0) break
-                    writer.write(buf, 0, n)
-                }
-                writer.commit()
-            } catch (e: Exception) {
-                runCatching { writer.abort() }
-                throw e
+        // ② 老备份依次后移一代（不支持 rename 的协议退化为只保留最新一份）
+        if (vfs.capabilities.rename) {
+            for ((from, to) in rotation.shifts) {
+                runCatching { vfs.rename(parent.child(from), parent.child(to)) }
             }
-        } finally {
-            runCatching { reader.close() }
+        }
+        val dest = parent.child(rotation.target)
+        // ③ 先把新备份写出来（服务端复制优先；失败 / 抛异常都退化为「读流 → 写流」）
+        val copied = vfs.capabilities.serverSideCopy &&
+            runCatching { vfs.serverSideCopy(uri, dest) }.getOrDefault(false)
+        if (!copied) {
+            val reader = vfs.openRead(uri)
+            try {
+                val writer = vfs.openWrite(dest, size = reader.size, offset = 0L)
+                try {
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = reader.read(buf, 0, buf.size)
+                        if (n < 0) break
+                        writer.write(buf, 0, n)
+                    }
+                    writer.commit()
+                } catch (e: Exception) {
+                    runCatching { writer.abort() }
+                    throw e
+                }
+            } finally {
+                runCatching { reader.close() }
+            }
+        }
+        // ④ 新备份确实落盘之后才清理溢出的与 legacy 的旧备份：写失败时历史备份必须还在
+        //    （先删后写会出现「旧备份没了 + 新备份没生成 + 源文件已被覆盖」）。
+        if (rotation.removeAfterWrite.isNotEmpty()) {
+            runCatching { vfs.delete(rotation.removeAfterWrite.map { parent.child(it) }) }
         }
         dest.name
     }.getOrNull()

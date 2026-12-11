@@ -109,6 +109,20 @@ class TransferTask internal constructor(
     private val completedCopyRoots = linkedSetOf<VfsUri>()
 
     /**
+     * 服务端快路径「**可能已经写过一半**」的根（v2.8.10，审计 🟡2）。
+     *
+     * `serverSideCopy` / 跨卷 `rename` 的契约只有 true/false，失败可能是「已写一半」
+     * （磁盘满、中途断连、部分子项已落盘）。旧实现降级慢路径后对已存在的目标走
+     * `resolveDest → decideConflict`，默认 `ConflictPolicy.ASK` —— 移动含受保护文件的目录
+     * 到 SD 卡中途失败时，用户要为**引擎自己刚写的每个文件**逐一点「覆盖」。
+     *
+     * 这些根的目标内容全部出自本次传输（执行快路径前已确认目标不存在），所以降级计划里
+     * 对它们的后代项直接按 [ConflictPolicy.OVERWRITE] 处理，不再询问。
+     * 跨轮保留：暂停恢复会重新规划，那时目标里同样留着这些半成品。
+     */
+    private val retainedOverwriteRoots = linkedSetOf<VfsUri>()
+
+    /**
      * 已计入 `Done.ok`、恢复后不会再被遍历的完成项数（QA F1）。
      *
      * 暂停会让出 worker 槽位，恢复时同一个 [TransferTask] 会重新 `run()`：`ok` 每次都从 0
@@ -184,7 +198,11 @@ class TransferTask internal constructor(
         if (_state.value is TaskState.Paused) {
             // 「排队中就被暂停」的任务还没有 lastRunning —— 恢复回「排队中」，
             // 等 worker 轮到时正常走「正在统计…」，而不是伪造一条假进度。
-            _state.value = lastRunning ?: TaskState.Queued
+            //
+            // v2.8.10（审计 🔵6）：有 lastRunning 时也不能直接照抄上一帧 ——
+            // 那一帧带着暂停瞬间的 speedBps / etaSeconds，而目标目录锁可能还被别的任务持着，
+            // 界面会显示「进行中 45% · 2 M/s」却一字节没动。保留进度位置，速度与剩余时间归零/未知。
+            _state.value = lastRunning?.copy(speedBps = 0, etaSeconds = -1) ?: TaskState.Queued
             // 已经让出槽位的任务必须重新入队，否则它会永远停在 Paused。
             if (yieldedOnPause) requestRequeue()
         }
@@ -219,6 +237,17 @@ class TransferTask internal constructor(
     suspend fun resolveConflict(decision: ConflictDecision) {
         if (decision.applyAll) appliedPolicy = decision.policy
         conflictWaiter?.complete(decision)
+        // v2.8.10（审计 🔵7）：答复后立刻离开「等待冲突处理」。
+        //
+        // 旧实现只把答复交给等待者，状态变更全靠下一条**字节回调**；0 字节文件 / 纯目录 /
+        // 立刻失败的写都不回调 —— 模态框会滞留在「等待冲突处理」上，而且
+        // `answeredConflictToken == token` 会把重复点击静默吞掉，用户点什么都没反应。
+        // 退出时的进度沿用最后一帧（进度条不跳回 0），失败 / 目录项随后由收尾状态覆盖。
+        if (!gate.isCancelled) {
+            _state.update { current ->
+                if (current is TaskState.WaitingConflict) lastRunning ?: TaskState.Queued else current
+            }
+        }
     }
 
     // ------------------------------------------------------------------ 执行
@@ -301,6 +330,9 @@ class TransferTask internal constructor(
                             fallbackRoots += FallbackRoot(src, decision.target)
                         }
                         is FastPathTarget.Execute -> {
+                            // 快路径执行瞬间目标才冒出来（并发创建 / 悬空链接）：不是「写了一半」，
+                            // 交给降级慢路径按冲突策略处理，不能把整批任务判失败（v2.8.10 复核 N8）。
+                            var conflictedOnTarget = false
                             val success = try {
                                 when (plan.fastPath) {
                                     FastPath.SERVER_MOVE -> vfs.rename(src, decision.target)
@@ -310,6 +342,14 @@ class TransferTask internal constructor(
                             } catch (e: VfsException.SourceCleanupFailed) {
                                 recordFailure(src, e.userMessage, sourceCopied = true, dest = e.target)
                                 return@forEachIndexed
+                            } catch (e: VfsException.Conflict) {
+                                Logx.w(
+                                    "TransferTask",
+                                    "fast path hit an existing target: ${decision.target.path}（降级慢路径处理）",
+                                    e,
+                                )
+                                conflictedOnTarget = true
+                                false
                             }
                             if (success) {
                                 when (plan.fastPath) {
@@ -334,7 +374,13 @@ class TransferTask internal constructor(
                                         }
                                 }
                             } else {
-                                fallbackRoots += FallbackRoot(src, decision.target)
+                                // false = 「当前协议不支持服务端操作」，但也可能是「已经写了一半」
+                                // （本地 copy / 跨卷 rename 中途失败）。标记出这个根，降级计划里
+                                // 对这些后代直接 OVERWRITE，不要再逐个弹 ASK 确认框。
+                                // 目标冲突（conflictedOnTarget）不属于「自己写的半成品」，不加标记，
+                                // 让慢路径照常按冲突策略走（否则会盖掉用户显式选择的 SKIP）。
+                                if (!conflictedOnTarget) retainedOverwriteRoots += src
+                                fallbackRoots += FallbackRoot(src, decision.target, mayHaveWritten = !conflictedOnTarget)
                             }
                         }
                     }
@@ -346,6 +392,14 @@ class TransferTask internal constructor(
                 }
 
                 if (fallbackRoots.isNotEmpty()) {
+                    val partialRoots = fallbackRoots.filter { it.mayHaveWritten }
+                    if (partialRoots.isNotEmpty()) {
+                        Logx.w(
+                            "TransferTask",
+                            "fast path reported failure after writing ${partialRoots.size} root(s); " +
+                                "falling back with OVERWRITE semantics",
+                        )
+                    }
                     val fallbackSources = fallbackRoots.map { it.source }
                     val fallbackRequest = planRequest.copy(sources = fallbackSources)
                     val rawFallbackPlan = planner.plan(fallbackRequest, checkpoint = gate::checkpoint)
@@ -687,6 +741,8 @@ class TransferTask internal constructor(
     private data class FallbackRoot(
         val source: VfsUri,
         val target: VfsUri,
+        /** true = 服务端快路径返回 false 前可能已经写过一半（见 [retainedOverwriteRoots]）。 */
+        val mayHaveWritten: Boolean = false,
     )
 
     private suspend fun resolveFastPathTarget(
@@ -898,11 +954,14 @@ class TransferTask internal constructor(
         sourceItem: PlanItem?,
         sourceIsDirectory: Boolean,
     ): ConflictPolicy {
+        // 显式策略优先（v2.8.10 复核 N7）：用户「全部跳过」或调用方指定 SKIP/OVERWRITE/KEEP_BOTH
+        // 时不能被执行细节盖掉 —— 只有默认 ASK 才需要替用户做决定。
         val policy = appliedPolicy ?: request.conflict
-        return when (policy) {
-            ConflictPolicy.ASK -> askConflict(source, desired, existing, sourceItem, sourceIsDirectory)
-            else -> policy
-        }
+        if (policy != ConflictPolicy.ASK) return policy
+        // 快路径可能已写过一半的根：目标内容出自本次传输，直接覆盖，不再问一次
+        // （否则「移动失败降级」会为引擎自己写的每个文件弹一次确认框，见 [retainedOverwriteRoots]）。
+        if (retainedOverwriteRoots.any { isSameOrDescendant(source, it) }) return ConflictPolicy.OVERWRITE
+        return askConflict(source, desired, existing, sourceItem, sourceIsDirectory)
     }
 
     private suspend fun askConflict(

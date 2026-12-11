@@ -17,6 +17,14 @@ data class TabSession(
     val connectionId: Long?,
     val scrollIndex: Int,
     val updatedAt: Long,
+    /**
+     * 冷启动是否应停在这个标签上（库里的 `is_active` 列，v8）。
+     *
+     * 活动下标过去只存在 DataStore（`PrefsStore.saveActiveTabs`），而 `onStop` 的同步落库
+     * 只写 `tab_session` 行、不写它 —— 两步之间有窗口，冷启动可能停到错误的标签
+     * （审计 🔵6）。`is_active` 让「标签组 + 选中项」在同一个事务里生效。
+     */
+    val isActive: Boolean = false,
 )
 
 /**
@@ -35,9 +43,19 @@ data class TabSession(
  */
 class TabSessionDao(private val db: PanelDb) {
 
-    /** 整组覆盖某个窗格的标签页（先删后插，同一事务）。 */
-    fun replacePane(pane: String, tabs: List<TabSession>) {
+    /** 整组覆盖某个窗格的标签页（先删后插，同一事务）。活动下标不动。 */
+    fun replacePane(pane: String, tabs: List<TabSession>) = savePane(pane, tabs, activeIndex = null)
+
+    /**
+     * 整组覆盖某个窗格的标签页，**同事务**写入「哪一个是活动标签」（v8 · 审计 🔵6）。
+     *
+     * @param activeIndex 活动标签在 [tabs] 里的下标；越界自动夹回范围内（标签可能刚被关掉）。
+     *   `null` = 本次不记录（所有行 `is_active = 0`，读侧按「未记录」处理，
+     *   调用方回落到 DataStore 里的 `active_tab_left/right`）。
+     */
+    fun savePane(pane: String, tabs: List<TabSession>, activeIndex: Int?) {
         val dbw = db.writableDatabase
+        val active = activeIndex?.let { clampActiveTabIndex(it, tabs.size) } ?: -1
         dbw.beginTransaction()
         try {
             dbw.delete("tab_session", "pane = ?", arrayOf(pane))
@@ -49,6 +67,7 @@ class TabSessionDao(private val db: PanelDb) {
                     put("uri", tab.uri.toString())
                     if (tab.connectionId == null) putNull("connection_id") else put("connection_id", tab.connectionId)
                     put("scroll_index", tab.scrollIndex.coerceAtLeast(0))
+                    put("is_active", if (index == active) 1 else 0)
                     put("updated_at", now)
                 }
                 dbw.insertWithOnConflict("tab_session", null, values, 5 /* CONFLICT_REPLACE */)
@@ -77,12 +96,26 @@ class TabSessionDao(private val db: PanelDb) {
                         connectionId = if (c.isNull(connIndex)) null else c.getLong(connIndex),
                         scrollIndex = c.getInt(c.getColumnIndexOrThrow("scroll_index")),
                         updatedAt = c.getLong(c.getColumnIndexOrThrow("updated_at")),
+                        // 老库（v7 及更早）没有这一列 / 或从未记录过 → false = 「未记录」
+                        isActive = runCatching { c.getInt(c.getColumnIndexOrThrow("is_active")) == 1 }
+                            .getOrDefault(false),
                     )
                 )
             }
         }
         return out
     }
+
+    /**
+     * 库里记录的活动标签下标（`is_active = 1` 的那一行）。
+     *
+     * `null` = 没有记录（老库 / 只走了异步 `replacePane`）—— 调用方应回落到
+     * `PrefsStore.activeTabs()`，不要当成「第一个标签」。
+     *
+     * 复用 [tabsOf]（同一个解析路径，读侧容错一致）：非法 URI 的行会被跳过，
+     * 此时宁可回落 DataStore 的下标，也不返回一个对不上的位置。
+     */
+    fun activeIndexOf(pane: String): Int? = tabsOf(pane).firstOrNull { it.isActive }?.tabIndex
 
     /** 清空全部（「恢复默认布局」/ 数据清理用）。 */
     fun clear() {

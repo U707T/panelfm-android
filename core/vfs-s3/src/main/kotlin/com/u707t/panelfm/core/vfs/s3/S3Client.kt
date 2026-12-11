@@ -83,7 +83,12 @@ class S3Client(private val cfg: S3Config) {
         //  - 用我们的 `uriEncode` 先编码（只保留 unreserved：A-Za-z0-9-._~），
         //    路径就与签名用的 canonical URI **逐字节一致**（AWS SDK 也是这么发的）。
         key?.takeIf { it.isNotEmpty() }?.split('/')?.forEach { builder.addEncodedPathSegment(SigV4.uriEncode(it)) }
-        query.forEach { (k, v) -> if (v == null) builder.addQueryParameter(k, "") else builder.addQueryParameter(k, v) }
+        // query 与签名同口径：[SigV4.canonicalQueryPairs] 的排序 + 编码结果逐字节发送。
+        // 旧实现用 OkHttp 的 addQueryParameter 让第三方编码器决定 query 字节：实测它与
+        // canonical 编码差在 `*`（原样保留 vs `%2A`）、`~`（`%7E` vs 原样）和参数顺序上，
+        // 任一处不同都 → 403 SignatureDoesNotMatch（含这些字符的 prefix / continuation-token
+        // 永远列不出来，而 403 文案还会把人引向改 AK/SK）。
+        SigV4.canonicalQueryPairs(query).forEach { (k, v) -> builder.addEncodedQueryParameter(k, v) }
         return builder.build()
     }
 
@@ -139,28 +144,67 @@ class S3Client(private val cfg: S3Config) {
         }
     }
 
-    private fun check(r: Response, key: String?): Response {
+    private fun check(r: Response, bucket: String?, key: String?): Response {
         if (r.isSuccessful) return r
         val code = r.code
-        val msg = runCatching { r.body.string() }.getOrDefault("").take(300)
+        val msg = runCatching { r.body.string() }.getOrDefault("").take(600)
         r.close()
         throw when (code) {
-            403 -> VfsException.Auth("S3 拒绝访问（403）：检查 AK/SK、桶权限与区域", 403)
-            404 -> VfsException.NotFound(VfsUri_s3(key))
+            403 -> VfsException.Auth(forbiddenMessage(s3Uri(bucket, key), msg), 403)
+            404 -> VfsException.NotFound(s3Uri(bucket, key))
             301, 307 -> VfsException.ProtocolError("区域/端点不匹配（$code）：请在连接设置里填写正确的 Region")
-            409 -> VfsException.Conflict(VfsUri_s3(key))
+            // 桶级请求（key 为空）的 409 基本都是「桶非空 / 桶操作被拒」，
+            // 用 Conflict（文案固定为「同名项」）会丢掉 bucket / key 上下文。
+            409 -> if (key.isNullOrEmpty()) {
+                VfsException.ProtocolError(
+                    "S3 冲突（409）：${s3Uri(bucket, key)} 上的桶级操作被拒绝（桶非空或不允许该操作）" +
+                        serverCodeOf(msg)?.let { "，服务端 Code=$it" }.orEmpty(),
+                )
+            } else {
+                VfsException.Conflict(s3Uri(bucket, key))
+            }
             else -> VfsException.ProtocolError("S3 HTTP $code：$msg")
         }
     }
 
-    private fun VfsUri_s3(key: String?) = com.u707t.panelfm.core.vfs.VfsUri.of("s3", "unknown", "/" + (key ?: ""))
+    /**
+     * 403 的真正原因在服务端 `<Code>` 里：`RequestTimeTooSkewed`（设备时间不准）、
+     * `SignatureDoesNotMatch`（区域 / 编码）、`AccessDenied`（权限）是三件完全不同的事，
+     * 旧实现统一回「检查 AK/SK、桶权限与区域」，用户改凭据改到崩也修不好时钟偏移。
+     */
+    private fun forbiddenMessage(uri: com.u707t.panelfm.core.vfs.VfsUri, body: String): String {
+        val serverCode = serverCodeOf(body)
+        val hint = when (serverCode) {
+            "RequestTimeTooSkewed", "RequestExpired" -> "设备时间与服务器相差过大：请校准系统时间"
+            "SignatureDoesNotMatch" -> "签名不匹配：多为 Region / 端点风格（path-style）或编码不一致"
+            "AccessDenied", "Forbidden" -> "该 AK/SK 没有此操作的权限（检查桶策略）"
+            "InvalidAccessKeyId" -> "AccessKeyId 无效：请检查 AK"
+            "ExpiredToken", "InvalidToken" -> "临时凭证已过期：请重新获取"
+            "AuthorizationHeaderMalformed" -> "区域与桶所在区域不一致：请核对 Region"
+            else -> "检查 AK/SK、桶权限与区域"
+        }
+        val suffix = serverCode?.let { "（服务端 Code=$it）" }.orEmpty()
+        return "S3 拒绝访问（403）$uri：$hint$suffix"
+    }
+
+    /** 从 S3 错误 XML 里取 `<Code>`；HEAD 等无响应体的请求返回 null。 */
+    private fun serverCodeOf(body: String): String? =
+        Regex("<Code>([^<]+)</Code>").find(body)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** 错误信息里的 URI：始终带上真实的 bucket / key（旧实现把 key 为空写成 `s3://unknown/`）。 */
+    private fun s3Uri(bucket: String?, key: String?): com.u707t.panelfm.core.vfs.VfsUri =
+        com.u707t.panelfm.core.vfs.VfsUri.of(
+            "s3",
+            bucket?.takeIf { it.isNotBlank() } ?: "_",
+            key?.takeIf { it.isNotEmpty() }?.let { "/$it" } ?: "/",
+        )
 
     // ------------------------------------------------------------------ 操作
 
     suspend fun listBuckets(): List<String> {
         val resp = execute("GET", null, null)
         return resp.use { r ->
-            check(r, null)
+            check(r, null, null)
             val names = ArrayList<String>()
             val parser = newParser(r.body.byteStream())
             var event = parser.eventType
@@ -194,7 +238,7 @@ class S3Client(private val cfg: S3Config) {
 
         val resp = execute("GET", bucket, null, query)
         return resp.use { r ->
-            check(r, prefix)
+            check(r, bucket, prefix)
             parseListResult(newParser(r.body.byteStream()))
         }
     }
@@ -203,7 +247,7 @@ class S3Client(private val cfg: S3Config) {
         val resp = execute("HEAD", bucket, key)
         resp.use { r ->
             if (r.code == 404) return null
-            check(r, key)
+            check(r, bucket, key)
             return Entry(
                 key = key,
                 size = r.header("Content-Length")?.toLongOrNull() ?: -1L,
@@ -221,7 +265,7 @@ class S3Client(private val cfg: S3Config) {
         require(offset >= 0L)
         val r = execute("GET", bucket, key, extraHeaders = headers)
         try {
-            check(r, key)
+            check(r, bucket, key)
             if (offset > 0L) validateS3RangeResponse(r.code, r.header("Content-Range"), offset, Long.MAX_VALUE)
             return r
         } catch (e: Exception) {
@@ -242,7 +286,7 @@ class S3Client(private val cfg: S3Config) {
         }
         val r = execute("GET", bucket, key, extraHeaders = headers)
         return r.use { resp ->
-            check(resp, key)
+            check(resp, bucket, key)
             validateS3RangeResponse(resp.code, resp.header("Content-Range"), offset, length)
             readS3Cancellable({ resp.close() }) { readBounded(resp.body.byteStream(), length) }
         }
@@ -257,15 +301,15 @@ class S3Client(private val cfg: S3Config) {
             payloadHash = SigV4.sha256Hex(bytes),
         )
         r.use {
-            if (createOnly && it.code == 412) throw VfsException.Conflict(VfsUri_s3(key))
-            check(it, key)
+            if (createOnly && it.code == 412) throw VfsException.Conflict(s3Uri(bucket, key))
+            check(it, bucket, key)
         }
     }
 
     suspend fun deleteObject(bucket: String, key: String) {
         val r = execute("DELETE", bucket, key)
         r.use { resp ->
-            if (resp.code != 404) check(resp, key)
+            if (resp.code != 404) check(resp, bucket, key)
         }
     }
 
@@ -276,7 +320,7 @@ class S3Client(private val cfg: S3Config) {
             body = ByteArray(0).toRequestBody(null),
         )
         r.use { resp ->
-            check(resp, toKey)
+            check(resp, bucket, toKey)
             val text = runCatching { resp.body.string() }.getOrDefault("")
             if (text.contains("<Error>")) throw VfsException.ProtocolError("CopyObject 失败：${text.take(200)}")
         }
@@ -306,7 +350,7 @@ class S3Client(private val cfg: S3Config) {
             payloadHash = SigV4.sha256Hex(bytes),
         )
         r.use { resp ->
-            check(resp, null)
+            check(resp, bucket, null)
             // Quiet 模式下正常响应为空 <DeleteResult/>；出现 <Error> 即部分删除失败
             val text = runCatching { resp.body.string() }.getOrDefault("")
             if (text.contains("<Error>")) throw VfsException.ProtocolError("批量删除部分失败：${text.take(300)}")
@@ -323,7 +367,7 @@ class S3Client(private val cfg: S3Config) {
             body = ByteArray(0).toRequestBody(null),
         )
         return r.use { resp ->
-            check(resp, key)
+            check(resp, bucket, key)
             val text = resp.body.string()
             Regex("<UploadId>([^<]+)</UploadId>").find(text)?.groupValues?.get(1)
                 ?: throw VfsException.ProtocolError("无法解析 UploadId：${text.take(200)}")
@@ -338,7 +382,7 @@ class S3Client(private val cfg: S3Config) {
             payloadHash = SigV4.sha256Hex(bytes),
         )
         return r.use { resp ->
-            check(resp, key)
+            check(resp, bucket, key)
             resp.header("ETag")?.trim('"') ?: throw VfsException.ProtocolError("分片上传缺少 ETag（part $partNumber）")
         }
     }
@@ -360,7 +404,7 @@ class S3Client(private val cfg: S3Config) {
             payloadHash = SigV4.sha256Hex(bytes),
         )
         r.use { resp ->
-            check(resp, key)
+            check(resp, bucket, key)
             val text = runCatching { resp.body.string() }.getOrDefault("")
             if (text.contains("<Error>")) throw VfsException.ProtocolError("合并分片失败：${text.take(200)}")
         }
@@ -369,7 +413,11 @@ class S3Client(private val cfg: S3Config) {
     suspend fun abortMultipart(bucket: String, key: String, uploadId: String) {
         runCatching {
             val r = execute("DELETE", bucket, key, query = mapOf("uploadId" to uploadId))
-            r.use { check(it, key) }
+            r.use { check(it, bucket, key) }
+        }.onFailure { e ->
+            // 静默失败会让远端残留分片一直计费，且用户完全不知道有东西没清掉。
+            // 只记 bucket / key / uploadId（不含任何凭据），便于按 uploadId 手动清理。
+            Logx.w("S3Client", "abortMultipart 失败 s3://$bucket/$key uploadId=$uploadId：${e.message}", e)
         }
     }
 

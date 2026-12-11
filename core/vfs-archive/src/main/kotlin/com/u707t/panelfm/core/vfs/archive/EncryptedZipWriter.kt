@@ -117,11 +117,33 @@ class EncryptedZipWriter(
         var compressed = 0L
         val plainBuf = ByteArray(64 * 1024)
 
+        // 0 字节读 ≠ EOF（第 6 批 🟡1）：远端 reader 偶发 0 读是正常的（与 VfsCopy / TransferTask 同口径），
+        // 只有**连续** MAX_CONSECUTIVE_EMPTY_READS 次没有进展才判定源已卡死。
+        // 旧实现由调用方把第一次 0 读折成 -1 → 条目被静默截断，CRC 只覆盖已写部分、回读也不报错。
+        var emptyReads = 0
+        fun nextChunk(): Int {
+            while (true) {
+                val n = reader(plainBuf)
+                if (n < 0) return -1
+                if (n > 0) {
+                    emptyReads = 0
+                    return n
+                }
+                emptyReads++
+                if (emptyReads >= MAX_CONSECUTIVE_EMPTY_READS) {
+                    throw com.u707t.panelfm.core.vfs.VfsException.Io(
+                        "读取条目 $name 的源数据连续 $MAX_CONSECUTIVE_EMPTY_READS 次没有任何进展" +
+                            "（已读 $uncompressed 字节）",
+                    )
+                }
+            }
+        }
+
         if (store) {
             // 「仅存储」：明文直接加密搬运。注意顺序 —— 必须**先 CRC 后加密**，
             // 因为 encrypt() 会原地改写 plainBuf，先加密会把 CRC 算在密文上。
             while (true) {
-                val n = reader(plainBuf)
+                val n = nextChunk()
                 if (n < 0) break
                 crc.update(plainBuf, 0, n)
                 uncompressed += n
@@ -135,9 +157,9 @@ class EncryptedZipWriter(
             val defBuf = ByteArray(DEFLATE_CHUNK)
             try {
                 while (true) {
-                    // reader 把明文写进 plainBuf 并返回字节数；-1 表示 EOF。
+                    // reader 把明文写进 plainBuf 并返回字节数；-1 表示 EOF，0 表示「这次没有进展」
                     // （早期版本用 () -> Int 让调用方写自己的缓冲区，结果写侧永远压到全零——务必保持此签名）
-                    val n = reader(plainBuf)
+                    val n = nextChunk()
                     if (n < 0) break
                     crc.update(plainBuf, 0, n)
                     uncompressed += n
@@ -163,6 +185,15 @@ class EncryptedZipWriter(
             }
         }
 
+        if (uncompressedSize >= 0 && uncompressed != uncompressedSize) {
+            // 硬失败（第 6 批 🟡1）：旧实现只记一条 warn —— 包结构自洽、回读也不报错，
+            // 用户拿到的是「少了一截但看着正常」的加密条目，比报错糟糕得多。
+            throw com.u707t.panelfm.core.vfs.VfsException.Io(
+                "条目 $name 实际写入 $uncompressed 字节，与声明大小 $uncompressedSize 字节不符" +
+                    "（源文件在压缩过程中被改动？）",
+            )
+        }
+
         val crcValue = crc.value
         // Data Descriptor
         write(u32(0x08074b50L)); write(u32(crcValue))
@@ -174,13 +205,6 @@ class EncryptedZipWriter(
             nameBytes, method, flags, time, date, crcValue,
             compressed + ZipCrypto.HEADER_LENGTH, uncompressed, localOffset,
         )
-        if (uncompressedSize >= 0 && uncompressed != uncompressedSize) {
-            // 只作提示：源文件在压缩过程中被改动
-            com.u707t.panelfm.core.common.Logx.w(
-                "EncryptedZipWriter",
-                "size mismatch for $name: declared=$uncompressedSize actual=$uncompressed",
-            )
-        }
         return uncompressed
     }
 
@@ -219,5 +243,8 @@ class EncryptedZipWriter(
         const val DEFLATE_CHUNK = 64 * 1024
         const val METHOD_STORED = 0
         const val METHOD_DEFLATED = 8
+
+        /** 连续多少次 0 字节读才判定源已卡死（与 VfsCopy / TransferTask 同口径） */
+        const val MAX_CONSECUTIVE_EMPTY_READS = 3
     }
 }

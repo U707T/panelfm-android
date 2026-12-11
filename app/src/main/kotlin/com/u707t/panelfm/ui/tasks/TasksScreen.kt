@@ -55,7 +55,7 @@ import com.u707t.panelfm.core.ui.ThinProgressBar
 import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.ui.browser.enqueueChecked
-import com.u707t.panelfm.ui.browser.enqueueGuarded
+import com.u707t.panelfm.ui.browser.enqueueDetailed
 import com.u707t.panelfm.ui.browser.transferRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -191,6 +191,11 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
                             val redoItems = done?.failures?.filterNot { it.sourceCopied }.orEmpty()
                             val redo = redoItems.map { it.source }
                             val deleteOnly = done?.failures?.filter { it.sourceCopied }?.map { it.source }.orEmpty()
+                            // 重投入队是否真的新建了任务：被「仅 Wi-Fi」门禁拒绝（返回 null）或
+                            // 合并进进行中的任务（v2.8.10：拒绝/合并结论都是返回值，不再是引擎共享字段）
+                            // 时都不能补一句「已重试 N 项」——前一种任务列表里什么都没有，
+                            // 后一种已经提示过「已合并到进行中的任务」。
+                            var redoAccepted = false
                             when {
                                 done == null || (redo.isEmpty() && deleteOnly.isEmpty()) ->
                                     container.browser.showStatus("没有可重试的项")
@@ -199,14 +204,15 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
                                         if (dest == null) {
                                             container.browser.showStatus("无法重试复制：目标目录未知（仍会补删源）")
                                         } else {
-                                            // 走 enqueueGuarded：被「仅 Wi-Fi」门禁拒绝时不弹「已重试」
-                                            container.browser.enqueueGuarded(
+                                            // 走 enqueueDetailed：被「仅 Wi-Fi」门禁拒绝时不弹「已重试」；
+                                            // 合并进进行中的任务时也不弹（「已合并」提示已给过）。
+                                            redoAccepted = container.browser.enqueueDetailed(
                                                 container.browser.transferRequest(redo, dest, snapshot.op).copy(
                                                     destinations = redoItems.mapNotNull { failed ->
                                                         failed.dest?.let { failed.source to it }
                                                     }.toMap(),
                                                 ),
-                                            )
+                                            )?.merged == false
                                         }
                                     }
                                     if (deleteOnly.isNotEmpty()) {
@@ -218,7 +224,7 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
                                             )
                                         }
                                     }
-                                    if (redo.isNotEmpty() && dest != null) {
+                                    if (redoAccepted && dest != null) {
                                         container.browser.showStatus(
                                             buildString {
                                                 append("已重试 ${redo.size} 项")
