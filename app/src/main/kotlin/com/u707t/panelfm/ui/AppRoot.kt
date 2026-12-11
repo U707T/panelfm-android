@@ -424,7 +424,11 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
     var skippedPermissionSteps by remember { mutableStateOf(emptySet<StartupPermissionStep>()) }
     var permissionRefresh by remember { mutableStateOf(0) }
     val permissionSdk = remember(permissionRefresh) { Build.VERSION.SDK_INT }
-    val allFilesGranted = permissionSdk < 30 || Environment.isExternalStorageManager()
+    // 注意：这里不能写成 `permissionSdk < 30 || Environment.isExternalStorageManager()` ——
+    // lint 的 NewApi 只认 `Build.VERSION.SDK_INT >= 30` 的显式守卫（局部变量不算），
+    // 那样写会让 CI 的 lint 门禁直接红。抽成带版本判断的 helper，语义不变：
+    // Android 11 以下是旧的两项存储权限，不需要「所有文件访问」。
+    val allFilesGranted = hasAllFilesAccess()
     val legacyReadGranted = permissionSdk >= 30 || context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
         android.content.pm.PackageManager.PERMISSION_GRANTED
     val legacyWriteGranted = permissionSdk >= 30 || context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
@@ -790,3 +794,12 @@ private fun BoxScope.StatusHost(container: AppContainer) {
         }
     }
 }
+
+/**
+ * 「所有文件访问」权限是否已授予（Android 11+ 才有这个概念）。
+ *
+ * 用显式的 Build.VERSION.SDK_INT 守卫而不是调用方传进来的 SDK 值：lint 的 NewApi
+ * 只认这种写法，换成局部变量会让 CI 的 lint 门禁把整次构建判红（见本文调用处的注释）。
+ */
+private fun hasAllFilesAccess(): Boolean =
+    if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager() else true

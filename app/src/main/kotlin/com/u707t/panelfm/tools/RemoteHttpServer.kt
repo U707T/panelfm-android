@@ -114,9 +114,9 @@ class RemoteHttpServer(
             socket = ServerSocket().apply { bind(InetSocketAddress(address, 0)); soTimeout = 1000 }
             val token = ByteArray(32).also { SecureRandom().nextBytes(it) }
                 .joinToString("") { "%02x".format(it.toInt() and 255) }
-            val session = Share(socket!!, root, token)
+            val session = Share(socket, root, token)
             share = session
-            currentUrl = "http://${address.hostAddress}:${socket!!.localPort}/$token/"
+            currentUrl = "http://${address.hostAddress}:${socket.localPort}/$token/"
             session.timer.scheduleAtFixedRate({
                 val now = System.nanoTime()
                 session.clients.values.forEach { client ->
