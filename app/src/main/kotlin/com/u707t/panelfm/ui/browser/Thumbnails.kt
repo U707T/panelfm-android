@@ -167,16 +167,10 @@ object ThumbCache {
                     val reader = vfs.openRead(item.uri)
                     val out = ByteArrayOutputStream()
                     try {
-                        val buf = ByteArray(64 * 1024)
-                        var total = 0L
-                        while (maxBytes <= 0 || total < maxBytes) {
-                            val remaining = if (maxBytes > 0) (maxBytes - total).coerceAtMost(buf.size.toLong()).toInt() else buf.size
-                            if (remaining <= 0) break
-                            val n = reader.read(buf, 0, remaining)
-                            if (n < 0) break
-                            if (n == 0) continue
-                            out.write(buf, 0, n)
-                            total += n
+                        // 空读上限统一在 [readVfsChunks] 里（旧实现 `if (n == 0) continue` 没有出口：
+                        // 一旦远端给了 0 字节非 EOF 读，这个协程永不返回、句柄不释放、IO 线程被占）
+                        readVfsChunks(reader, limit = maxBytes, buffer = ByteArray(64 * 1024)) { chunk, n ->
+                            out.write(chunk, 0, n)
                         }
                     } finally {
                         runCatching { reader.close() }

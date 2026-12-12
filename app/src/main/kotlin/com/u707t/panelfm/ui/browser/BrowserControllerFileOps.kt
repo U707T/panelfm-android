@@ -665,14 +665,13 @@ suspend fun BrowserController.checksumNow(
             // CRC32 不是 MessageDigest，单独走 java.util.zip.CRC32
             val crc = if (algorithm == "CRC32") java.util.zip.CRC32() else null
             val digest = if (crc == null) java.security.MessageDigest.getInstance(algorithm) else null
-            val buf = ByteArray(256 * 1024)
             var done = 0L
-            while (true) {
-                val n = reader.read(buf, 0, buf.size)
-                if (n < 0) break
-                crc?.update(buf, 0, n)
-                digest?.update(buf, 0, n)
-                done += n.coerceAtLeast(0)
+            // 空读上限统一在 [readVfsChunks] 里：旧实现的 while(true) 在远端返回 0 时不计数地
+            // 继续 → CPU 空转、进度条不动，只能靠用户点「取消」
+            readVfsChunks(reader, buffer = ByteArray(256 * 1024)) { chunk, n ->
+                crc?.update(chunk, 0, n)
+                digest?.update(chunk, 0, n)
+                done += n
                 onProgress?.invoke(done, totalHint)
             }
             // Locale.ROOT：校验值必须是固定 ASCII 十六进制（本地化数字会让「比对校验值」失去意义）

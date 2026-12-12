@@ -320,12 +320,11 @@ fun BrowserController.testArchive(side: PaneSide) {
             report.report(doneBytes, totalBytes, label)
             try {
                 val reader = vfs.openRead(item.uri)
-                val buf = ByteArray(64 * 1024)
                 try {
-                    while (true) {
-                        val n = reader.read(buf, 0, buf.size)
-                        if (n < 0) break
-                        doneBytes += n.coerceAtLeast(0)
+                    // 空读上限统一在 [readVfsChunks] 里：旧实现的 while(true) 遇到远端 0 字节非 EOF 读
+                    // 会不计数地继续（进度不动、CPU 空转），只能靠用户点「取消」
+                    readVfsChunks(reader) { _, n ->
+                        doneBytes += n
                         // 逐块上报：单条大文件中途也能取消
                         report.report(doneBytes, totalBytes, label)
                     }
