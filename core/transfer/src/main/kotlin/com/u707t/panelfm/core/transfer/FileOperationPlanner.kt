@@ -84,8 +84,8 @@ class FileOperationPlanner(private val locator: VfsLocator) {
         Logx.i(
             "Planner",
             "items=${items.size} files=$files dirs=$dirs bytes=$bytes fastPath=$fastPath" +
-                if (skippedSymlinks.isNotEmpty()) " symlinksSkipped=${skippedSymlinks.size}" else "" +
-                if (unsafeNames.isNotEmpty()) " unsafeNamesSkipped=${unsafeNames.size}" else "",
+                (if (skippedSymlinks.isNotEmpty()) " symlinksSkipped=${skippedSymlinks.size}" else "") +
+                (if (unsafeNames.isNotEmpty()) " unsafeNamesSkipped=${unsafeNames.size}" else ""),
         )
         return OperationPlan(
             items,
@@ -186,18 +186,22 @@ class FileOperationPlanner(private val locator: VfsLocator) {
 /**
  * 判断「远端列目录 / stat 得来的条目名」能否安全地拼进目标路径；返回 null = 安全，否则是拒绝原因。
  *
- * 口径与压缩包、S3 一致（审计 16-🟡1）：绝对路径、`..`、路径分隔符一律不放行 ——
+ * 口径与压缩包、S3 一致（审计 16-🟡1）：绝对路径、`..`、两个路径分隔符一律不放行 ——
  * 这些名字拼进 `VfsUri.child()` 后会让写入落到用户选定目录之外，而 `LocalVfs.absolutePath`
  * 的字符串拼接最终交给内核按真实语义解析 `..`。
  *
- * 关于 `\`：本机（Android / Linux）的路径分隔符只有 `/`，`\` 是**合法文件名字符**
- * （常见于 SFTP / WebDAV 服务器上的 Windows 迁移文件），这里不拒绝，避免把合法文件判成不安全；
- * `\` 在 SMB 写侧另有既有的 `isSmbChildName` 单独挡住。
+ * 关于 `\`：**必须一起拒绝**。目标侧可能是 SMB，SMBJ 用 `\` 当分隔符
+ * （见 `SmbVfs.deleteRecursive` 的 `"$rel\\${child.fileName}"`），而 `\` 在 SMB 写侧
+ * （`mkdir` / `SmbWriter`）并没有任何校验 —— 只有删除递归用了 `isSmbChildName`。
+ * 所以 `..\..\x` 这样的名字如果放过，会在 SMB 目标上写出所选目录之外。名字里带 `\`
+ * 的合法 Linux 文件（SFTP/WebDAV 上偶见）会因此被跳过并计入 `unsafeNames`，这个代价
+ * 换的是「任何目标协议都不会越界」。
  */
 internal fun unsafeChildNameReason(name: String): String? = when {
     name.isEmpty() -> "名字为空"
     name == "." || name == ".." -> "名字是 $name"
     name.contains('/') -> "名字含路径分隔符"
+    name.contains('\\') -> "名字含反斜杠（SMB 目标会把 \\ 当路径分隔符）"
     name.any { it == '\u0000' } -> "名字含 NUL 字符"
     else -> null
 }
