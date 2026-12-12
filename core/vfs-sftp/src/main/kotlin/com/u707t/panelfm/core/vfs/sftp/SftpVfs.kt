@@ -72,12 +72,17 @@ class SftpVfs(
     private val session = SftpSession(cfg, env, hostKeys)
 
     /**
-     * 元数据锁的等待上限（毫秒）。
+     * 元数据锁的等待上限（毫秒）= 会话数据面空闲读超时 + [META_WAIT_GRACE_MS]。
      *
-     * 取连接超时设置并夹在 30–120 秒：FTP 的控制锁等待上限就是 30 秒
-     * （`FtpVfs.acquireControlLock`），两个协议的「忙 / 无响应」体感应当一致。
+     * 为什么不与 idle 取同一个值：持锁方是靠 socket 读超时才释放锁的（协程取消打断不了阻塞读），
+     * 等待方若与它同一时刻到期，就会在锁**即将**释放的瞬间放弃 —— NAS 休眠唤醒、Wi-Fi 切换
+     * 这类 30 秒级抖动必然踩成假失败。宽限期让「先释放、后放弃」成为常态，量级仍与
+     * `FtpVfs.acquireControlLock` 的 30 秒同一档。
+     *
+     * 注意：超时只让**等待方**放弃（抛 `Network(TIMEOUT)`），锁继续由持锁方持有到它自己退出，
+     * 这里不抢锁也不重置锁状态，避免把一个仍在跑的请求与它的 channel 拆散。
      */
-    private val metaWaitMs: Long = cfg.timeoutMs.coerceIn(30_000L, 120_000L)
+    private val metaWaitMs: Long = session.dataIdleMs + META_WAIT_GRACE_MS
 
     override suspend fun connect() {
         _state.value = VfsState.Connecting
@@ -96,7 +101,8 @@ class SftpVfs(
     /**
      * 元数据操作的串行锁（同一时刻只有一个请求跑在共享 channel 上）。
      *
-     * 等待上限与 FTP 控制连接（`FtpVfs.acquireControlLock`）同口径（审计 16-🟡2）：
+     * 等待上限见 [metaWaitMs]（与 FTP 控制连接 `FtpVfs.acquireControlLock` 同一量级，
+ * 审计 16-🟡2）：
      * 断流时持锁方可能卡在阻塞读上，协程取消打断不了它；不给等待上限的话，
      * 所有后续元数据请求会一起挂在 `withLock` 里 —— `TransferTask.run()` 不返回，
      * 目标目录锁不释放，同目录的后续任务全部排队，只能杀进程。
@@ -493,3 +499,10 @@ class SftpVfs(
             SftpVfs(SftpConfig.from(config, secret, env.timeoutMs), env, hostKeys)
     }
 }
+
+/**
+ * 元数据锁相对会话读超时的宽限（毫秒）。
+ *
+ * 让持锁方先因读超时失败并释放锁，等待方再放弃：同值会在「锁即将释放」的瞬间判定失败。
+ */
+private const val META_WAIT_GRACE_MS = 7_000L

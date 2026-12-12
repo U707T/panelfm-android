@@ -53,20 +53,27 @@ internal class SftpSession(
     val metaMutex = Mutex()
 
     /**
+     * 数据面空闲读超时（毫秒），`cfg.timeoutMs` 夹在 [MIN_DATA_IDLE_MS]–[MAX_DATA_IDLE_MS]。
+     *
+     * 元数据锁的等待上限从它派生（见 `SftpVfs.metaWaitMs`）：等待方必须比持锁方**晚**放弃，
+     * 否则会在「持锁方即将因读超时释放锁」的同一瞬间先放弃，慢速链路上必然踩成假失败。
+     */
+    internal val dataIdleMs: Long = cfg.timeoutMs.coerceIn(MIN_DATA_IDLE_MS, MAX_DATA_IDLE_MS)
+
+    /**
      * 给 SSH 会话设数据面上界（审计 16-🟡2）。只设握手超时（`connect().verify(timeout)`）不够：
      * 那只管建连，管不住之后的每一次 `readDir` / `read`。
      *
      *  - `NIO2_READ_TIMEOUT`：socket 上**多久没有收到任何字节**就关闭会话。断流后阻塞中的读
      *    会以 IOException 结束，由 `mapSftp` 映射成网络错误 —— 这是唯一能打断阻塞读的手段
-     *    （协程取消做不到）。取值 `cfg.timeoutMs` 并有 30–120 秒的上下限：20 秒（默认设置）
-     *    对跨公网的 NAS 太紧，2 分钟以上又等于没有上界。
+     *    （协程取消做不到）。取值见 [dataIdleMs]：20 秒（默认设置）对跨公网的 NAS 太紧，
+     *    2 分钟以上又等于没有上界。
      *  - `HEARTBEAT_INTERVAL`：定期发 keepalive，既能救回「空闲超时」的误杀（空闲会话不再
      *    因为没流量被判死链），也让真正断掉的链路在若干次无应答后断开。
      *  - `HEARTBEAT_NO_REPLY_MAX` 沿用 MINA 默认（3 次）—— 不给服务器无限沉默的权利。
      */
     private fun applyDataTimeouts(client: SshClient) {
-        val idle = cfg.timeoutMs.coerceIn(MIN_DATA_IDLE_MS, MAX_DATA_IDLE_MS)
-        CoreModuleProperties.NIO2_READ_TIMEOUT.set(client, Duration.ofMillis(idle))
+        CoreModuleProperties.NIO2_READ_TIMEOUT.set(client, Duration.ofMillis(dataIdleMs))
         CoreModuleProperties.HEARTBEAT_INTERVAL.set(client, Duration.ofMillis(HEARTBEAT_MS))
     }
 
