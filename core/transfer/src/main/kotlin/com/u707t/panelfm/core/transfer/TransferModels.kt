@@ -58,6 +58,13 @@ data class OperationPlan(
      * 现在子项链接记为跳过、任务正常完成（顶层源仍是链接时仍明确拒绝）。
      */
     val skippedSymlinks: List<VfsUri> = emptyList(),
+    /**
+     * 目录内名字不安全（含 `/`、`..`、空名、NUL）而被跳过的条目名（v2.9.1，审计 16-🟡1）。
+     *
+     * 这些名字拼进 `VfsUri.child()` 会把写入甩到用户选定目录之外；与压缩包、S3 同口径拒绝。
+     * 计入「跳过」并在 `Done.note` 汇报，不再静默丢项。
+     */
+    val unsafeNames: List<String> = emptyList(),
 )
 
 sealed interface TaskState {

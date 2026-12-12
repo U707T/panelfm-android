@@ -449,6 +449,16 @@ class TransferTask internal constructor(
                         executionPlan.skippedSymlinks.take(5).joinToString { it.path },
                 )
             }
+            // 远端名字不安全（含 `/`、`..`）的条目在计划阶段被跳过（v2.9.1，审计 16-🟡1）：
+            // 它们无法安全拼进目标路径，静默改写路径会写到用户选定目录之外。
+            if (executionPlan.unsafeNames.isNotEmpty()) {
+                skipped += executionPlan.unsafeNames.size
+                Logx.w(
+                    "TransferTask",
+                    "skipped ${executionPlan.unsafeNames.size} unsafe name(s): " +
+                        executionPlan.unsafeNames.take(5).joinToString(),
+                )
+            }
             // 慢路径：先解决顶层目录冲突并记录 source → target 映射。
             // KEEP_BOTH / SKIP 必须影响整棵子树，不能只改目录项本身。
             val dirResolution = resolveDirectoryRoots(executionPlan)
@@ -621,6 +631,9 @@ class TransferTask internal constructor(
                 if (failedCount > 0) add("失败 $failedCount 项")
                 if (executionPlan.skippedSymlinks.isNotEmpty()) {
                     add("跳过 ${executionPlan.skippedSymlinks.size} 个符号链接")
+                }
+                if (executionPlan.unsafeNames.isNotEmpty()) {
+                    add("跳过 ${executionPlan.unsafeNames.size} 个名字不安全的条目")
                 }
             }.joinToString(" · ").ifBlank { null }
             _state.value = TaskState.Done(

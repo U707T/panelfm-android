@@ -26,6 +26,7 @@ class FileOperationPlanner(private val locator: VfsLocator) {
     ): OperationPlan {
         val items = mutableListOf<PlanItem>()
         val skippedSymlinks = mutableListOf<VfsUri>()
+        val unsafeNames = mutableListOf<String>()
         var bytes = 0L
         var files = 0
         var dirs = 0
@@ -49,11 +50,21 @@ class FileOperationPlanner(private val locator: VfsLocator) {
                 // （目录内的链接改为跳过，见 [collectDir] —— 一项不支持不该让整批任务失败。）
                 throw VfsException.Unsupported("暂不支持传输符号链接：${meta.name}")
             }
-            val destRoot = request.destinations[src] ?: request.destDir.child(meta.name)
+            val destRoot = request.destinations[src] ?: run {
+                // 顶层源取的是 `stat` 回来的名字，同样是「远端给的、不可信」的输入（审计 16-🟡1）。
+                // 用户明确选了这一项，所以这里**中止并报错**，而不是像目录内子项那样跳过 ——
+                // 静默跳过会让「复制我选的文件」变成一次什么都没复制的成功。
+                val reason = unsafeChildNameReason(meta.name)
+                if (reason != null) {
+                    throw VfsException.IllegalArgument("源文件名不安全（$reason），已中止：${meta.name}")
+                }
+                request.destDir.child(meta.name)
+            }
             if (meta.isDirectory) {
                 collectDir(vfs = vfs, src = src, dest = destRoot, depth = 0,
                     items = items,
                     skippedSymlinks = skippedSymlinks,
+                    unsafeNames = unsafeNames,
                     checkpoint = checkpoint,
                     onFile = { size ->
                         files++
@@ -73,9 +84,18 @@ class FileOperationPlanner(private val locator: VfsLocator) {
         Logx.i(
             "Planner",
             "items=${items.size} files=$files dirs=$dirs bytes=$bytes fastPath=$fastPath" +
-                if (skippedSymlinks.isNotEmpty()) " symlinksSkipped=${skippedSymlinks.size}" else "",
+                if (skippedSymlinks.isNotEmpty()) " symlinksSkipped=${skippedSymlinks.size}" else "" +
+                if (unsafeNames.isNotEmpty()) " unsafeNamesSkipped=${unsafeNames.size}" else "",
         )
-        return OperationPlan(items, fastPath, bytes, files, dirCount = dirs, skippedSymlinks = skippedSymlinks)
+        return OperationPlan(
+            items,
+            fastPath,
+            bytes,
+            files,
+            dirCount = dirs,
+            skippedSymlinks = skippedSymlinks,
+            unsafeNames = unsafeNames,
+        )
     }
 
     private suspend fun collectDir(
@@ -85,6 +105,7 @@ class FileOperationPlanner(private val locator: VfsLocator) {
         depth: Int,
         items: MutableList<PlanItem>,
         skippedSymlinks: MutableList<VfsUri>,
+        unsafeNames: MutableList<String>,
         checkpoint: suspend () -> Unit,
         onFile: (Long) -> Unit,
         onDir: () -> Unit,
@@ -110,9 +131,21 @@ class FileOperationPlanner(private val locator: VfsLocator) {
                 Logx.i("Planner", "skip symlink: ${child.uri.path}")
                 continue
             }
+            // v2.9.1（审计 16-🟡1）：`vfs.list()` 回来的名字是**不可信输入**。
+            // `VfsUri.child()` 只做 `path + "/" + name` 的字符串拼接，不拒绝 `..` / `/`；
+            // 一个返回 `../../Download/x` 的服务器（或中间人、配置错误的网关）会让
+            // 「复制 / 移动到我选的目录」实际写到目标目录之外（`.part` 也落在那里）。
+            // 压缩包链路（ArchiveVfs.normalize）与 S3（丢弃含 `/` 的 key）各自设过防，
+            // 这里是所有协议共用的收口，必须同口径：不安全的条目**跳过并汇报**，不生成 PlanItem。
+            val unsafeReason = unsafeChildNameReason(child.name)
+            if (unsafeReason != null) {
+                unsafeNames += child.name
+                Logx.w("Planner", "skip unsafe name ($unsafeReason): ${child.uri.path}")
+                continue
+            }
             val childDest = dest.child(child.name)
             if (child.isDirectory) {
-                collectDir(vfs, child.uri, childDest, depth + 1, items, skippedSymlinks, checkpoint, onFile, onDir)
+                collectDir(vfs, child.uri, childDest, depth + 1, items, skippedSymlinks, unsafeNames, checkpoint, onFile, onDir)
             } else if (!child.isDirectory) {
                 items += PlanItem(child.uri, childDest, isDirectory = false, size = child.size, depth = depth + 1, lastModified = child.lastModified)
                 onFile(child.size.coerceAtLeast(0))
@@ -148,4 +181,23 @@ class FileOperationPlanner(private val locator: VfsLocator) {
         /** 子项循环里「每 N 项检查一次上限」的间隔（[MAX_ITEMS] 的粒度折中：够细，又不至于每项都比一次）。 */
         const val ITEM_LIMIT_CHECK_INTERVAL = 200
     }
+}
+
+/**
+ * 判断「远端列目录 / stat 得来的条目名」能否安全地拼进目标路径；返回 null = 安全，否则是拒绝原因。
+ *
+ * 口径与压缩包、S3 一致（审计 16-🟡1）：绝对路径、`..`、路径分隔符一律不放行 ——
+ * 这些名字拼进 `VfsUri.child()` 后会让写入落到用户选定目录之外，而 `LocalVfs.absolutePath`
+ * 的字符串拼接最终交给内核按真实语义解析 `..`。
+ *
+ * 关于 `\`：本机（Android / Linux）的路径分隔符只有 `/`，`\` 是**合法文件名字符**
+ * （常见于 SFTP / WebDAV 服务器上的 Windows 迁移文件），这里不拒绝，避免把合法文件判成不安全；
+ * `\` 在 SMB 写侧另有既有的 `isSmbChildName` 单独挡住。
+ */
+internal fun unsafeChildNameReason(name: String): String? = when {
+    name.isEmpty() -> "名字为空"
+    name == "." || name == ".." -> "名字是 $name"
+    name.contains('/') -> "名字含路径分隔符"
+    name.any { it == '\u0000' } -> "名字含 NUL 字符"
+    else -> null
 }
