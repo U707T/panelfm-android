@@ -1,6 +1,7 @@
 package com.u707t.panelfm.core.data
 
 import android.content.ContentValues
+import android.database.sqlite.SQLiteDatabase
 import com.u707t.panelfm.core.vfs.VfsUri
 
 /**
@@ -56,6 +57,12 @@ class TabSessionDao(private val db: PanelDb) {
     fun savePane(pane: String, tabs: List<TabSession>, activeIndex: Int?) {
         val dbw = db.writableDatabase
         val active = activeIndex?.let { clampActiveTabIndex(it, tabs.size) } ?: -1
+        // v2.9.1（审计 16-🟡3）：写侧与读侧同口径容错。
+        // 读侧早就用 `runCatching` 读 is_active（老库 / 迁移失败的老库都按「未记录」回落），
+        // 写侧却无条件 put 这一列：列一旦缺失，`insertWithOnConflict` 会在事务内抛
+        // SQLiteException，`endTransaction()` 回滚掉下面的 delete —— 该窗格原有标签组被删、
+        // 新的没写进去，表现是「重启后标签全丢」。缺列时省略这一列，标签本身仍然持久化。
+        val hasActive = hasIsActiveColumn(dbw)
         dbw.beginTransaction()
         try {
             dbw.delete("tab_session", "pane = ?", arrayOf(pane))
@@ -67,7 +74,7 @@ class TabSessionDao(private val db: PanelDb) {
                     put("uri", tab.uri.toString())
                     if (tab.connectionId == null) putNull("connection_id") else put("connection_id", tab.connectionId)
                     put("scroll_index", tab.scrollIndex.coerceAtLeast(0))
-                    put("is_active", if (index == active) 1 else 0)
+                    if (hasActive) put("is_active", if (index == active) 1 else 0)
                     put("updated_at", now)
                 }
                 dbw.insertWithOnConflict("tab_session", null, values, 5 /* CONFLICT_REPLACE */)
@@ -77,6 +84,21 @@ class TabSessionDao(private val db: PanelDb) {
             dbw.endTransaction()
         }
     }
+
+    /**
+     * `tab_session.is_active` 是否存在。
+     *
+     * 只用于「写侧能不能带这一列」：v8 迁移失败的老库里它不存在，`PRAGMA table_info`
+     * 本身也可能因为缺表而返回空游标 —— 两种情况都返回 false（省略该列），与读侧的
+     * `runCatching` 回落是一致的口径。
+     */
+    private fun hasIsActiveColumn(dbw: SQLiteDatabase): Boolean = runCatching {
+        dbw.rawQuery("PRAGMA table_info(tab_session)", null).use { c ->
+            var found = false
+            while (c.moveToNext()) if (c.getString(1) == "is_active") found = true
+            found
+        }
+    }.getOrDefault(false)
 
     /** 读某个窗格的标签页，按 tab_index 升序；非法行跳过。 */
     fun tabsOf(pane: String): List<TabSession> {

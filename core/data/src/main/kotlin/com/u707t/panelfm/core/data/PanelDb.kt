@@ -119,20 +119,7 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
         db.execSQL(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_task_record_task_id ON task_record(task_id)"
         )
-        db.execSQL(
-            """
-            CREATE TABLE tab_session(
-              pane TEXT NOT NULL,
-              tab_index INTEGER NOT NULL,
-              uri TEXT NOT NULL,
-              connection_id INTEGER,
-              scroll_index INTEGER NOT NULL DEFAULT 0,
-              is_active INTEGER NOT NULL DEFAULT 0,
-              updated_at INTEGER NOT NULL DEFAULT 0,
-              PRIMARY KEY(pane, tab_index)
-            )
-            """.trimIndent()
-        )
+        db.execSQL(CREATE_TAB_SESSION)
         db.execSQL(
             """
             CREATE TABLE known_host(
@@ -146,15 +133,7 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
             )
             """.trimIndent()
         )
-        db.execSQL(
-            """
-            CREATE TABLE preview_pref(
-              ext TEXT PRIMARY KEY,
-              handler_id TEXT NOT NULL,
-              chosen_at INTEGER NOT NULL DEFAULT 0
-            )
-            """.trimIndent()
-        )
+        db.execSQL(CREATE_PREVIEW_PREF)
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -242,10 +221,27 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
         }
         if (oldVersion < 8) {
             // 标签页活动下标（审计 🔵6）：`tab_session` 补 is_active。
-            // 加法式迁移（带 DEFAULT，老行 = 0 = 「未记录」）—— 不丢已有标签页数据；
-            // 老库升级后半途失败也只是这一列缺失，DAO 侧按「未记录」回落，不影响恢复。
-            // 注意：ALTER TABLE 不支持 IF NOT EXISTS，重复列用 runCatching 吞掉（与 v5 同口径）。
-            runCatching {
+            //
+            // v2.9.1（审计 16-🟡3）：旧实现用 `runCatching` 吞掉 ALTER 失败，而 onUpgrade
+            // **正常返回**就意味 SQLiteOpenHelper 把 user_version 推进到 8 —— 列没加上就再也
+            // 没有重试机会。此后每次 `savePane` 都会在事务内抛 SQLiteException，`endTransaction()`
+            // 回滚掉「先删后插」的第一步 → 该窗格原有标签组被删掉、新的没写进库（重启后标签全丢）。
+            //
+            // 现在的口径（与 v7 的 table_info 探测一致）：
+            //  ① 先自愈建表：历史库若缺 `tab_session` / `preview_pref`（`onUpgrade` 过去从不建表），
+            //     ALTER 必然失败，而抛异常会让整个库打不开 —— `IF NOT EXISTS` 对已有表无副作用，
+            //     缺表则补齐（列已含 is_active，于是下面的 ALTER 自然跳过）；
+            //  ② 用 `PRAGMA table_info` 探测列，只在缺列时 ALTER（重复列不会再走到这里）；
+            //  ③ ALTER 失败**不吞**：让 onUpgrade 抛出 → SQLiteOpenHelper 回滚本次迁移
+            //     （DDL 与 user_version 一起回滚），下次打开重新尝试，而不是带着缺列的 schema 前进。
+            db.execSQL(CREATE_TAB_SESSION)
+            db.execSQL(CREATE_PREVIEW_PREF)
+            val present = db.rawQuery("PRAGMA table_info(tab_session)", null).use { cursor ->
+                var found = false
+                while (cursor.moveToNext()) if (cursor.getString(1) == "is_active") found = true
+                found
+            }
+            if (!present) {
                 db.execSQL("ALTER TABLE tab_session ADD COLUMN is_active INTEGER NOT NULL DEFAULT 0")
             }
         }
@@ -264,5 +260,31 @@ class PanelDb(context: Context) : SQLiteOpenHelper(context, "panel.db", null, DB
          * `ALTER TABLE tab_session ADD COLUMN is_active INTEGER NOT NULL DEFAULT 0`
          */
         const val DB_VERSION = 8
+
+        /**
+         * `tab_session` 建表语句：`onCreate`（新装库）与 v8 迁移的自愈（历史缺表）共用同一份，
+         * 避免两处 schema 漂移。带 `IF NOT EXISTS`：自愈时表已存在就是空操作。
+         */
+        val CREATE_TAB_SESSION: String = """
+            CREATE TABLE IF NOT EXISTS tab_session(
+              pane TEXT NOT NULL,
+              tab_index INTEGER NOT NULL,
+              uri TEXT NOT NULL,
+              connection_id INTEGER,
+              scroll_index INTEGER NOT NULL DEFAULT 0,
+              is_active INTEGER NOT NULL DEFAULT 0,
+              updated_at INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY(pane, tab_index)
+            )
+        """.trimIndent()
+
+        /** `preview_pref` 建表语句（同一份用于 `onCreate` 与自愈；过去 `onUpgrade` 从不建它）。 */
+        val CREATE_PREVIEW_PREF: String = """
+            CREATE TABLE IF NOT EXISTS preview_pref(
+              ext TEXT PRIMARY KEY,
+              handler_id TEXT NOT NULL,
+              chosen_at INTEGER NOT NULL DEFAULT 0
+            )
+        """.trimIndent()
     }
 }
