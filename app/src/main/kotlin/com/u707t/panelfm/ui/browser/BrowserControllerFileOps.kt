@@ -290,21 +290,33 @@ fun BrowserController.resolveRenameConflict(action: String) {
                     //  ① rename target→tmp 失败：一个文件都没动（target 原名、from 原名）；
                     //  ② rename from→target 失败：把 tmp 改回原名；连改回都失败时如实告知临时名；
                     //  ③ 删除 tmp 失败：改名已生效，只是多留一份副本（隐藏文件，可手动删）。
-                    val tmp = conflict.target.parent?.child(".panelfm.delete.${System.currentTimeMillis()}")
-                        ?: throw VfsException.ProtocolError("无法重命名：目标目录不可用")
+                    //
+                    // ⚠️ `rename` 的 Boolean **必须当失败处理**：WebDavVfs（409 → false）、
+                    // SmbVfs（跨 share → false）、S3Vfs（跨 bucket / 无 key → false）都是
+                    // 「返回 false 而不抛异常」。旧写法忽略它 → 目标没改名却继续下一步，
+                    // 最后还会谎报「已删除同名文件并完成重命名」。
+                    val tmp = uniqueTempTarget(vfs, conflict.target, ".panelfm.delete")
+                        ?: throw VfsException.ProtocolError("无法重命名：目标目录不可用，或临时名已被占用")
                     withContext(container.dispatchers.vfs) {
-                        // ① 目标 → 临时名
-                        vfs.rename(conflict.target, tmp)
+                        // ① 目标 → 临时名（false = 服务器不支持/拒绝，此时一个文件都没动）
+                        if (!vfs.rename(conflict.target, tmp)) {
+                            throw VfsException.ProtocolError(
+                                "无法重命名：服务器不允许把「${conflict.target.name}」先改为临时名（未改动任何文件）"
+                            )
+                        }
                         try {
                             // ② 源 → 目标名
-                            vfs.rename(conflict.from, conflict.target)
+                            if (!vfs.rename(conflict.from, conflict.target)) {
+                                throw VfsException.ProtocolError("服务器拒绝重命名（可能需要服务端复制，或跨目录 / 跨共享）")
+                            }
                         } catch (e: Exception) {
-                            val restored = runCatching { vfs.rename(tmp, conflict.target) }.isSuccess
+                            // 回滚也要看返回值：false = 没改回去，不能当成功
+                            val restored = runCatching { vfs.rename(tmp, conflict.target) }.getOrDefault(false)
                             if (!restored) {
                                 Logx.w("Browser", "rename delete-branch rollback failed: ${conflict.target.path} -> ${tmp.path}", e)
                                 throw VfsException.ProtocolError(
                                     "重命名失败（${(e as? VfsException)?.userMessage ?: e.message}）；" +
-                                        "原同名文件仍在，已保留为「${tmp.name}」，请手动改回原名"
+                                        "原同名文件仍在，已保留为隐藏文件「${tmp.name}」，请手动改回原名"
                                 )
                             }
                             throw e
@@ -322,8 +334,10 @@ fun BrowserController.resolveRenameConflict(action: String) {
                         false
                     }
                     showStatus(
+                        // 残留的是 `.` 开头的隐藏文件：默认「不显示隐藏文件」时列表里看不到，
+                        // 所以提示必须写清要打开该设置（否则「可手动删除」是一句空指引）
                         if (removed) "已删除同名文件并完成重命名"
-                        else "已重命名为「${conflict.target.name}」；原同名文件未删除，保留为「${tmp.name}」（可手动删除）"
+                        else "已重命名为「${conflict.target.name}」；原同名文件未删除，保留为隐藏文件「${tmp.name}」（打开「显示隐藏文件」后可见，可手动删除）"
                     )
                 }
                 "backup" -> {
@@ -342,6 +356,35 @@ fun BrowserController.resolveRenameConflict(action: String) {
 }
 
 fun BrowserController.dismissRenameConflict() = update { it.copy(renameConflict = null) }
+
+/** 临时名最多尝试几个后缀（`<prefix>.<millis>`、`<prefix>.<millis>-1`、`-2`）。 */
+private const val TEMP_NAME_ATTEMPTS = 3
+
+/**
+ * 在 [siblingOf] 所在目录里挑一个**当前不存在**的临时名（「删除目标」与「交换」这类多步改名用）。
+ *
+ * 为什么不用固定 `<prefix>.<millis>`：上次失败留下的同名残留、或同一毫秒内重复触发，
+ * 会让第一步 `rename(target → tmp)` 直接失败（WebDAV 用 `Overwrite: F`、SMB 也不覆盖），
+ * 于是一个本可成功的「删除目标 + 改名」被一个残留名挡住。这里先探测、被占用就换后缀。
+ *
+ * @return null = 没有父目录（目标是根）或三个候选名都被占用 —— 调用方按「无法重命名」处理。
+ */
+private suspend fun BrowserController.uniqueTempTarget(
+    vfs: VirtualFileSystem,
+    siblingOf: VfsUri,
+    prefix: String,
+): VfsUri? {
+    val parent = siblingOf.parent ?: return null
+    val base = "$prefix.${System.currentTimeMillis()}"
+    for (attempt in 0 until TEMP_NAME_ATTEMPTS) {
+        val candidate = parent.child(if (attempt == 0) base else "$base-$attempt")
+        // stat 成功 = 名字被占用，换下一个；NotFound（以及连 stat 都失败）按「可用」继续，
+        // 真正的错误交给后面的 rename / delete 报出来。
+        val taken = runCatching { withContext(container.dispatchers.vfs) { vfs.stat(candidate) } }.isSuccess
+        if (!taken) return candidate
+    }
+    return null
+}
 
 /**
  * 批量重命名（执行段）：**两步法** + 长操作（进度 / 取消 / 异常兜底）。
