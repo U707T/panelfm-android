@@ -23,8 +23,8 @@ import com.u707t.panelfm.core.vfs.VirtualFileSystem
 import com.u707t.panelfm.core.vfs.deleteTolerant
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.apache.sshd.sftp.client.SftpClient
 import org.apache.sshd.sftp.common.SftpConstants
 import org.apache.sshd.sftp.common.SftpException
@@ -71,6 +71,14 @@ class SftpVfs(
 
     private val session = SftpSession(cfg, env, hostKeys)
 
+    /**
+     * 元数据锁的等待上限（毫秒）。
+     *
+     * 取连接超时设置并夹在 30–120 秒：FTP 的控制锁等待上限就是 30 秒
+     * （`FtpVfs.acquireControlLock`），两个协议的「忙 / 无响应」体感应当一致。
+     */
+    private val metaWaitMs: Long = cfg.timeoutMs.coerceIn(30_000L, 120_000L)
+
     override suspend fun connect() {
         _state.value = VfsState.Connecting
         try {
@@ -85,8 +93,30 @@ class SftpVfs(
 
     // ------------------------------------------------------------------ 元数据
 
+    /**
+     * 元数据操作的串行锁（同一时刻只有一个请求跑在共享 channel 上）。
+     *
+     * 等待上限与 FTP 控制连接（`FtpVfs.acquireControlLock`）同口径（审计 16-🟡2）：
+     * 断流时持锁方可能卡在阻塞读上，协程取消打断不了它；不给等待上限的话，
+     * 所有后续元数据请求会一起挂在 `withLock` 里 —— `TransferTask.run()` 不返回，
+     * 目标目录锁不释放，同目录的后续任务全部排队，只能杀进程。
+     * 超时后让调用方以明确的网络错误结束，而不是无限等待。
+     */
+    private suspend fun <T> withMeta(block: suspend () -> T): T {
+        withTimeoutOrNull(metaWaitMs) { session.metaMutex.lock() }
+            ?: throw VfsException.Network(
+                VfsException.Network.Kind.TIMEOUT,
+                "SFTP 元数据操作无响应（等待 ${metaWaitMs / 1000} 秒，会话可能已断流），请重试",
+            )
+        try {
+            return block()
+        } finally {
+            session.metaMutex.unlock()
+        }
+    }
+
     override suspend fun list(uri: VfsUri, options: ListOptions): List<FileMetadata> =
-        session.metaMutex.withLock {
+        withMeta {
             val client = session.meta()
             withContext(env.dispatchers.vfs) {
                 val entries = try {
@@ -105,7 +135,7 @@ class SftpVfs(
             }
         }
 
-    override suspend fun stat(uri: VfsUri): FileMetadata = session.metaMutex.withLock {
+    override suspend fun stat(uri: VfsUri): FileMetadata = withMeta {
         val client = session.meta()
         withContext(env.dispatchers.vfs) {
             if (uri.isRoot) {
@@ -150,7 +180,7 @@ class SftpVfs(
 
     // ------------------------------------------------------------------ 写操作
 
-    override suspend fun mkdir(uri: VfsUri, parents: Boolean) = session.metaMutex.withLock {
+    override suspend fun mkdir(uri: VfsUri, parents: Boolean) = withMeta {
         val client = session.meta()
         withContext(env.dispatchers.vfs) {
             if (parents) {
@@ -205,7 +235,7 @@ class SftpVfs(
     }
 
     override suspend fun delete(uris: List<VfsUri>, onProgress: ProgressCallback?): Unit =
-        session.metaMutex.withLock {
+        withMeta {
             val client = session.meta()
             withContext(env.dispatchers.vfs) {
                 // v2.7.6（审计 🟡5）：逐项继续，单项失败不中止整批。
@@ -227,7 +257,7 @@ class SftpVfs(
         }
     }
 
-    override suspend fun rename(from: VfsUri, to: VfsUri): Boolean = session.metaMutex.withLock {
+    override suspend fun rename(from: VfsUri, to: VfsUri): Boolean = withMeta {
         val client = session.meta()
         withContext(env.dispatchers.vfs) {
             try {
@@ -239,7 +269,7 @@ class SftpVfs(
         }
     }
 
-    override suspend fun setPermissions(uri: VfsUri, mode: Int) = session.metaMutex.withLock {
+    override suspend fun setPermissions(uri: VfsUri, mode: Int) = withMeta {
         val client = session.meta()
         withContext(env.dispatchers.vfs) {
             try {
@@ -251,7 +281,7 @@ class SftpVfs(
     }
 
     /** MT「保留文件时间」：SFTP 的 mtime 走 setStat（SSH_FXP_SETSTAT）。 */
-    override suspend fun setModified(uri: VfsUri, epochMillis: Long) = session.metaMutex.withLock {
+    override suspend fun setModified(uri: VfsUri, epochMillis: Long) = withMeta {
         val client = session.meta()
         withContext(env.dispatchers.vfs) {
             try {

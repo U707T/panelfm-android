@@ -13,6 +13,7 @@ import org.apache.sshd.client.session.ClientSession
 import org.apache.sshd.client.session.forward.ExplicitPortForwardingTracker
 import org.apache.sshd.common.SshException
 import org.apache.sshd.common.util.net.SshdSocketAddress
+import org.apache.sshd.core.CoreModuleProperties
 import org.apache.sshd.sftp.client.SftpClient
 import org.apache.sshd.sftp.client.SftpClientFactory
 import java.net.SocketAddress
@@ -23,6 +24,13 @@ import kotlin.random.Random
 /**
  * SFTP 会话：一个 SSH 会话 + 一个元数据用 SFTP channel；
  * 传输流（openRead/openWrite）各开独立 channel，避免大文件阻塞列目录。
+ *
+ * **数据面超时（审计 16-🟡2）**：MINA SSHD 默认不给 SSH 会话设任何空闲 / 读超时，
+ * 网络被静默掐断（Wi‑Fi 切 4G、NAS 休眠、NAT 表项过期）时 `readDir` / `lstat` / `remove`
+ * 会永远停在 socket 读上 —— 协程取消打断不了阻塞 IO，`TransferTask.run()` 不返回，
+ * 目标目录锁也就不会释放，后续同目录任务全部排队。这里按 FTP（`connectTimeout` /
+ * `defaultTimeout`）与 SMB（`withSoTimeout`）同口径给会话设上界：
+ * 见 [applyDataTimeouts]。
  *
  * 跳板机：先在堡垒机上开 local port forwarding（direct-tcpip），再把目标连接指向 127.0.0.1:本地端口，
  * 从而支持多级跳板链。
@@ -43,6 +51,24 @@ internal class SftpSession(
 
     private val connectMutex = Mutex()
     val metaMutex = Mutex()
+
+    /**
+     * 给 SSH 会话设数据面上界（审计 16-🟡2）。只设握手超时（`connect().verify(timeout)`）不够：
+     * 那只管建连，管不住之后的每一次 `readDir` / `read`。
+     *
+     *  - `NIO2_READ_TIMEOUT`：socket 上**多久没有收到任何字节**就关闭会话。断流后阻塞中的读
+     *    会以 IOException 结束，由 `mapSftp` 映射成网络错误 —— 这是唯一能打断阻塞读的手段
+     *    （协程取消做不到）。取值 `cfg.timeoutMs` 并有 30–120 秒的上下限：20 秒（默认设置）
+     *    对跨公网的 NAS 太紧，2 分钟以上又等于没有上界。
+     *  - `HEARTBEAT_INTERVAL`：定期发 keepalive，既能救回「空闲超时」的误杀（空闲会话不再
+     *    因为没流量被判死链），也让真正断掉的链路在若干次无应答后断开。
+     *  - `HEARTBEAT_NO_REPLY_MAX` 沿用 MINA 默认（3 次）—— 不给服务器无限沉默的权利。
+     */
+    private fun applyDataTimeouts(client: SshClient) {
+        val idle = cfg.timeoutMs.coerceIn(MIN_DATA_IDLE_MS, MAX_DATA_IDLE_MS)
+        CoreModuleProperties.NIO2_READ_TIMEOUT.set(client, Duration.ofMillis(idle))
+        CoreModuleProperties.HEARTBEAT_INTERVAL.set(client, Duration.ofMillis(HEARTBEAT_MS))
+    }
 
     suspend fun connect() {
         connectMutex.withLock {
@@ -72,6 +98,7 @@ internal class SftpSession(
             cfg.jumpHost?.let { jump ->
                 val jc = SshClient.setUpDefaultClient()
                 ownedJumpClient = jc
+                applyDataTimeouts(jc)
                 val jumpVerifier = TofuServerKeyVerifier(hostKeys, jump.host, jump.port)
                 jc.serverKeyVerifier = jumpVerifier
                 jc.start()
@@ -120,6 +147,7 @@ internal class SftpSession(
             // ---- 目标连接
             val client = SshClient.setUpDefaultClient()
             ownedClient = client
+            applyDataTimeouts(client)
             val verifier = TofuServerKeyVerifier(hostKeys, cfg.host, cfg.port)
             client.serverKeyVerifier = verifier
             client.start()
@@ -246,3 +274,12 @@ internal class SftpSession(
         }
     }
 }
+
+/** 数据面空闲读超时下限：太小（默认设置 20 秒）会在慢速公网 / 休眠唤醒后的 NAS 上频繁误杀。 */
+private const val MIN_DATA_IDLE_MS = 30_000L
+
+/** 数据面空闲读超时上限：再长就等于没有上界，「取消」要等太久。 */
+private const val MAX_DATA_IDLE_MS = 120_000L
+
+/** keepalive 间隔：保证空闲会话不被读超时误杀，同时让死链在几次无应答后断开。 */
+private const val HEARTBEAT_MS = 15_000L
