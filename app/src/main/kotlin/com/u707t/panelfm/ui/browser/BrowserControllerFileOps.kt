@@ -280,11 +280,51 @@ fun BrowserController.resolveRenameConflict(action: String) {
                     showStatus("已交换文件名")
                 }
                 "delete" -> {
+                    // 「删除目标」是本函数唯一**主动销毁一份现存文件**的分支（审计 15-🟡2）。
+                    // 旧实现先 `delete(target)` 再 `rename(from→target)`：第二步失败（远端掉线、
+                    // WebDAV/SMB 拒绝覆盖、rename 需服务端复制）时目标已被永久删除 —— 没进回收站、
+                    // 没有副本、源还停在原名，用户只看到「重命名失败」。
+                    //
+                    // 改成与 "swap" 同口径的三步法：目标先改成临时名，源成功落到目标名之后
+                    // 才真正删除临时名。逐步失败都不会「两份都没了」：
+                    //  ① rename target→tmp 失败：一个文件都没动（target 原名、from 原名）；
+                    //  ② rename from→target 失败：把 tmp 改回原名；连改回都失败时如实告知临时名；
+                    //  ③ 删除 tmp 失败：改名已生效，只是多留一份副本（隐藏文件，可手动删）。
+                    val tmp = conflict.target.parent?.child(".panelfm.delete.${System.currentTimeMillis()}")
+                        ?: throw VfsException.ProtocolError("无法重命名：目标目录不可用")
                     withContext(container.dispatchers.vfs) {
-                        vfs.delete(listOf(conflict.target))
-                        vfs.rename(conflict.from, conflict.target)
+                        // ① 目标 → 临时名
+                        vfs.rename(conflict.target, tmp)
+                        try {
+                            // ② 源 → 目标名
+                            vfs.rename(conflict.from, conflict.target)
+                        } catch (e: Exception) {
+                            val restored = runCatching { vfs.rename(tmp, conflict.target) }.isSuccess
+                            if (!restored) {
+                                Logx.w("Browser", "rename delete-branch rollback failed: ${conflict.target.path} -> ${tmp.path}", e)
+                                throw VfsException.ProtocolError(
+                                    "重命名失败（${(e as? VfsException)?.userMessage ?: e.message}）；" +
+                                        "原同名文件仍在，已保留为「${tmp.name}」，请手动改回原名"
+                                )
+                            }
+                            throw e
+                        }
                     }
-                    showStatus("已删除同名文件并完成重命名")
+                    // ③ 改名已经生效，这一步只是清理旧目标；失败也不能谎报成功或把源改回去。
+                    // 取消要原样上抛（与事务语义无关），其余异常降级成「副本残留」的提示。
+                    val removed = try {
+                        withContext(container.dispatchers.vfs) { vfs.delete(listOf(tmp)) }
+                        true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Logx.w("Browser", "delete of superseded target failed: ${tmp.path}", e)
+                        false
+                    }
+                    showStatus(
+                        if (removed) "已删除同名文件并完成重命名"
+                        else "已重命名为「${conflict.target.name}」；原同名文件未删除，保留为「${tmp.name}」（可手动删除）"
+                    )
                 }
                 "backup" -> {
                     withContext(container.dispatchers.vfs) {
