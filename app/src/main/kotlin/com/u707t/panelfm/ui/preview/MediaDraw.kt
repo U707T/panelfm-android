@@ -46,6 +46,14 @@ import com.u707t.panelfm.core.ui.MtVectorIcon
 import kotlin.math.cos
 import kotlin.math.sin
 
+/** 播放器 overlay 强调色：所有主题的 primary 在深色画面上保持可读。 */
+@Composable
+internal fun mediaAccent(): Color = androidx.compose.ui.graphics.lerp(
+    MaterialTheme.colorScheme.primary,
+    Color.White,
+    0.45f,
+)
+
 /** 图标按钮：固定触控尺寸 + 矢量绘制内容（禁用整体降透明度） */
 @Composable
 internal fun IconButton(

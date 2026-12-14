@@ -30,6 +30,7 @@ internal class MediaGlyph(
     val strokes: Boolean = false,
     val fill: Boolean = false,
     val strokeWidth: Float = 1.85f,
+    val digits: String? = null,
 )
 
 internal object MediaIcons {

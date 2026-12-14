@@ -3,15 +3,6 @@ package com.u707t.panelfm.ui.preview
 import java.util.Locale
 import kotlin.math.roundToLong
 
-internal fun clock(ms: Long): String {
-    val seconds = (ms / 1000).coerceAtLeast(0)
-    val h = seconds / 3600
-    val m = seconds / 60 % 60
-    val s = seconds % 60
-    return if (h > 0) "%d:%02d:%02d".format(Locale.ROOT, h, m, s)
-    else "%d:%02d".format(Locale.ROOT, m, s)
-}
-
 /** 时间列等宽，跨过 9:59 或 59:59 时轨道和手指的对应关系不变。 */
 internal fun elapsedLabel(positionMs: Long, durationMs: Long): String {
     val elapsed = clock(positionMs)
