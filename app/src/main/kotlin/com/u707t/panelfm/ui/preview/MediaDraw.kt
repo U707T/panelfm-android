@@ -1,11 +1,14 @@
 package com.u707t.panelfm.ui.preview
 
 // ================================================================================================
-// MediaScreen 拆分（2026-10-08 重审 §2）：播放器的矢量绘制与轻控件
+// MediaScreen 拆分（2026-10-08 重审 §2）：播放器的轻控件
 //  - IconButton：底栏图标按钮（固定触控尺寸 + 禁用/关闭态降透明度）
-//  - 8 个 DrawScope 图标：播放 / 暂停 / 上一下一集 / ±10s·15s / 锁 / 喇叭 / 随机 / 播放列表
 //  - LevelPanel + LevelIcons：音量 / 亮度中央浮层（与 IRIS 逐项同规格）
 //  - clock：秒表格式（m:ss / h:mm:ss）；PlayerSlider 在 MediaChrome.kt
+//
+// 图标本体统一在 MediaPlayerIcons.kt（矢量路径，24 网格）。这里曾有一份
+// 「drawPlay / drawSkip / drawReplay …」的旧绘制实现，和矢量图标各画一套时容易改漏一处，
+// 已随本轮重绘一并删除（几何改由 tools/icons/glyphs.py 生成）。
 // ================================================================================================
 
 import androidx.compose.foundation.Canvas
@@ -29,14 +32,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.semantics.Role
@@ -44,8 +41,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.u707t.panelfm.core.ui.MtIcon
 import com.u707t.panelfm.core.ui.MtVectorIcon
-import kotlin.math.cos
-import kotlin.math.sin
 
 /** 播放器 overlay 强调色：所有主题的 primary 在深色画面上保持可读。 */
 @Composable
@@ -80,201 +75,6 @@ internal fun IconButton(
                 .fillMaxSize()
                 .alpha(if (!enabled) 0.35f else if (dim) 0.55f else 1f),
         ) { draw() }
-    }
-}
-
-/** 播放 ▲：圆润三角，保持旧布局，只更新 glyph。 */
-internal fun DrawScope.drawPlay() {
-    val w = size.width
-    val h = size.height
-    val p = Path().apply {
-        moveTo(w * 0.27f, h * 0.18f)
-        cubicTo(w * 0.27f, h * 0.12f, w * 0.34f, h * 0.09f, w * 0.39f, h * 0.13f)
-        lineTo(w * 0.80f, h * 0.43f)
-        cubicTo(w * 0.86f, h * 0.46f, w * 0.86f, h * 0.54f, w * 0.80f, h * 0.57f)
-        lineTo(w * 0.39f, h * 0.87f)
-        cubicTo(w * 0.34f, h * 0.91f, w * 0.27f, h * 0.88f, w * 0.27f, h * 0.82f)
-        close()
-    }
-    drawPath(p, Color.White)
-}
-
-/** 暂停 ‖ */
-internal fun DrawScope.drawPause() {
-    val w = size.width
-    val h = size.height
-    val barW = w * 0.22f
-    drawRoundRect(
-        color = Color.White,
-        topLeft = Offset(w * 0.22f, h * 0.15f),
-        size = Size(barW, h * 0.70f),
-        cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW * 0.25f),
-    )
-    drawRoundRect(
-        color = Color.White,
-        topLeft = Offset(w * 0.56f, h * 0.15f),
-        size = Size(barW, h * 0.70f),
-        cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW * 0.25f),
-    )
-}
-
-/** 上一集 |◀ / 下一集 ▶| */
-internal fun DrawScope.drawSkip(next: Boolean) {
-    val w = size.width
-    val h = size.height
-    val tri = Path().apply {
-        if (next) {
-            moveTo(w * 0.20f, h * 0.20f)
-            lineTo(w * 0.70f, h * 0.5f)
-            lineTo(w * 0.20f, h * 0.80f)
-        } else {
-            moveTo(w * 0.80f, h * 0.20f)
-            lineTo(w * 0.30f, h * 0.5f)
-            lineTo(w * 0.80f, h * 0.80f)
-        }
-        close()
-    }
-    drawPath(tri, Color.White)
-    val barX = if (next) w * 0.76f else w * 0.16f
-    drawRoundRect(
-        color = Color.White,
-        topLeft = Offset(barX, h * 0.22f),
-        size = Size(w * 0.09f, h * 0.56f),
-        cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.03f),
-    )
-}
-
-/** ↺10 / 15↻：圆弧箭头 + 中间数字 */
-internal fun DrawScope.drawReplay(forward: Boolean, seconds: String) {
-    val w = size.width
-    val h = size.height
-    val stroke = Stroke(width = w * 0.09f, cap = StrokeCap.Round)
-    val inset = w * 0.16f
-    val arcSize = Size(w - inset * 2, h - inset * 2)
-    val rectTopLeft = Offset(inset, inset)
-    val startAngle = if (forward) -50f else 230f
-    val sweep = if (forward) 290f else -290f
-    drawArc(
-        color = Color.White,
-        startAngle = startAngle,
-        sweepAngle = sweep,
-        useCenter = false,
-        topLeft = rectTopLeft,
-        size = arcSize,
-        style = stroke,
-    )
-    // 箭头（在弧的终点，沿切线方向）
-    val cx = inset + arcSize.width / 2f
-    val cy = inset + arcSize.height / 2f
-    val r = arcSize.width / 2f
-    val endAngle = Math.toRadians((startAngle + sweep).toDouble())
-    val ex = cx + r * cos(endAngle).toFloat()
-    val ey = cy + r * sin(endAngle).toFloat()
-    val tangent = endAngle + (if (sweep > 0) Math.PI / 2 else -Math.PI / 2)
-    val tx = cos(tangent).toFloat()
-    val ty = sin(tangent).toFloat()
-    val arrow = Path().apply {
-        moveTo(ex + tx * w * 0.14f, ey + ty * h * 0.14f)
-        lineTo(ex - ty * w * 0.11f, ey + tx * w * 0.11f)
-        lineTo(ex + ty * w * 0.11f, ey - tx * w * 0.11f)
-        close()
-    }
-    drawPath(arrow, Color.White)
-    // 数字（居中）
-    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            color = android.graphics.Color.WHITE
-            textSize = w * 0.37f
-        textAlign = android.graphics.Paint.Align.CENTER
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-        isFakeBoldText = true
-    }
-    drawContext.canvas.nativeCanvas.drawText(
-        seconds,
-        cx,
-        cy - (paint.descent() + paint.ascent()) / 2f,
-        paint,
-    )
-}
-
-/** 锁 / 开锁 */
-internal fun DrawScope.drawLock(locked: Boolean) {
-    val w = size.width
-    val h = size.height
-    val body = androidx.compose.ui.geometry.RoundRect(
-        left = w * 0.24f, top = h * 0.44f, right = w * 0.76f, bottom = h * 0.88f,
-        cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.10f),
-    )
-    drawRoundRect(
-        color = Color.White,
-        topLeft = Offset(body.left, body.top),
-        size = Size(body.right - body.left, body.bottom - body.top),
-        cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.10f),
-    )
-    drawArc(
-        color = Color.White,
-        startAngle = 180f,
-        sweepAngle = 180f,
-        useCenter = false,
-        topLeft = Offset(w * 0.34f, h * 0.16f),
-        size = Size(w * 0.32f, h * 0.44f),
-        style = Stroke(width = w * 0.10f, cap = StrokeCap.Round),
-    )
-    // 锁孔
-    drawCircle(
-        color = if (locked) Color(0xFF212121) else Color.Transparent,
-        radius = w * 0.05f,
-        center = Offset(w * 0.5f, h * 0.63f),
-    )
-}
-
-/** 喇叭 / 静音 */
-internal fun DrawScope.drawSpeaker(muted: Boolean) {
-    val w = size.width
-    val h = size.height
-    val body = Path().apply {
-        moveTo(w * 0.12f, h * 0.36f)
-        lineTo(w * 0.30f, h * 0.36f)
-        lineTo(w * 0.52f, h * 0.18f)
-        lineTo(w * 0.52f, h * 0.82f)
-        lineTo(w * 0.30f, h * 0.64f)
-        lineTo(w * 0.12f, h * 0.64f)
-        close()
-    }
-    drawPath(body, Color.White)
-    if (muted) {
-        drawLine(
-            color = Color.White,
-            start = Offset(w * 0.62f, h * 0.34f),
-            end = Offset(w * 0.86f, h * 0.66f),
-            strokeWidth = w * 0.09f,
-            cap = StrokeCap.Round,
-        )
-        drawLine(
-            color = Color.White,
-            start = Offset(w * 0.86f, h * 0.34f),
-            end = Offset(w * 0.62f, h * 0.66f),
-            strokeWidth = w * 0.09f,
-            cap = StrokeCap.Round,
-        )
-    } else {
-        drawArc(
-            color = Color.White,
-            startAngle = -50f,
-            sweepAngle = 100f,
-            useCenter = false,
-            topLeft = Offset(w * 0.42f, h * 0.30f),
-            size = Size(w * 0.28f, h * 0.40f),
-            style = Stroke(width = w * 0.08f, cap = StrokeCap.Round),
-        )
-        drawArc(
-            color = Color.White,
-            startAngle = -50f,
-            sweepAngle = 100f,
-            useCenter = false,
-            topLeft = Offset(w * 0.40f, h * 0.16f),
-            size = Size(w * 0.46f, h * 0.68f),
-            style = Stroke(width = w * 0.08f, cap = StrokeCap.Round),
-        )
     }
 }
 
@@ -383,71 +183,6 @@ private object LevelIcons {
         paths = listOf("M20 8.69V6c0-1.1-.9-2-2-2h-2.69l-1.9-1.9c-.78-.78-2.05-.78-2.83 0L8.69 4H6c-1.1 0-2 .9-2 2v2.69l-1.9 1.9c-.78.78-.78 2.05 0 2.83l1.9 1.9V18c0 1.1.9 2 2 2h2.69l1.9 1.9c.78.78 2.05.78 2.83 0l1.9-1.9H18c1.1 0 2-.9 2-2v-2.69l1.9-1.9c.78-.78.78-2.05 0-2.83L20 8.69zM12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6 6 2.69 6 6-2.69 6-6 6zm0-10c-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4-1.79-4-4-4z"),
         viewport = 24f,
     )
-}
-
-/**
- * 随机播放：两条 **S 形交叉箭头**（照 IRIS 的 `shuffle_rounded` 观感）。
- *
- * 旧版是「两条横线 + 中间一个 X + 两个箭头」拼出来的，接近乱线 —— 重画为
- * 左右各一条平滑曲线、在中间交叉后接到末端「＞」箭头，远看就是一个标准的随机图标。
- */
-internal fun DrawScope.drawShuffle() {
-    val w = size.width
-    val h = size.height
-    val st = w * 0.085f
-    val stroke = Stroke(width = st, cap = StrokeCap.Round)
-    // 左上 → 右下的 S 曲线
-    drawPath(
-        Path().apply {
-            moveTo(w * 0.08f, h * 0.30f)
-            cubicTo(w * 0.36f, h * 0.30f, w * 0.44f, h * 0.70f, w * 0.70f, h * 0.70f)
-            lineTo(w * 0.80f, h * 0.70f)
-        },
-        Color.White,
-        style = stroke,
-    )
-    // 左下 → 右上的 S 曲线
-    drawPath(
-        Path().apply {
-            moveTo(w * 0.08f, h * 0.70f)
-            cubicTo(w * 0.36f, h * 0.70f, w * 0.44f, h * 0.30f, w * 0.70f, h * 0.30f)
-            lineTo(w * 0.80f, h * 0.30f)
-        },
-        Color.White,
-        style = stroke,
-    )
-    // 末端「＞」箭头
-    fun head(y: Float) {
-        drawLine(Color.White, Offset(w * 0.92f, y), Offset(w * 0.76f, y - h * 0.13f), strokeWidth = st, cap = StrokeCap.Round)
-        drawLine(Color.White, Offset(w * 0.92f, y), Offset(w * 0.76f, y + h * 0.13f), strokeWidth = st, cap = StrokeCap.Round)
-    }
-    head(h * 0.70f)
-    head(h * 0.30f)
-}
-
-/** 播放列表：三条横线 + 右下播放三角（照 playlist_play 的通用观感） */
-internal fun DrawScope.drawPlaylist() {
-    val w = size.width
-    val h = size.height
-    val lh = h * 0.08f
-    fun line(y: Float, x2: Float) {
-        drawRoundRect(
-            color = Color.White,
-            topLeft = Offset(w * 0.06f, y),
-            size = Size(w * (x2 - 0.06f), lh),
-            cornerRadius = androidx.compose.ui.geometry.CornerRadius(lh / 2),
-        )
-    }
-    line(h * 0.22f, 0.94f)
-    line(h * 0.46f, 0.94f)
-    line(h * 0.70f, 0.50f)
-    val tri = Path().apply {
-        moveTo(w * 0.55f, h * 0.56f)
-        lineTo(w * 0.94f, h * 0.76f)
-        lineTo(w * 0.55f, h * 0.96f)
-        close()
-    }
-    drawPath(tri, Color.White)
 }
 
 /** 秒表格式：m:ss / h:mm:ss */

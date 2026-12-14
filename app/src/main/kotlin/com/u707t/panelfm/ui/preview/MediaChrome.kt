@@ -204,7 +204,7 @@ internal fun PlayerSlider(
 }
 
 /**
- * 悬浮顶栏：← / 文件名 / ⋮（倍速 · 循环 · 画面 · 静音）。
+ * 悬浮顶栏：← / 文件名 / ⋮（倍速 · 循环 · 播放列表 · 画面 · 静音）。
  *
  * 菜单开合状态由页面持有（[menuOpen] 参与「控制层自动隐藏」判定——菜单打开时不许收起），
  * 不能内化在本组件里；其余参数都是「当前值 + 变更回调」。
@@ -223,6 +223,9 @@ internal fun MediaTopBar(
     onResizeModeChange: (Int) -> Unit,
     muted: Boolean,
     onToggleMute: () -> Unit,
+    /** 播放列表入口（底栏已改 5 键，面板从这里打开） */
+    onOpenPlaylist: () -> Unit,
+    canOpenPlaylist: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -272,6 +275,11 @@ internal fun MediaTopBar(
                     icon = MtIcon.REPEAT,
                     checked = looping,
                 ) { onToggleLoop(); onMenuOpenChange(false) }
+                ClaudeMenuItem(
+                    label = "播放列表",
+                    icon = MtIcon.MENU,
+                    enabled = canOpenPlaylist,
+                ) { onOpenPlaylist(); onMenuOpenChange(false) }
                 listOf(
                     "适应" to AspectRatioFrameLayout.RESIZE_MODE_FIT,
                     "拉伸" to AspectRatioFrameLayout.RESIZE_MODE_FILL,
@@ -294,7 +302,11 @@ internal fun MediaTopBar(
 }
 
 /**
- * 悬浮底栏：进度行（当前时间 — 进度条 — 总时长）+ 7 键控制行。
+ * 悬浮底栏：进度行（当前时间 — 进度条 — 总时长）+ 5 键控制行。
+ *
+ * 控制行为「随机播放 / 上一个 / 播放暂停（居中）/ 下一个 / 顺序播放」。
+ * 右端按钮复用现有循环开关：关闭时是顺序播放，开启时是单曲循环。
+ * 10 秒 / 15 秒快进快退已从底栏去掉，只保留双击左右手势（顶栏菜单没有对应入口）。
  *
  * 进度拖动的三个回调由页面侧与「拖动前是否在播放」联动实现（本组件只负责转发）。
  */
@@ -308,6 +320,7 @@ internal fun MediaBottomBar(
     /** 播放键显示态：由 [MediaPlaybackPolicy.showPauseIcon] 从「播放意图」推导，不能用 isPlaying */
     showPause: Boolean,
     shuffle: Boolean,
+    looping: Boolean,
     playingIndex: Int,
     playlistSize: Int,
     onSeekStart: () -> Unit,
@@ -316,10 +329,8 @@ internal fun MediaBottomBar(
     onToggleShuffle: () -> Unit,
     onPrev: () -> Unit,
     onNext: () -> Unit,
-    onSeekBack: () -> Unit,
-    onSeekForward: () -> Unit,
+    onToggleLoop: () -> Unit,
     onTogglePlay: () -> Unit,
-    onTogglePlaylist: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -347,14 +358,14 @@ internal fun MediaBottomBar(
             )
             Text(clock(durationMs), color = Color.White, style = MaterialTheme.typography.labelLarge)
         }
-        // 7 键 SpaceEvenly：第 4 键（播放/暂停，large）**正好落在屏幕正中**，
-        // 左右各 3 键对称（随机 … 播放列表），比旧版 6 键时播放键偏右更和谐。
+        // 5 键 SpaceEvenly：第 3 键（播放/暂停，large）**正好落在屏幕正中**，
+        // 左右各 2 键对称（随机 / 上一个 … 下一个 / 顺序），整排不拥挤。
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val smallButton = ((maxWidth - 54.dp) / 6).coerceIn(32.dp, 42.dp)
+        val smallButton = ((maxWidth - 54.dp) / 5).coerceIn(44.dp, 48.dp)
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(top = 2.dp, bottom = 6.dp),
+                .padding(top = 2.dp, bottom = 8.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -371,14 +382,8 @@ internal fun MediaBottomBar(
             IconButton("上一集", buttonSize = smallButton, enabled = playingIndex > 0, onClick = onPrev) {
                 drawSkipGlyph(next = false)
             }
-            IconButton("后退 10 秒", buttonSize = smallButton, onClick = onSeekBack) {
-                drawReplayGlyph(forward = false)
-            }
             IconButton(if (showPause) "暂停" else "播放", large = true, onClick = onTogglePlay) {
                 if (showPause) drawPauseGlyph() else drawPlayGlyph()
-            }
-            IconButton("前进 15 秒", buttonSize = smallButton, onClick = onSeekForward) {
-                drawReplayGlyph(forward = true)
             }
             IconButton(
                 "下一集",
@@ -388,14 +393,14 @@ internal fun MediaBottomBar(
             ) {
                 drawSkipGlyph(next = true)
             }
-            // 播放列表（最右）：右侧滑出面板（当前项高亮，点按切换）
+            // 最右：顺序播放 / 单曲循环（复用循环开关；开启循环时显示 ↻1）
             IconButton(
-                "播放列表",
+                if (looping) "单曲循环：开" else "单曲循环：关",
                 buttonSize = smallButton,
-                enabled = playlistSize > 0,
-                onClick = onTogglePlaylist,
+                onClick = onToggleLoop,
+                dim = !looping,
             ) {
-                drawPlaylistGlyph()
+                if (looping) drawRepeatOneGlyph() else drawPlayOrderGlyph()
             }
         }
         }

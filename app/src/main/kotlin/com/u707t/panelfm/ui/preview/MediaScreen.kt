@@ -63,18 +63,20 @@ import kotlinx.coroutines.launch
 
 /**
  * 媒体播放（MT 风格 · 纯悬浮控制层）：
- *  - 顶：← / 文件名 / ⋮（倍速 · 循环 · 画面 · 静音），全部悬浮在画面上（无灰条）
+ *  - 顶：← / 文件名 / ⋮（倍速 · 循环 · 播放列表 · 画面 · 静音），全部悬浮在画面上（无灰条）
  *  - 底：`当前时间 ——— 进度条 ——— 总时长` ＋ 矢量图标控制行：
- *    `⤨  |◀  ↺10  ⏯（居中）  15↻  ▶|  ☰`（7 键均分，播放键正好居中；最右 = 播放列表）
- *  - 播放列表：右侧滑出面板，当前项高亮 + 打开时自动滚到当前项，点按切换
+ *    `⤨  |◀  ⏯（居中）  ▶|  ↻1`（5 键均分，播放键正好居中；最右 = 顺序播放 / 单曲循环开关）
+ *  - 播放列表：右侧滑出面板，当前项高亮 + 打开时自动滚到当前项，点按切换（顶栏 ⋮ 或控制层入口打开）
  *  - 左缘：锁定小圆钮；右缘：静音小圆钮；竖滑浮现中央胶囊：右 = 音量 / 左 = 应用内亮度（照 IRIS）
  *  - 手势：单击显隐（播放中 5s 自动隐藏）；双击左右 ±10s、中间播放暂停；长按 2.0x；横滑进度；竖滑音量 / 亮度
+ *    （底栏已没有 ±10s / 15s 按钮，这两个跨度只能靠双击左右半边触发）
  *  - 同目录音视频自动组成播放列表（⏮ ⏭）
  *  - 自动后台播放：设置 → 视频播放 里显式开启（**默认关 = 退到后台即暂停**）
  *
  * 拆分（2026-10-08 重审 §2）：本文件只保留页面骨架（状态 / 播放器效果 / 装配）；
  * 数据源见 [MediaDataSource] 所在的 `MediaDataSource.kt`，控件见 `MediaChrome.kt`，
- * 播放列表见 `MediaPlaylist.kt`，手势见 `MediaGestures.kt`，绘制见 `MediaDraw.kt`。
+ * 播放列表见 `MediaPlaylist.kt`，手势见 `MediaGestures.kt`，图标见 `MediaPlayerIcons.kt`，
+ * 轻控件与浮层见 `MediaDraw.kt`。
  */
 @androidx.media3.common.util.UnstableApi
 @Composable
@@ -781,6 +783,9 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                 onResizeModeChange = { resizeMode = it },
                 muted = muted,
                 onToggleMute = { muted = !muted },
+                // 底栏改 5 键后播放列表面板从 ⋮ 菜单进入（列表非空才可点）
+                onOpenPlaylist = { showPlaylist = true },
+                canOpenPlaylist = playlist.isNotEmpty(),
                 modifier = Modifier.onGloballyPositioned { topBarHeightPx = it.size.height },
             )
         }
@@ -888,6 +893,7 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                     isPlaying = isPlaying,
                 ),
                 shuffle = shuffle,
+                looping = looping,
                 playingIndex = playlistIndex,
                 playlistSize = playlist.size,
                 onSeekStart = {
@@ -916,10 +922,8 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                 onToggleShuffle = { toggleShuffle() },
                 onPrev = { playAt(playlistIndex - 1) },
                 onNext = { playAt(playlistIndex + 1) },
-                onSeekBack = { seekPlayerBy(player, durationMs, -10_000) },
-                onSeekForward = { seekPlayerBy(player, durationMs, +15_000) },
+                onToggleLoop = { looping = !looping },
                 onTogglePlay = { togglePlay() },
-                onTogglePlaylist = { showPlaylist = !showPlaylist },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .onGloballyPositioned { bottomBarHeightPx = it.size.height },

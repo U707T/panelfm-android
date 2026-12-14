@@ -1,11 +1,5 @@
 package com.u707t.panelfm.ui.preview
 
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.size
-import androidx.compose.material3.LocalContentColor
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -16,14 +10,18 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.PathParser
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
 
 /**
  * 播放器专用的矢量符号（24×24 viewBox）。
  *
- * 与 MtIcon 同构，但保留**描边**和**独立填充**：顶部工具栏是细线，中央播放键是实心大三角。
- * 线条路径取自 Lucide（ISC），不依赖 Material Icons 字体，也不需要新增图标库依赖。
+ * 视觉规则（设计稿 `final_v2`，见 commit 说明）：
+ *  - **实心播放类**（播放 / 暂停 / 上一项 / 下一项）落在 y 4.2–19.8 这条 14 单位光学高度上，
+ *    和 42dp 按钮内 26dp 的绘制区对齐；三角与竖条之间留 2 个单位以上的呼吸位。
+ *  - **线性开关类**（随机 / 顺序 / 单曲循环 / 锁 / 音量）用 1.85–2.0 描边、圆角端点与连接，
+ *    与顶栏的细线同一语言；外轮廓控制在 2–22 之间，16dp 下不糊边。
+ *  - 所有路径自绘，不依赖 Material Icons 字体或额外图标库。几何只写在 `tools/icons/glyphs.py`，
+ *    由它生成下面的条目；别手抄路径——2026-12-15 手写暂停竖条时弧线位移与条宽写岔，
+ *    两条竖条叠成一根实心条，肉眼完全看不出来。
  */
 internal class MediaGlyph(
     val paths: List<String>,
@@ -31,11 +29,88 @@ internal class MediaGlyph(
     val fill: Boolean = false,
     val strokeWidth: Float = 1.85f,
     val digits: String? = null,
-)
+    /** 数字字号（viewBox 单位）；null = 沿用 [drawMediaGlyph] 的默认 8.6 */
+    val digitSize: Float? = null,
+) {
+    /** 字符串只解析一次：Path 可在 UI 线程重复绘制，不必每帧重新跑 [PathParser]。 */
+    val parsed: List<Path> by lazy { paths.map { PathParser().parsePathString(it).toPath() } }
+}
 
 internal object MediaIcons {
     val Back = MediaGlyph(listOf("M15 18l-6-6 6-6"), strokes = true, strokeWidth = 2.3f)
     val More = MediaGlyph(listOf("M12 12h.01", "M19 12h.01", "M5 12h.01"), strokes = true, strokeWidth = 3f)
+    val Play = MediaGlyph(
+        listOf(
+            "M11.12 6.3C10.08 5.6 8 6.7 8 7.95L8 16.05C8 17.3 10.08 18.4 11.12 17.7L17.13 13.66C18.14 12.98 18.14 11.02 17.13 10.34L11.12 6.3Z",
+        ),
+        fill = true,
+    )
+    val Pause = MediaGlyph(
+        listOf(
+            "M9.2 5.2H9.2A1.6 1.6 0 0 1 10.8 6.8V17.2A1.6 1.6 0 0 1 9.2 18.8H9.2A1.6 1.6 0 0 1 7.6 17.2V6.8A1.6 1.6 0 0 1 9.2 5.2ZM14.8 5.2H14.8A1.6 1.6 0 0 1 16.4 6.8V17.2A1.6 1.6 0 0 1 14.8 18.8H14.8A1.6 1.6 0 0 1 13.2 17.2V6.8A1.6 1.6 0 0 1 14.8 5.2Z",
+        ),
+        fill = true,
+    )
+    val Previous = MediaGlyph(
+        listOf(
+            "M15.1 7.34C16.03 6.58 18.2 7.61 18.2 8.81L18.2 15.19C18.2 16.39 16.03 17.42 15.1 16.66L11.2 13.47C10.34 12.77 10.34 11.23 11.2 10.53L15.1 7.34ZM6.4 5.4H6.4A1.1 1.1 0 0 1 7.5 6.5V17.5A1.1 1.1 0 0 1 6.4 18.6H6.4A1.1 1.1 0 0 1 5.3 17.5V6.5A1.1 1.1 0 0 1 6.4 5.4Z",
+        ),
+        fill = true,
+    )
+    val Next = MediaGlyph(
+        listOf(
+            "M8.9 7.34C7.97 6.58 5.8 7.61 5.8 8.81L5.8 15.19C5.8 16.39 7.97 17.42 8.9 16.66L12.8 13.47C13.66 12.77 13.66 11.23 12.8 10.53L8.9 7.34ZM17.6 5.4H17.6A1.1 1.1 0 0 1 18.7 6.5V17.5A1.1 1.1 0 0 1 17.6 18.6H17.6A1.1 1.1 0 0 1 16.5 17.5V6.5A1.1 1.1 0 0 1 17.6 5.4Z",
+        ),
+        fill = true,
+    )
+    val Shuffle = MediaGlyph(
+        listOf(
+            "M4 6.6h2.2c2.4 0 3.9 2.0 5.7 5.4C13.5 15.2 15 17.4 17.4 17.4",
+            "M4 17.4h2.2c2.4 0 3.9-2.0 5.7-5.4C13.5 8.8 15 6.6 17.4 6.6",
+            "M17.4 4.6 19.6 6.6 17.4 8.6",
+            "M17.4 15.4 19.6 17.4 17.4 19.4",
+        ),
+        strokes = true,
+        strokeWidth = 2f,
+    )
+    val PlayOrder = MediaGlyph(
+        listOf(
+            "M4 6.4h8.4",
+            "M4 12h7.2",
+            "M4 17.6h8.4",
+            "M14.2 12h5.4",
+            "M17.4 9.8 19.8 12l-2.4 2.2",
+        ),
+        strokes = true,
+        strokeWidth = 2f,
+    )
+    val RepeatOne = MediaGlyph(
+        listOf(
+            "M17.2 3.4 20.4 6.6 17.2 9.8",
+            "M3.6 12.6V11a4.4 4.4 0 0 1 4.4-4.4h12",
+            "M6.8 20.6 3.6 17.4 6.8 14.2",
+            "M20.4 11.4V13a4.4 4.4 0 0 1-4.4 4.4h-12",
+        ),
+        strokes = true,
+        digits = "1",
+        digitSize = 7f,
+    )
+    val Lock = MediaGlyph(
+        listOf(
+            "M8.6 10.6H15.4A2.4 2.4 0 0 1 17.8 13V17A2.4 2.4 0 0 1 15.4 19.4H8.6A2.4 2.4 0 0 1 6.2 17V13A2.4 2.4 0 0 1 8.6 10.6Z",
+            "M8.9 10.6V9.9a3.1 3.1 0 0 1 6.2 0v.7",
+            "M12 13.8v2.8",
+        ),
+        strokes = true,
+    )
+    val Unlocked = MediaGlyph(
+        listOf(
+            "M8.6 10.6H15.4A2.4 2.4 0 0 1 17.8 13V17A2.4 2.4 0 0 1 15.4 19.4H8.6A2.4 2.4 0 0 1 6.2 17V13A2.4 2.4 0 0 1 8.6 10.6Z",
+            "M9.3 10.6V8.9a3.1 3.1 0 0 1 6.2 0",
+            "M12 13.8v2.8",
+        ),
+        strokes = true,
+    )
     val Volume = MediaGlyph(
         listOf(
             "M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6a1.4 1.4 0 0 1-1 .4H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5z",
@@ -52,67 +127,14 @@ internal object MediaIcons {
         ),
         strokes = true,
     )
-    val Lock = MediaGlyph(listOf("M3 21h18v-11h-18z", "M7 10V7a5 5 0 0 1 10 0v3"), strokes = true)
-    val Unlocked = MediaGlyph(listOf("M3 21h18v-11h-18z", "M7 10V7a5 5 0 0 1 9.9-1"), strokes = true)
-    val Playlist = MediaGlyph(
-        listOf("M12 12H3", "M16 6H3", "M12 18H3", "m16 12 5 3-5 3v-6Z"),
-        strokes = true,
-    )
-    val Shuffle = MediaGlyph(
-        listOf(
-            "m18 14 4 4-4 4", "m18 2 4 4-4 4",
-            "M2 18h1.97a4 4 0 0 0 3.3-1.7l5.45-8.6a4 4 0 0 1 3.3-1.7H22",
-            "M2 6h1.97a4 4 0 0 1 3.6 2.2",
-            "M22 18h-6.04a4 4 0 0 1-3.3-1.8l-.36-.45",
-        ),
-        strokes = true,
-    )
-    val RepeatOne = MediaGlyph(
-        listOf("m17 2 4 4-4 4", "M3 11v-1a4 4 0 0 1 4-4h14", "m7 22-4-4 4-4", "M21 13v1a4 4 0 0 1-4 4H3"),
-        strokes = true,
-    )
-    /** 上一项 / 下一项：三角形 + 竖条，实心描边。 */
-    val Previous = MediaGlyph(
-        listOf(
-            "M18.2 19.2V4.8L7.2 12Z",
-            "M5.4 5.2V18.8",
-        ),
-        fill = true,
-    )
-    val Next = MediaGlyph(
-        listOf(
-            "M5.8 19.2V4.8L16.8 12Z",
-            "M18.6 5.2V18.8",
-        ),
-        fill = true,
-    )
-    /** 播放键：大圆润实心三角。 */
-    val Play = MediaGlyph(
-        listOf("M8 5.5C8 4.1 9.5 3.3 10.7 4.1L20.3 11.3C21.4 12.1 21.4 13.6 20.3 14.4L10.7 21.6C9.5 22.4 8 21.6 8 20.2Z"),
-        fill = true,
-    )
-    /** 暂停键：两根圆角竖条。 */
-    val Pause = MediaGlyph(
-        listOf("M6.2 5.2h3.8v13.6H6.2z", "M14 5.2h3.8v13.6H14z"),
-        fill = true,
-    )
-    val Replay10 = MediaGlyph(
-        listOf("M9.2 3.2A7.2 7.2 0 0 0 3 10.2", "M3 3.6v6.6h6.6"),
-        strokes = true,
-    )
-    val Forward15 = MediaGlyph(
-        listOf("M14.8 3.2A7.2 7.2 0 0 1 21 10.2", "M21 3.6v6.6h-6.6"),
-        strokes = true,
-    )
     val Close = MediaGlyph(listOf("M18 6 6 18", "m6 6 12 12"), strokes = true)
 }
 
-/** v2.9.1 播放界面仍使用旧的 DrawScope 绘制入口；这里把这些入口转接到统一的新矢量图标。 */
+/** 统一绘制入口：填充与描边是两条独立路径，圆角端点 / 连接。 */
 private fun DrawScope.drawMediaGlyph(glyph: MediaGlyph, tint: Color = Color.White) {
-    val parsed = glyph.paths.map { PathParser().parsePathString(it).toPath() }
     val k = size.minDimension / 24f
     withTransform({ scale(k, k, pivot = Offset.Zero) }) {
-        parsed.forEach { path ->
+        glyph.parsed.forEach { path ->
             if (glyph.fill) drawPath(path, tint)
             if (glyph.strokes) {
                 drawPath(
@@ -125,7 +147,7 @@ private fun DrawScope.drawMediaGlyph(glyph: MediaGlyph, tint: Color = Color.Whit
         glyph.digits?.let { digits ->
             val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                 color = tint.toArgb()
-                textSize = 8.6f
+                textSize = glyph.digitSize ?: 8.6f
                 textAlign = android.graphics.Paint.Align.CENTER
                 typeface = android.graphics.Typeface.DEFAULT_BOLD
                 isFakeBoldText = true
@@ -151,49 +173,7 @@ internal fun DrawScope.drawPlayGlyph() = drawMediaGlyph(MediaIcons.Play)
 internal fun DrawScope.drawPauseGlyph() = drawMediaGlyph(MediaIcons.Pause)
 internal fun DrawScope.drawSkipGlyph(next: Boolean) = drawMediaGlyph(if (next) MediaIcons.Next else MediaIcons.Previous)
 internal fun DrawScope.drawShuffleGlyph() = drawMediaGlyph(MediaIcons.Shuffle)
-internal fun DrawScope.drawPlaylistGlyph() = drawMediaGlyph(MediaIcons.Playlist)
+internal fun DrawScope.drawPlayOrderGlyph() = drawMediaGlyph(MediaIcons.PlayOrder)
+internal fun DrawScope.drawRepeatOneGlyph() = drawMediaGlyph(MediaIcons.RepeatOne)
 internal fun DrawScope.drawLockGlyph(locked: Boolean) = drawMediaGlyph(if (locked) MediaIcons.Lock else MediaIcons.Unlocked)
 internal fun DrawScope.drawSpeakerGlyph(muted: Boolean) = drawMediaGlyph(if (muted) MediaIcons.Muted else MediaIcons.Volume)
-internal fun DrawScope.drawReplayGlyph(forward: Boolean) = drawMediaGlyph(
-    MediaGlyph(
-        paths = (if (forward) MediaIcons.Forward15 else MediaIcons.Replay10).paths,
-        strokes = true,
-        digits = if (forward) "15" else "10",
-    ),
-)
-
-/**
- * 绘制 [MediaGlyph]。填充与描边是两条独立绘制路径：播放三角不会因为描边设置被吃成空心，
- * 顶部音量也不会因为填充规则糊成一团。
- */
-@Composable
-internal fun MediaGlyphIcon(
-    glyph: MediaGlyph,
-    modifier: Modifier = Modifier,
-    size: Dp = 24.dp,
-    tint: Color = Color.Unspecified,
-) {
-    val color = if (tint == Color.Unspecified) LocalContentColor.current else tint
-    val parsed: List<Path> = remember(glyph) {
-        glyph.paths.map { PathParser().parsePathString(it).toPath() }
-    }
-    Canvas(modifier.size(size)) {
-        val k = this.size.minDimension / 24f
-        withTransform({ scale(k, k, pivot = Offset.Zero) }) {
-            parsed.forEach { path ->
-                if (glyph.fill) drawPath(path, color)
-                if (glyph.strokes) {
-                    drawPath(
-                        path,
-                        color,
-                        style = Stroke(
-                            width = glyph.strokeWidth,
-                            cap = StrokeCap.Round,
-                            join = StrokeJoin.Round,
-                        ),
-                    )
-                }
-            }
-        }
-    }
-}
