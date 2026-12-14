@@ -2,8 +2,8 @@ package com.u707t.panelfm.ui.preview
 
 // ================================================================================================
 // MediaScreen 拆分（2026-10-08 重审 §2）：控制层交互控件
-//  - PlayerSlider：进度条（三层轨道 + 拖动/点按/无障碍调整）
-//  - MediaTopBar / MediaBottomBar / MediaTransportRow：悬浮顶栏 / 底栏 / 中央主控制
+//  - PlayerSlider：进度条（三层轨道 + 拖动/点按双检测器）
+//  - MediaTopBar / MediaBottomBar：悬浮顶栏 / 底栏（参数化，无页面状态所有权）
 //  - MediaMiniProgress：控制层收起时的迷你进度浮层
 //  - SpeedBoostIndicator：长按 2 倍速指示（顶部居中；弹簧入场 + 三箭头流光动效）
 //  - MediaErrorPanel：播放失败面板（重试 / 外部打开）
@@ -13,7 +13,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -24,9 +23,9 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -41,40 +40,30 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.disabled
-import androidx.compose.ui.semantics.progressBarRangeInfo
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.setProgress
-import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,23 +73,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import com.u707t.panelfm.core.ui.MtIcon
-import com.u707t.panelfm.core.ui.MtVectorIcon
+import com.u707t.panelfm.core.ui.MtIconButton
+import com.u707t.panelfm.core.ui.MtSpec
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
 import com.u707t.panelfm.core.ui.ClaudeDropdownMenu
-import com.u707t.panelfm.core.ui.ClaudeMenuDivider
 import com.u707t.panelfm.core.ui.ClaudeMenuItem
 
-private val TopShade = Brush.verticalGradient(
-    0f to Color(0xAD000000), 0.62f to Color(0x52000000), 1f to Color.Transparent,
-)
-private val BottomShade = Brush.verticalGradient(
-    0f to Color.Transparent, 0.35f to Color(0x73000000),
-    0.7f to Color(0xB8000000), 1f to Color(0xD9000000),
-)
-
-/** 点按和拖动共用一个手势周期，始终按轨道上手指的绝对位置换算。 */
+/**
+ * 播放进度条（照 IRIS）。
+ *
+ * 视觉：4dp 圆角轨道 + **三层**——未播（暗）/ **已缓冲**（中）/ 已播（亮），6dp 圆拇指；
+ * 交互：按下即暂停并进入拖动态、拖动实时 seek、松手按拖动前的状态续播；
+ * 触摸热区 28dp（视觉只有 4dp，太细会拖不住）。
+ */
 @Composable
 internal fun PlayerSlider(
     positionMs: Long,
@@ -112,165 +99,179 @@ internal fun PlayerSlider(
     onSeekEnd: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val played = timelineFraction(positionMs, durationMs)
-    val buffered = timelineFraction(bufferedMs, durationMs).coerceAtLeast(played)
-    val accent = mediaAccent()
-    val expansion by animateFloatAsState(if (dragging) 1f else 0f, tween(120), label = "scrub")
-    Canvas(
+    var widthPx by remember { mutableStateOf(0f) }
+    val total = durationMs.coerceAtLeast(1L)
+    val posF = (positionMs.toFloat() / total).coerceIn(0f, 1f)
+    val bufF = (bufferedMs.toFloat() / total).coerceIn(0f, 1f)
+    var dragFraction by remember { mutableStateOf<Float?>(null) }
+
+    Box(
         modifier
-            .height(44.dp)
-            .semantics {
-                contentDescription = "播放进度"
-                if (durationMs <= 0) {
-                    disabled()
-                } else {
-                    progressBarRangeInfo = ProgressBarRangeInfo(played, 0f..1f)
-                    stateDescription = "${clock(positionMs)} / ${clock(durationMs)}"
-                    setProgress { fraction ->
+            .height(28.dp)
+            .onGloballyPositioned { widthPx = it.size.width.toFloat() }
+            // 点按轨道 = 直接跳转（照 IRIS 的 Slider 行为）。
+            // 必须走「开始 → seek → 结束」三步：只调 onSeek 会把 seekPreview 留在那里
+            // 没人清理，时间显示就冻在点击值上。
+            .pointerInput(durationMs) {
+                detectTapGestures { offset ->
+                    if (durationMs > 0 && widthPx > 0f) {
                         onSeekStart()
-                        onSeek(timelineTarget(fraction, durationMs))
+                        onSeek(((offset.x / widthPx).coerceIn(0f, 1f) * durationMs).toLong())
                         onSeekEnd()
-                        true
                     }
                 }
             }
+            // 拖动 = 暂停 → 实时 seek → 松手续播
+            //
+            // ⚠️ 这里**不能**用 detectDragGestures：上面的 detectTapGestures 会
+            //    `down.consume()`，而 detectDragGestures 的 awaitFirstDown 默认要求
+            //    「未被消费」→ 拖动永远起不来（用户观感就是「进度条不跟手」）。
+            //    改为：显式允许已消费的 down + 用**手指绝对位置**换算比例
+            //    （绝对位置比累加 delta 更准，拇指始终在手指正下方）。
             .pointerInput(durationMs) {
-                if (durationMs <= 0) return@pointerInput
                 awaitEachGesture {
-                    val down = awaitFirstDown()
-                    down.consume()
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (durationMs <= 0 || widthPx <= 0f) return@awaitEachGesture
                     var started = false
-                    try {
-                        while (true) {
-                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                            if (change.isConsumed || size.width == 0) break
-                            if (!started) {
-                                val delta = change.position - down.position
-                                if (abs(delta.x) <= viewConfiguration.touchSlop) {
-                                    if (abs(delta.y) > viewConfiguration.touchSlop) break
-                                    if (change.pressed) continue
-                                }
-                                onSeekStart()
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!started) {
+                            if (abs(change.position.x - down.position.x) > viewConfiguration.touchSlop) {
+                                // 越过 touch slop 才进入拖动态（否则会把点按吃掉）
                                 started = true
+                                dragFraction = (down.position.x / widthPx).coerceIn(0f, 1f)
+                                onSeekStart()
+                            } else if (!change.pressed) {
+                                break   // 没有位移 = 点按，交给上面的 tap 检测器
                             }
-                            change.consume()
-                            onSeek(timelineTarget(change.position.x / size.width, durationMs))
-                            if (!change.pressed) break
                         }
-                    } finally {
-                        // 手势被系统取消或时长改变时也要清掉拖动态。
-                        if (started) onSeekEnd()
+                        if (started) {
+                            change.consume()
+                            val next = (change.position.x / widthPx).coerceIn(0f, 1f)
+                            dragFraction = next
+                            onSeek((next * durationMs).toLong())
+                        }
+                        if (!change.pressed) {
+                            if (started) {
+                                dragFraction = null
+                                onSeekEnd()
+                            }
+                            break
+                        }
                     }
                 }
             },
+        contentAlignment = Alignment.CenterStart,
     ) {
-        val thickness = (4 + 2 * expansion).dp.toPx()
-        fun track(fraction: Float, color: Color) {
-            if (fraction > 0f) drawRoundRect(
-                color = color,
-                topLeft = Offset(0f, center.y - thickness / 2),
-                size = Size(size.width * fraction, thickness),
-                cornerRadius = CornerRadius(thickness / 2),
+        Canvas(Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val trackTop = (h - 4.dp.toPx()) / 2f
+            val trackH = 4.dp.toPx()
+            val radius = androidx.compose.ui.geometry.CornerRadius(trackH / 2f)
+            val shown = dragFraction ?: posF
+
+            // 1) 未播
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.27f),
+                topLeft = Offset(0f, trackTop),
+                size = Size(w, trackH),
+                cornerRadius = radius,
             )
-        }
-        track(1f, Color.White.copy(alpha = 0.23f))
-        if (durationMs > 0) {
-            track(buffered, Color.White.copy(alpha = 0.36f))
-            track(played, accent)
-            val thumb = Offset(size.width * played, center.y)
-            drawCircle(accent.copy(alpha = 0.24f * expansion), 14.dp.toPx(), thumb)
-            drawCircle(Color.White, (5 + 2 * expansion).dp.toPx(), thumb)
+            // 2) 已缓冲
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.47f),
+                topLeft = Offset(0f, trackTop),
+                size = Size(w * bufF.coerceAtLeast(shown), trackH),
+                cornerRadius = radius,
+            )
+            // 3) 已播
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.87f),
+                topLeft = Offset(0f, trackTop),
+                size = Size(w * shown, trackH),
+                cornerRadius = radius,
+            )
+            // 拇指（拖动时更大）
+            drawCircle(
+                color = Color.White,
+                radius = if (dragging) 8.dp.toPx() / 2f * 1.6f else 6.dp.toPx() / 2f * 1.6f,
+                center = Offset(w * shown, h / 2f),
+            )
         }
     }
 }
 
-internal enum class MediaMenu { MORE }
-
-/** 顶部悬浮栏：返回 / 文件名 / 音量、锁定、更多。 */
+/**
+ * 悬浮顶栏：← / 文件名 / ⋮（倍速 · 循环 · 画面 · 静音）。
+ *
+ * 菜单开合状态由页面持有（[menuOpen] 参与「控制层自动隐藏」判定——菜单打开时不许收起），
+ * 不能内化在本组件里；其余参数都是「当前值 + 变更回调」。
+ */
 @Composable
 internal fun MediaTopBar(
     title: String,
     onBack: () -> Unit,
-    menu: MediaMenu?,
-    onMenuChange: (MediaMenu?) -> Unit,
-    muted: Boolean,
-    onToggleMute: () -> Unit,
-    locked: Boolean,
-    onToggleLock: () -> Unit,
+    menuOpen: Boolean,
+    onMenuOpenChange: (Boolean) -> Unit,
     userSpeed: Float,
     onSpeedChange: (Float) -> Unit,
     looping: Boolean,
     onToggleLoop: () -> Unit,
     resizeMode: Int,
     onResizeModeChange: (Int) -> Unit,
+    muted: Boolean,
+    onToggleMute: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier
+        Modifier
             .fillMaxWidth()
-            .background(TopShade)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-            .padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 20.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .then(modifier),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        MediaButton(
-            glyph = MediaIcons.Back,
-            label = "返回",
-            iconSize = 27.dp,
-            tapSize = 48.dp,
-            onClick = onBack,
+        MtIconButton(
+            icon = MtIcon.BACK,
+            contentDescription = "返回",
+            iconSize = 24.dp,
+            tint = Color.White,
+            onClick = { onBack() },
         )
         Text(
             title,
             color = Color.White,
             style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .weight(1f)
-                .padding(start = 6.dp, end = 6.dp),
-        )
-        MediaButton(
-            glyph = if (muted) MediaIcons.Muted else MediaIcons.Volume,
-            label = if (muted) "取消静音" else "静音",
-            active = muted,
-            iconSize = 25.dp,
-            onClick = onToggleMute,
-        )
-        MediaButton(
-            glyph = if (locked) MediaIcons.Lock else MediaIcons.Unlocked,
-            label = if (locked) "解锁控制栏" else "锁定控制栏",
-            active = locked,
-            iconSize = 22.dp,
-            onClick = onToggleLock,
+                .padding(start = 12.dp, end = 4.dp),
         )
         Box {
-            MediaButton(
-                glyph = MediaIcons.More,
-                label = "更多",
-                iconSize = 25.dp,
-                onClick = { onMenuChange(MediaMenu.MORE) },
+            MtIconButton(
+                icon = MtIcon.MORE,
+                contentDescription = "更多",
+                iconSize = 24.dp,
+                tint = Color.White,
+                onClick = { onMenuOpenChange(true) },
             )
-            ClaudeDropdownMenu(expanded = menu == MediaMenu.MORE, onDismissRequest = { onMenuChange(null) }) {
+            ClaudeDropdownMenu(expanded = menuOpen, onDismissRequest = { onMenuOpenChange(false) }) {
+                listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
+                    ClaudeMenuItem(
+                        label = "倍速 ${s}x",
+                        icon = MtIcon.BOLT,
+                        checked = userSpeed == s,
+                    ) { onSpeedChange(s); onMenuOpenChange(false) }
+                }
                 ClaudeMenuItem(
                     label = "循环播放",
                     icon = MtIcon.REPEAT,
                     checked = looping,
-                ) { onToggleLoop(); onMenuChange(null) }
-                ClaudeMenuItem(
-                    label = "静音",
-                    icon = MtIcon.AUDIO,
-                    checked = muted,
-                ) { onToggleMute(); onMenuChange(null) }
-                ClaudeMenuDivider()
-                listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { rate ->
-                    ClaudeMenuItem(
-                        label = if (rate == 1f) "1× 正常速度" else speedLabel(rate),
-                        checked = userSpeed == rate,
-                    ) { onSpeedChange(rate); onMenuChange(null) }
-                }
-                ClaudeMenuDivider()
+                ) { onToggleLoop(); onMenuOpenChange(false) }
                 listOf(
                     "适应" to AspectRatioFrameLayout.RESIZE_MODE_FIT,
                     "拉伸" to AspectRatioFrameLayout.RESIZE_MODE_FILL,
@@ -280,55 +281,22 @@ internal fun MediaTopBar(
                         label = "画面：$label",
                         icon = MtIcon.IMAGE,
                         checked = resizeMode == m,
-                    ) { onResizeModeChange(m); onMenuChange(null) }
+                    ) { onResizeModeChange(m); onMenuOpenChange(false) }
                 }
+                ClaudeMenuItem(
+                    label = "静音",
+                    icon = MtIcon.AUDIO,
+                    checked = muted,
+                ) { onToggleMute(); onMenuOpenChange(false) }
             }
         }
     }
 }
 
-/** 中央主控制：只有后退 10 秒 / 播放暂停 / 前进 15 秒，透明底，图标带投影。 */
-@Composable
-internal fun MediaTransportRow(
-    showPause: Boolean,
-    onSeekBack: () -> Unit,
-    onTogglePlay: () -> Unit,
-    onSeekForward: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier,
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(28.dp),
-    ) {
-        MediaButton(
-            glyph = MediaIcons.Replay10,
-            label = "后退 10 秒",
-            iconSize = 40.dp,
-            tapSize = 64.dp,
-            onClick = onSeekBack,
-        )
-        MediaButton(
-            glyph = if (showPause) MediaIcons.Pause else MediaIcons.Play,
-            label = if (showPause) "暂停" else "播放",
-            primary = true,
-            iconSize = 64.dp,
-            tapSize = 84.dp,
-            onClick = onTogglePlay,
-        )
-        MediaButton(
-            glyph = MediaIcons.Forward15,
-            label = "前进 15 秒",
-            iconSize = 40.dp,
-            tapSize = 64.dp,
-            onClick = onSeekForward,
-        )
-    }
-}
-
 /**
- * 悬浮底栏：一条细进度条 + 左右两组切换按钮。
- * 主播放控制由 [MediaTransportRow] 负责，这里只保留时间、进度与次要动作。
+ * 悬浮底栏：进度行（当前时间 — 进度条 — 总时长）+ 7 键控制行。
+ *
+ * 进度拖动的三个回调由页面侧与「拖动前是否在播放」联动实现（本组件只负责转发）。
  */
 @Composable
 internal fun MediaBottomBar(
@@ -337,42 +305,34 @@ internal fun MediaBottomBar(
     bufferedMs: Long,
     seekPreview: Long?,
     sliderDragging: Boolean,
+    /** 播放键显示态：由 [MediaPlaybackPolicy.showPauseIcon] 从「播放意图」推导，不能用 isPlaying */
+    showPause: Boolean,
     shuffle: Boolean,
-    repeatOne: Boolean,
     playingIndex: Int,
     playlistSize: Int,
-    speedText: String,
     onSeekStart: () -> Unit,
     onSeek: (Long) -> Unit,
     onSeekEnd: () -> Unit,
     onToggleShuffle: () -> Unit,
     onPrev: () -> Unit,
     onNext: () -> Unit,
-    onToggleRepeat: () -> Unit,
+    onSeekBack: () -> Unit,
+    onSeekForward: () -> Unit,
+    onTogglePlay: () -> Unit,
     onTogglePlaylist: () -> Unit,
-    onToggleSpeed: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val elapsed = elapsedLabel(seekPreview ?: positionMs, durationMs)
-    val total = if (durationMs > 0) clock(durationMs) else "--:--"
     Column(
-        modifier
+        Modifier
             .fillMaxWidth()
-            .background(BottomShade)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-            .padding(start = 12.dp, end = 12.dp, top = 18.dp, bottom = 8.dp),
+            .padding(horizontal = 14.dp, vertical = 4.dp)
+            .then(modifier),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                elapsed,
-                color = if (seekPreview != null) mediaAccent() else Color.White.copy(alpha = 0.88f),
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontFamily = FontFamily.Monospace,
-                    letterSpacing = 0.sp,
-                ),
-                maxLines = 1,
-                modifier = Modifier.widthIn(min = 42.dp, max = 68.dp),
-            )
+            Text(clock(seekPreview ?: positionMs), color = Color.White, style = MaterialTheme.typography.labelLarge)
+            // 进度条照 IRIS：4dp 圆角轨道 + 三层（未播 / **已缓冲** / 已播）+ 6dp 圆拇指。
+            // 拖动期间暂停播放（IRIS 同款做法），松手后按拖动前的播放状态决定是否续播。
             PlayerSlider(
                 positionMs = seekPreview ?: positionMs,
                 durationMs = durationMs,
@@ -383,177 +343,71 @@ internal fun MediaBottomBar(
                 onSeekEnd = onSeekEnd,
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 8.dp),
+                    .padding(horizontal = 10.dp),
             )
-            Text(
-                total,
-                color = Color.White.copy(alpha = 0.82f),
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontFamily = FontFamily.Monospace,
-                    letterSpacing = 0.sp,
-                ),
-                maxLines = 1,
-                modifier = Modifier.widthIn(min = 42.dp, max = 68.dp),
-            )
+            Text(clock(durationMs), color = Color.White, style = MaterialTheme.typography.labelLarge)
         }
+        // 7 键 SpaceEvenly：第 4 键（播放/暂停，large）**正好落在屏幕正中**，
+        // 左右各 3 键对称（随机 … 播放列表），比旧版 6 键时播放键偏右更和谐。
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val smallButton = ((maxWidth - 54.dp) / 6).coerceIn(32.dp, 42.dp)
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(top = 8.dp),
+                .padding(top = 2.dp, bottom = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                MediaButton(
-                    glyph = MediaIcons.Previous,
-                    label = "上一项",
-                    enabled = playingIndex > 0,
-                    iconSize = 24.dp,
-                    onClick = onPrev,
-                )
-                MediaButton(
-                    glyph = MediaIcons.Next,
-                    label = "下一项",
-                    enabled = playingIndex >= 0 && playingIndex < playlistSize - 1,
-                    iconSize = 24.dp,
-                    onClick = onNext,
-                )
-                MediaButton(
-                    glyph = MediaIcons.Shuffle,
-                    label = if (shuffle) "关闭随机播放" else "开启随机播放",
-                    enabled = playlistSize > 0,
-                    active = shuffle,
-                    iconSize = 24.dp,
-                    onClick = onToggleShuffle,
-                )
-                MediaButton(
-                    glyph = MediaIcons.RepeatOne,
-                    label = if (repeatOne) "关闭单曲循环" else "单曲循环",
-                    active = repeatOne,
-                    iconSize = 24.dp,
-                    onClick = onToggleRepeat,
-                )
+            IconButton(
+                label = if (shuffle) "随机播放：开" else "随机播放：关",
+                buttonSize = smallButton,
+                // 打开态高亮（IRIS：未开启时颜色降到 60%）
+                enabled = playlistSize > 0,
+                onClick = onToggleShuffle,
+                dim = !shuffle,
+            ) {
+                drawShuffleGlyph()
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
-                    Modifier
-                        .clip(RoundedCornerShape(percent = 50))
-                        .background(Color.White.copy(alpha = 0.16f))
-                        .clickable(role = Role.Button) { onToggleSpeed() }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        speedText,
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                MediaButton(
-                    glyph = MediaIcons.Playlist,
-                    label = "播放列表",
-                    enabled = playlistSize > 0,
-                    iconSize = 24.dp,
-                    onClick = onTogglePlaylist,
-                )
+            IconButton("上一集", buttonSize = smallButton, enabled = playingIndex > 0, onClick = onPrev) {
+                drawSkipGlyph(next = false)
             }
+            IconButton("后退 10 秒", buttonSize = smallButton, onClick = onSeekBack) {
+                drawReplayGlyph(forward = false)
+            }
+            IconButton(if (showPause) "暂停" else "播放", large = true, onClick = onTogglePlay) {
+                if (showPause) drawPauseGlyph() else drawPlayGlyph()
+            }
+            IconButton("前进 15 秒", buttonSize = smallButton, onClick = onSeekForward) {
+                drawReplayGlyph(forward = true)
+            }
+            IconButton(
+                "下一集",
+                buttonSize = smallButton,
+                enabled = playingIndex >= 0 && playingIndex < playlistSize - 1,
+                onClick = onNext,
+            ) {
+                drawSkipGlyph(next = true)
+            }
+            // 播放列表（最右）：右侧滑出面板（当前项高亮，点按切换）
+            IconButton(
+                "播放列表",
+                buttonSize = smallButton,
+                enabled = playlistSize > 0,
+                onClick = onTogglePlaylist,
+            ) {
+                drawPlaylistGlyph()
+            }
+        }
         }
     }
 }
 
-/** 控制栏展开时的完整控制层：顶栏、中央主控制、底栏。 */
-@Composable
-internal fun MediaControlsOverlay(
-    title: String,
-    onBack: () -> Unit,
-    menu: MediaMenu?,
-    onMenuChange: (MediaMenu?) -> Unit,
-    muted: Boolean,
-    onToggleMute: () -> Unit,
-    locked: Boolean,
-    onToggleLock: () -> Unit,
-    userSpeed: Float,
-    onSpeedChange: (Float) -> Unit,
-    looping: Boolean,
-    onToggleLoop: () -> Unit,
-    resizeMode: Int,
-    onResizeModeChange: (Int) -> Unit,
-    showPause: Boolean,
-    positionMs: Long,
-    durationMs: Long,
-    bufferedMs: Long,
-    seekPreview: Long?,
-    sliderDragging: Boolean,
-    shuffle: Boolean,
-    repeatOne: Boolean,
-    playingIndex: Int,
-    playlistSize: Int,
-    speedText: String,
-    onSeekStart: () -> Unit,
-    onSeek: (Long) -> Unit,
-    onSeekEnd: () -> Unit,
-    onToggleShuffle: () -> Unit,
-    onPrev: () -> Unit,
-    onNext: () -> Unit,
-    onSeekBack: () -> Unit,
-    onSeekForward: () -> Unit,
-    onTogglePlay: () -> Unit,
-    onToggleRepeat: () -> Unit,
-    onTogglePlaylist: () -> Unit,
-    onToggleSpeed: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Box(modifier.fillMaxSize()) {
-        MediaTopBar(
-            title = title,
-            onBack = onBack,
-            menu = menu,
-            onMenuChange = onMenuChange,
-            muted = muted,
-            onToggleMute = onToggleMute,
-            locked = locked,
-            onToggleLock = onToggleLock,
-            userSpeed = userSpeed,
-            onSpeedChange = onSpeedChange,
-            looping = looping,
-            onToggleLoop = onToggleLoop,
-            resizeMode = resizeMode,
-            onResizeModeChange = onResizeModeChange,
-            modifier = Modifier.align(Alignment.TopCenter),
-        )
-        MediaTransportRow(
-            showPause = showPause,
-            onSeekBack = onSeekBack,
-            onTogglePlay = onTogglePlay,
-            onSeekForward = onSeekForward,
-            modifier = Modifier.align(Alignment.Center),
-        )
-        MediaBottomBar(
-            positionMs = positionMs,
-            durationMs = durationMs,
-            bufferedMs = bufferedMs,
-            seekPreview = seekPreview,
-            sliderDragging = sliderDragging,
-            shuffle = shuffle,
-            repeatOne = repeatOne,
-            playingIndex = playingIndex,
-            playlistSize = playlistSize,
-            speedText = speedText,
-            onSeekStart = onSeekStart,
-            onSeek = onSeek,
-            onSeekEnd = onSeekEnd,
-            onToggleShuffle = onToggleShuffle,
-            onPrev = onPrev,
-            onNext = onNext,
-            onToggleRepeat = onToggleRepeat,
-            onTogglePlaylist = onTogglePlaylist,
-            onToggleSpeed = onToggleSpeed,
-            modifier = Modifier.align(Alignment.BottomCenter),
-        )
-    }
-}
-
+/**
+ * 迷你进度浮层（照 IRIS）：控制层收起时（例如双击进退后），
+ * 仍能在不唤出整套控件的情况下看到「文件名 + 细进度条 + 时间」。
+ *
+ * 根节点无 pointerInput / clickable → 不参与事件消费，不挡住下层手势层。
+ */
 @Composable
 internal fun MediaMiniProgress(
     title: String,
@@ -570,28 +424,23 @@ internal fun MediaMiniProgress(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .fillMaxWidth()
-                .background(TopShade)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
+                .padding(start = 16.dp, top = 12.dp)
+                .fillMaxWidth(0.72f),
         )
         Column(
             Modifier
                 .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(BottomShade)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                .padding(top = 24.dp),
+                .fillMaxWidth(),
         ) {
-            val accent = mediaAccent()
             Canvas(
                 Modifier
                     .fillMaxWidth()
                     .height(3.dp),
             ) {
-                val f = timelineFraction(seekPreview ?: positionMs, durationMs)
+                val f = ((seekPreview ?: positionMs).toFloat() / durationMs).coerceIn(0f, 1f)
                 drawRect(Color.White.copy(alpha = 0.25f))
-                drawRect(accent, size = Size(size.width * f, size.height))
+                drawRect(Color.White, size = Size(size.width * f, size.height))
             }
             Text(
                 "${clock(seekPreview ?: positionMs)} / ${clock(durationMs)}",
@@ -604,8 +453,13 @@ internal fun MediaMiniProgress(
 }
 
 /**
- * 长按倍速指示（顶部居中）：入场弹簧、三枚箭头流光。
- * 只读 [active]，不消费触摸。
+ * 长按倍速指示（顶部居中）——合并此前重复的两处提示（HUD「2x」与「▶▶▶ 2.0X」静态胶囊）。
+ *
+ * 动效（2026-10-08 用户反馈改版）：
+ *  - 入场：快速淡入 + 弹簧缩放（轻微回弹）；退场：淡出缩小 —— 出现/消失都不「跳」；
+ *  - 内容：三枚箭头以正弦包络**次第点亮**（相位各错 18%），形成自左向右的「速度流光」。
+ *
+ * 只读 [active]，不消费触摸（挂在 Box 顶层，不影响手势层与控件点击）。
  */
 @Composable
 internal fun SpeedBoostIndicator(
@@ -626,14 +480,14 @@ internal fun SpeedBoostIndicator(
         Row(
             Modifier
                 .clip(RoundedCornerShape(percent = 50))
-                .background(MediaOverlay)
+                .background(Color.Black.copy(alpha = 0.55f))
                 .padding(start = 14.dp, end = 18.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             SpeedChevrons()
             Spacer(Modifier.width(9.dp))
             Text(
-                speedLabel(2f),
+                "2.0X",
                 color = Color.White,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
@@ -642,6 +496,10 @@ internal fun SpeedBoostIndicator(
     }
 }
 
+/**
+ * 三枚「＞」箭头的流光：正弦包络 0 → 1 → 0 铺满一个 1000ms 周期，
+ * 相邻箭头错开 18% 相位 → 亮斑依次扫过（绘制走 Canvas + 圆头线帽，不依赖字体字形）。
+ */
 @Composable
 private fun SpeedChevrons(modifier: Modifier = Modifier) {
     val transition = rememberInfiniteTransition(label = "speedChevrons")
@@ -672,6 +530,15 @@ private fun SpeedChevrons(modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * 播放状态条（缓冲中 / 卡死 / 被音频焦点抑制）。
+ *
+ * 为什么需要：这三种状态下旧实现**屏幕上什么都不显示** —— 用户只看到黑屏，
+ * 而 `BufferView` 的转圈又只在 `isPlaying == true` 时出现（恰好把这三种情况排除在外）。
+ * 结果「缓冲中」和「播不动」在界面上完全无法区分，只能靠退出去重进。
+ *
+ * [message] 为 null 时不占位（不绘制任何东西，不参与事件消费）。
+ */
 @Composable
 internal fun MediaStatusBanner(
     message: String?,
@@ -682,8 +549,8 @@ internal fun MediaStatusBanner(
     if (message == null) return
     Row(
         modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(MediaOverlay)
+            .clip(RoundedCornerShape(percent = 50))
+            .background(Color.Black.copy(alpha = 0.62f))
             .padding(start = 14.dp, end = if (actionLabel != null) 6.dp else 14.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -691,36 +558,39 @@ internal fun MediaStatusBanner(
             message,
             color = Color.White.copy(alpha = 0.92f),
             style = MaterialTheme.typography.labelMedium,
-            modifier = Modifier.weight(1f, fill = false),
         )
         if (actionLabel != null) {
             TextButton(onClick = onAction) {
-                Text(actionLabel, color = mediaAccent(), style = MaterialTheme.typography.labelMedium)
+                Text(actionLabel, color = MtSpec.AccentDark, style = MaterialTheme.typography.labelMedium)
             }
         }
     }
 }
 
+/**
+ * 播放失败面板：错误文案 + 可执行出口（重试 / 交给系统应用）。
+ *
+ * [onOpenExternal] 为 null 时不显示「用其他应用打开」（仅本地文件提供）。
+ * 根节点无 pointerInput → 不挡手势层；按钮自身可点击。
+ */
 @Composable
 internal fun MediaErrorPanel(
     message: String,
     onRetry: () -> Unit,
     onOpenExternal: (() -> Unit)?,
-    modifier: Modifier = Modifier,
 ) {
-    Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize()) {
         Column(
             Modifier
-                .widthIn(max = 400.dp)
-                .background(MediaOverlay, RoundedCornerShape(14.dp))
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .align(Alignment.Center)
+                .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MtVectorIcon(MtIcon.ERROR, size = 20.dp, tint = Color.White)
-                Text("播放失败", color = Color.White, style = MaterialTheme.typography.titleMedium)
-            }
+            Text(
+                "播放失败",
+                color = Color.White,
+                style = MaterialTheme.typography.titleMedium,
+            )
             Text(
                 message,
                 color = Color.White.copy(alpha = 0.85f),
@@ -728,17 +598,14 @@ internal fun MediaErrorPanel(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(top = 6.dp),
             )
+            // 可执行出口：重试 / 交给系统应用（本地文件）
             Row(
-                Modifier.padding(top = 8.dp),
+                Modifier.padding(top = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                TextButton(onClick = onRetry) {
-                    MtVectorIcon(MtIcon.REFRESH, size = 18.dp, tint = mediaAccent())
-                    Spacer(Modifier.width(4.dp))
-                    Text("重试", color = mediaAccent())
-                }
+                TextButton(onClick = onRetry) { Text("重试", color = Color.White) }
                 if (onOpenExternal != null) {
-                    TextButton(onClick = onOpenExternal) { Text("其他应用打开", color = Color.White) }
+                    TextButton(onClick = onOpenExternal) { Text("用其他应用打开", color = Color.White) }
                 }
             }
         }

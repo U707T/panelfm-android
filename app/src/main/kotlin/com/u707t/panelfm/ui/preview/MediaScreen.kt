@@ -2,7 +2,9 @@ package com.u707t.panelfm.ui.preview
 
 import android.media.AudioManager
 import android.view.WindowManager
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
@@ -12,7 +14,10 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -33,7 +38,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -59,7 +63,7 @@ import kotlinx.coroutines.launch
 
 /**
  * 媒体播放（MT 风格 · 纯悬浮控制层）：
- *  - 顶：← / 文件名 / 倍速 / ⋮（循环 · 画面 · 静音）
+ *  - 顶：← / 文件名 / ⋮（倍速 · 循环 · 画面 · 静音），全部悬浮在画面上（无灰条）
  *  - 底：`当前时间 ——— 进度条 ——— 总时长` ＋ 矢量图标控制行：
  *    `⤨  |◀  ↺10  ⏯（居中）  15↻  ▶|  ☰`（7 键均分，播放键正好居中；最右 = 播放列表）
  *  - 播放列表：右侧滑出面板，当前项高亮 + 打开时自动滚到当前项，点按切换
@@ -226,7 +230,7 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
     var looping by remember { mutableStateOf(false) }
     var locked by remember { mutableStateOf(false) }
     var resizeMode by remember { mutableStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
-    var menu by remember { mutableStateOf<MediaMenu?>(null) }
+    var menuOpen by remember { mutableStateOf(false) }
     /** 应用内亮度（1 = 原始，越小越暗）。**不改系统/窗口亮度**，只叠一层黑色遮罩。 */
     var appBrightness by remember { mutableStateOf(1f) }
     var playlist by remember { mutableStateOf<List<com.u707t.panelfm.core.vfs.FileMetadata>>(emptyList()) }
@@ -471,19 +475,8 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
     // ⚠️ 进度拖动中（滑块或横滑手势）不隐藏、不落定 —— 松手后重新计时；
     //    旧实现在拖动中把 seekPreview 落定，会与后续拖动叠加成「超调」（2026-10-08 重审 §2）。
     val progressDragActive = ui.sliderDragging || ui.gestureSeeking
-    fun cyclePlaybackSpeed() {
-        val choices = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
-        val next = choices.indexOfFirst { it == userSpeed }.let { if (it < 0) 1 else (it + 1) % choices.size }
-        userSpeed = choices[next]
-        ui.hud = "播放速度：${speedLabel(userSpeed)}"
-        showControls()
-    }
-    fun toggleLock() {
-        locked = !locked
-        if (!locked) showControls()
-    }
-    LaunchedEffect(controlsVisible, controlsToken, isPlaying, menu, showPlaylist, locked, error, progressDragActive) {
-        if (controlsVisible && isPlaying && menu == null && !showPlaylist && !locked && error == null && !progressDragActive) {
+    LaunchedEffect(controlsVisible, controlsToken, isPlaying, menuOpen, showPlaylist, locked, error, progressDragActive) {
+        if (controlsVisible && isPlaying && !menuOpen && !showPlaylist && !locked && error == null && !progressDragActive) {
             delay(5000)
             controlsVisible = false
         }
@@ -700,7 +693,7 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
             onRelease = { view -> view.player = null },
             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout),
         )
-        if (isAudioOnly && error == null) {
+        if (isAudioOnly) {
             Column(
                 Modifier.align(Alignment.Center),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -716,7 +709,7 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                     style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 12.dp, start = 64.dp, end = 64.dp),
+                    modifier = Modifier.padding(top = 12.dp, start = 32.dp, end = 32.dp),
                 )
             }
         }
@@ -740,11 +733,12 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
         // 也避开了顶部三个瞬时提示（HUD / 倍速动效 / 顶栏）。
         // 底栏展开时按实测高度抬起来（`bottomBarHeightPx` 由 onGloballyPositioned 写入），
         // 收起时不占位。
-        val barsVisible = controlsVisible && !locked
-        val density = LocalDensity.current
-        val bottomBarDp = if (barsVisible) 128.dp else 0.dp
-        val statusInsets = if (barsVisible) WindowInsetsSides.Horizontal else WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
-        if (error == null) MediaStatusBanner(
+        val bottomBarDp = if (controlsVisible && !locked) {
+            with(androidx.compose.ui.platform.LocalDensity.current) { bottomBarHeightPx.toDp() }
+        } else {
+            0.dp
+        }
+        MediaStatusBanner(
             message = MediaPlaybackPolicy.describeSuppression(suppressionReason)
                 ?: when {
                     stalled -> MediaPlaybackPolicy.describeStall(
@@ -768,58 +762,138 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
             onAction = { if (stalled) recoverFromStall() else togglePlay() },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(statusInsets))
-                .padding(start = 12.dp, end = 12.dp, bottom = bottomBarDp + 8.dp),
+                .navigationBarsPadding()
+                .padding(bottom = bottomBarDp + 8.dp),
         )
 
-        // 锁定时只保留一枚解锁入口；其余控件由 MediaControlsOverlay 隐藏。
-        if (locked) {
-            MediaButton(
-                glyph = MediaIcons.Unlocked,
-                label = "解锁控制栏",
-                active = true,
-                iconSize = 22.dp,
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-                    .padding(start = 10.dp),
-                onClick = { toggleLock() },
+        // ---- 顶部：v2.9.1 悬浮工具栏保留，只继续使用新的矢量图标。
+        if (controlsVisible && !locked) {
+            MediaTopBar(
+                title = displayTitle,
+                onBack = onBack,
+                menuOpen = menuOpen,
+                onMenuOpenChange = { menuOpen = it },
+                userSpeed = userSpeed,
+                onSpeedChange = { userSpeed = it },
+                looping = looping,
+                onToggleLoop = { looping = !looping },
+                resizeMode = resizeMode,
+                onResizeModeChange = { resizeMode = it },
+                muted = muted,
+                onToggleMute = { muted = !muted },
+                modifier = Modifier.onGloballyPositioned { topBarHeightPx = it.size.height },
             )
         }
 
-        // ---- 顶部、中央和底部控制：全部由 MediaControlsOverlay 统一布局。
-        if (barsVisible) {
-            MediaControlsOverlay(
+        // ---- 左侧小圆钮：锁定（锁定时常驻，其余控件隐藏）
+        if (controlsVisible || locked) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                    .padding(start = 14.dp)
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = if (locked) 0.22f else 0.12f))
+                    .clickable {
+                        locked = !locked
+                        if (!locked) controlsVisible = true
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Canvas(Modifier.size(20.dp)) { drawLockGlyph(locked) }
+            }
+        }
+
+        // ---- 右侧小圆钮：静音（未锁定且控制栏可见）
+        if (controlsVisible && !locked) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterEnd)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                    .padding(end = 14.dp)
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .clickable { muted = !muted },
+                contentAlignment = Alignment.Center,
+            ) {
+                Canvas(Modifier.size(20.dp)) { drawSpeakerGlyph(muted) }
+            }
+        }
+
+        // ---- 音量（右滑）/ 亮度（左滑）：中央悬浮胶囊（照 IRIS：图标 + 100×4dp 横条）
+        ui.volumeRatio?.let { r ->
+            LevelPanel(
+                ratio = r,
+                kind = LevelKind.VOLUME,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        }
+        ui.brightnessRatio?.let { r ->
+            LevelPanel(
+                ratio = r,
+                kind = LevelKind.BRIGHTNESS,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        }
+
+        // ---- 长按倍速指示（顶部居中；唯一入口，替代旧的「HUD 2x」+「▶▶▶ 2.0X」双提示）
+        SpeedBoostIndicator(
+            active = ui.speedBoost,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 96.dp),
+        )
+
+        // ---- HUD 提示
+        ui.hud?.let {
+            Box(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 60.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text(it, color = Color.White, style = MaterialTheme.typography.labelLarge)
+            }
+        }
+        if (locked) {
+            // 锁定时单击提示
+            LaunchedEffect(locked) { ui.hud = "已锁定，点左侧锁按钮解锁" }
+        }
+
+        // ---- 迷你进度浮层（控制层收起时；见 MediaChrome.kt）
+        if (!controlsVisible && !locked && durationMs > 0 && ui.hud != null) {
+            MediaMiniProgress(
                 title = displayTitle,
-                onBack = onBack,
-                menu = menu,
-                onMenuChange = { menu = it },
-                muted = muted,
-                onToggleMute = { muted = !muted; showControls() },
-                locked = locked,
-                onToggleLock = { toggleLock() },
-                userSpeed = userSpeed,
-                onSpeedChange = { userSpeed = it; showControls() },
-                looping = looping,
-                onToggleLoop = { looping = !looping; showControls() },
-                resizeMode = resizeMode,
-                onResizeModeChange = { resizeMode = it; showControls() },
-                showPause = MediaPlaybackPolicy.showPauseIcon(
-                    playWhenReady = playWhenReady,
-                    playbackState = playbackState,
-                    isPlaying = isPlaying,
-                ),
+                positionMs = positionMs,
+                seekPreview = ui.seekPreview,
+                durationMs = durationMs,
+            )
+        }
+
+        // ---- 底部：进度行 + 矢量图标控制行（悬浮；见 MediaChrome.kt）
+        if (controlsVisible && !locked) {
+            MediaBottomBar(
                 positionMs = positionMs,
                 durationMs = durationMs,
                 bufferedMs = bufferedMs,
                 seekPreview = ui.seekPreview,
                 sliderDragging = ui.sliderDragging,
+                showPause = MediaPlaybackPolicy.showPauseIcon(
+                    playWhenReady = playWhenReady,
+                    playbackState = playbackState,
+                    isPlaying = isPlaying,
+                ),
                 shuffle = shuffle,
-                repeatOne = looping,
                 playingIndex = playlistIndex,
                 playlistSize = playlist.size,
-                speedText = speedLabel(userSpeed),
                 onSeekStart = {
+                    // 用 playWhenReady（意图）而不是 isPlaying（实况）：
+                    // 缓冲中 isPlaying 恒为 false，旧实现会认为「本来就没在播」，
+                    // 松手后不续播 —— 拖一下就再也放不动了。
                     ui.wasPlayingBeforeSeek = player.playWhenReady
                     if (ui.wasPlayingBeforeSeek) player.pause()
                     ui.sliderDragging = true
@@ -839,92 +913,20 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                     if (ui.wasPlayingBeforeSeek) player.play()
                     stalled = false
                 },
-                onToggleShuffle = { toggleShuffle(); showControls() },
-                onPrev = { playAt(playlistIndex - 1); showControls() },
-                onNext = { playAt(playlistIndex + 1); showControls() },
-                onSeekBack = { seekPlayerBy(player, durationMs, -10_000); showControls() },
-                onSeekForward = { seekPlayerBy(player, durationMs, +15_000); showControls() },
-                onTogglePlay = { togglePlay(); showControls() },
-                onToggleRepeat = { looping = !looping; showControls() },
+                onToggleShuffle = { toggleShuffle() },
+                onPrev = { playAt(playlistIndex - 1) },
+                onNext = { playAt(playlistIndex + 1) },
+                onSeekBack = { seekPlayerBy(player, durationMs, -10_000) },
+                onSeekForward = { seekPlayerBy(player, durationMs, +15_000) },
+                onTogglePlay = { togglePlay() },
                 onTogglePlaylist = { showPlaylist = !showPlaylist },
-                onToggleSpeed = { cyclePlaybackSpeed() },
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .onGloballyPositioned { topBarHeightPx = it.size.height },
+                    .align(Alignment.BottomCenter)
+                    .onGloballyPositioned { bottomBarHeightPx = it.size.height },
             )
         }
 
-        // 音量 / 亮度中央浮层
-        ui.volumeRatio?.let { r ->
-            LevelPanel(
-                ratio = r,
-                kind = LevelKind.VOLUME,
-                modifier = Modifier.align(Alignment.Center),
-            )
-        }
-        ui.brightnessRatio?.let { r ->
-            LevelPanel(
-                ratio = r,
-                kind = LevelKind.BRIGHTNESS,
-                modifier = Modifier.align(Alignment.Center),
-            )
-        }
-
-        // ---- 长按倍速指示（顶部居中；唯一入口，替代旧的「HUD 2x」+「▶▶▶ 2.0X」双提示）
-        val cuePosition = Modifier.align(Alignment.TopCenter)
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-            .padding(start = 12.dp, end = 12.dp, top = 68.dp)
-        SpeedBoostIndicator(
-            active = ui.speedBoost,
-            modifier = cuePosition,
-        )
-
-        // ---- HUD 提示
-        ui.hud?.takeUnless { ui.speedBoost }?.let {
-            Box(
-                cuePosition
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(MediaOverlay)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Text(it, color = Color.White, style = MaterialTheme.typography.labelLarge)
-            }
-        }
-        if (locked) {
-            // 锁定时单击提示
-            LaunchedEffect(locked) { ui.hud = "已锁定" }
-        }
-
-        // ---- 迷你进度浮层（控制层收起时；见 MediaChrome.kt）
-        if (!controlsVisible && !locked && durationMs > 0 && ui.hud != null) {
-            MediaMiniProgress(
-                title = displayTitle,
-                positionMs = positionMs,
-                seekPreview = ui.seekPreview,
-                durationMs = durationMs,
-            )
-        }
-
-        // ---- 播放失败面板（重试 / 外部打开；见 MediaChrome.kt）
-        error?.let { msg ->
-            val externalTarget = failedUri ?: uri
-            val topBarDp = if (barsVisible) with(density) { topBarHeightPx.toDp() } else 0.dp
-            MediaErrorPanel(
-                message = msg,
-                modifier = Modifier
-                    .windowInsetsPadding(if (barsVisible) WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal) else WindowInsets.safeDrawing)
-                    .padding(top = topBarDp, bottom = bottomBarDp)
-                    .padding(horizontal = if (barsVisible || locked) 60.dp else 16.dp),
-                onRetry = { retryPlayback() },
-                onOpenExternal = if (externalTarget.scheme == "local") {
-                    { openExternally(externalTarget) }
-                } else {
-                    null
-                },
-            )
-        }
-
-        // 错误时也可切换到其他文件，列表必须在重试按钮上方。
+        // ---- 播放列表面板（右侧滑出；见 MediaPlaylist.kt）
         if (showPlaylist && playlist.isNotEmpty()) {
             MediaPlaylistPanel(
                 playlist = playlist,
@@ -934,6 +936,20 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                     showPlaylist = false
                 },
                 onClose = { showPlaylist = false },
+            )
+        }
+
+        // ---- 播放失败面板（重试 / 外部打开；见 MediaChrome.kt）
+        error?.let { msg ->
+            val externalTarget = failedUri ?: uri
+            MediaErrorPanel(
+                message = msg,
+                onRetry = { retryPlayback() },
+                onOpenExternal = if (externalTarget.scheme == "local") {
+                    { openExternally(externalTarget) }
+                } else {
+                    null
+                },
             )
         }
     }

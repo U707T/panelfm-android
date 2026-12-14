@@ -11,8 +11,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -70,25 +72,27 @@ internal object MediaIcons {
     )
     /** 上一项 / 下一项：三角形 + 竖条，实心描边。 */
     val Previous = MediaGlyph(
-        listOf("M19 20 9 12l10-8v16Z", "M5 5v14"),
-        strokes = true,
+        listOf(
+            "M18.2 19.2V4.8L7.2 12Z",
+            "M5.4 5.2V18.8",
+        ),
         fill = true,
-        strokeWidth = 2.4f,
     )
     val Next = MediaGlyph(
-        listOf("M5 4l10 8-10 8V4Z", "M19 5v14"),
-        strokes = true,
+        listOf(
+            "M5.8 19.2V4.8L16.8 12Z",
+            "M18.6 5.2V18.8",
+        ),
         fill = true,
-        strokeWidth = 2.4f,
     )
     /** 播放键：大圆润实心三角。 */
     val Play = MediaGlyph(
-        listOf("M8 4.6C8 3.7 9 3.1 9.8 3.6L20.5 11.4C21.3 11.9 21.3 13.1 20.5 13.6L9.8 21.4C9 21.9 8 21.3 8 20.4Z"),
+        listOf("M8 5.5C8 4.1 9.5 3.3 10.7 4.1L20.3 11.3C21.4 12.1 21.4 13.6 20.3 14.4L10.7 21.6C9.5 22.4 8 21.6 8 20.2Z"),
         fill = true,
     )
     /** 暂停键：两根圆角竖条。 */
     val Pause = MediaGlyph(
-        listOf("M6.5 5h3.6v14H6.5z", "M13.9 5h3.6v14h-3.6z"),
+        listOf("M6.2 5.2h3.8v13.6H6.2z", "M14 5.2h3.8v13.6H14z"),
         fill = true,
     )
     val Replay10 = MediaGlyph(
@@ -101,6 +105,61 @@ internal object MediaIcons {
     )
     val Close = MediaGlyph(listOf("M18 6 6 18", "m6 6 12 12"), strokes = true)
 }
+
+/** v2.9.1 播放界面仍使用旧的 DrawScope 绘制入口；这里把这些入口转接到统一的新矢量图标。 */
+private fun DrawScope.drawMediaGlyph(glyph: MediaGlyph, tint: Color = Color.White) {
+    val parsed = glyph.paths.map { PathParser().parsePathString(it).toPath() }
+    val k = size.minDimension / 24f
+    withTransform({ scale(k, k, pivot = Offset.Zero) }) {
+        parsed.forEach { path ->
+            if (glyph.fill) drawPath(path, tint)
+            if (glyph.strokes) {
+                drawPath(
+                    path,
+                    tint,
+                    style = Stroke(glyph.strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                )
+            }
+        }
+        glyph.digits?.let { digits ->
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = tint.toArgb()
+                textSize = 8.6f
+                textAlign = android.graphics.Paint.Align.CENTER
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                isFakeBoldText = true
+            }
+            drawContext.canvas.nativeCanvas.drawText(
+                digits,
+                12f,
+                12f - (paint.descent() + paint.ascent()) / 2f,
+                paint,
+            )
+        }
+    }
+}
+
+private fun Color.toArgb(): Int = android.graphics.Color.argb(
+    (alpha * 255f + 0.5f).toInt(),
+    (red * 255f + 0.5f).toInt(),
+    (green * 255f + 0.5f).toInt(),
+    (blue * 255f + 0.5f).toInt(),
+)
+
+internal fun DrawScope.drawPlayGlyph() = drawMediaGlyph(MediaIcons.Play)
+internal fun DrawScope.drawPauseGlyph() = drawMediaGlyph(MediaIcons.Pause)
+internal fun DrawScope.drawSkipGlyph(next: Boolean) = drawMediaGlyph(if (next) MediaIcons.Next else MediaIcons.Previous)
+internal fun DrawScope.drawShuffleGlyph() = drawMediaGlyph(MediaIcons.Shuffle)
+internal fun DrawScope.drawPlaylistGlyph() = drawMediaGlyph(MediaIcons.Playlist)
+internal fun DrawScope.drawLockGlyph(locked: Boolean) = drawMediaGlyph(if (locked) MediaIcons.Lock else MediaIcons.Unlocked)
+internal fun DrawScope.drawSpeakerGlyph(muted: Boolean) = drawMediaGlyph(if (muted) MediaIcons.Muted else MediaIcons.Volume)
+internal fun DrawScope.drawReplayGlyph(forward: Boolean) = drawMediaGlyph(
+    MediaGlyph(
+        paths = (if (forward) MediaIcons.Forward15 else MediaIcons.Replay10).paths,
+        strokes = true,
+        digits = if (forward) "15" else "10",
+    ),
+)
 
 /**
  * 绘制 [MediaGlyph]。填充与描边是两条独立绘制路径：播放三角不会因为描边设置被吃成空心，
