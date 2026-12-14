@@ -196,8 +196,10 @@ fun AppsScreen(
             val pageApps = AppList.filter(apps, AppTab.entries[page], query)
             if (loaded && pageApps.isEmpty()) {
                 EmptyState(
+                    icon = if (query.isBlank()) MtIcon.ANDROID else MtIcon.SEARCH,
                     title = if (query.isBlank()) "这一页没有应用" else "没有匹配的应用",
-                    subtitle = if (query.isBlank()) null else "换个关键字，或左右滑动切换分页",
+                    actionLabel = if (query.isBlank()) null else "清空搜索",
+                    onAction = { query = "" },
                 )
             } else {
                 LazyColumn(Modifier.fillMaxSize()) {

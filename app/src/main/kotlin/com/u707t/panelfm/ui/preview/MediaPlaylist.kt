@@ -7,11 +7,14 @@ package com.u707t.panelfm.ui.preview
 //  - MediaPlaylistPanel：右侧滑出面板（当前项高亮 + 打开时自动滚到当前项）
 // ================================================================================================
 
-import androidx.compose.foundation.Canvas
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
@@ -20,10 +23,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -38,7 +39,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.u707t.panelfm.AppContainer
@@ -46,6 +52,7 @@ import com.u707t.panelfm.core.common.MimeTypes
 import com.u707t.panelfm.core.ui.MtIcon
 import com.u707t.panelfm.core.ui.MtIconButton
 import com.u707t.panelfm.core.ui.MtSpec
+import com.u707t.panelfm.core.ui.MtVectorIcon
 import com.u707t.panelfm.core.vfs.FileMetadata
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.ui.browser.clickableNoRipple
@@ -134,7 +141,10 @@ internal fun MediaPlaylistPanel(
     onPick: (Int) -> Unit,
     onClose: () -> Unit,
 ) {
-    Box(Modifier.fillMaxSize()) {
+    BackHandler(onBack = onClose)
+    val accent = mediaAccent()
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val panelWidth = (maxWidth * 0.86f).coerceAtMost(360.dp)
         // 遮罩：点空白关闭（无涟漪）
         Box(
             Modifier
@@ -145,11 +155,11 @@ internal fun MediaPlaylistPanel(
         Column(
             Modifier
                 .align(Alignment.CenterEnd)
+                .width(panelWidth)
                 .fillMaxHeight()
-                .fillMaxWidth(0.86f)
-                .widthIn(max = 360.dp)
                 .clip(RoundedCornerShape(topStart = MtSpec.CornerLarge, bottomStart = MtSpec.CornerLarge))
-                .background(Color(0xF0121212))
+                .background(Color(0xF716181D))
+                .semantics { paneTitle = "播放列表" }
                 // 面板空白处吞掉点击，避免落到手势层误切换控制层
                 .clickableNoRipple { }
                 .windowInsetsPadding(WindowInsets.safeDrawing),
@@ -160,14 +170,18 @@ internal fun MediaPlaylistPanel(
                     .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text("播放列表", color = Color.White, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        if (currentIndex in playlist.indices) "${currentIndex + 1} / ${playlist.size}" else "${playlist.size} 个",
-                        color = Color.White.copy(alpha = 0.65f),
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
+                Text(
+                    "播放列表",
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    if (currentIndex in playlist.indices) "${currentIndex + 1} / ${playlist.size}" else "${playlist.size} 个",
+                    color = Color.White.copy(alpha = 0.7f),
+                    style = MaterialTheme.typography.labelMedium,
+                )
                 MtIconButton(
                     icon = MtIcon.CLOSE,
                     contentDescription = "关闭播放列表",
@@ -181,52 +195,53 @@ internal fun MediaPlaylistPanel(
                     .height(1.dp)
                     .background(Color.White.copy(alpha = 0.12f)),
             )
-            val listState = rememberLazyListState()
-            LaunchedEffect(Unit) {
-                // 打开时滚到当前项附近（前留两行），长列表不用手动找
-                if (currentIndex > 0) listState.scrollToItem((currentIndex - 2).coerceAtLeast(0))
+            val listState = rememberLazyListState(initialFirstVisibleItemIndex = currentIndex.coerceAtLeast(0))
+            LaunchedEffect(currentIndex) {
+                if (currentIndex in playlist.indices && listState.layoutInfo.visibleItemsInfo.none { it.index == currentIndex }) {
+                    listState.scrollToItem(currentIndex)
+                }
             }
-            LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
                 itemsIndexed(playlist) { index, item ->
                     val current = index == currentIndex
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clickable { onPick(index) }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (current) accent.copy(alpha = 0.14f) else Color.Transparent)
+                            .clickable(role = Role.Button) { onPick(index) }
+                            .semantics { selected = current }
+                            .heightIn(min = 48.dp)
+                            .padding(start = 6.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            "${index + 1}",
-                            color = if (current) MtSpec.AccentDark else Color.White.copy(alpha = 0.5f),
-                            style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier.width(26.dp),
-                        )
-                        Text(
-                            item.name,
-                            color = if (current) MtSpec.AccentDark else Color.White.copy(alpha = 0.88f),
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (current) {
-                            Canvas(
-                                Modifier
-                                    .padding(start = 8.dp)
-                                    .size(10.dp),
-                            ) {
-                                drawPath(
-                                    Path().apply {
-                                        moveTo(size.width * 0.06f, size.height * 0.10f)
-                                        lineTo(size.width * 0.94f, size.height * 0.50f)
-                                        lineTo(size.width * 0.06f, size.height * 0.90f)
-                                        close()
-                                    },
-                                    MtSpec.AccentDark,
+                        Box(Modifier.widthIn(min = 32.dp), contentAlignment = Alignment.Center) {
+                            if (current) {
+                                MtVectorIcon(MtIcon.PLAY, size = 22.dp, tint = accent)
+                            } else {
+                                Text(
+                                    "${index + 1}",
+                                    color = Color.White.copy(alpha = 0.6f),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
                                 )
                             }
                         }
+                        Text(
+                            item.name,
+                            color = if (current) accent else Color.White.copy(alpha = 0.9f),
+                            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(start = 6.dp),
+                        )
                     }
                 }
             }

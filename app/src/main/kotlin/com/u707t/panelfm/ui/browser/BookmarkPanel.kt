@@ -369,8 +369,8 @@ private fun BookmarkList(
 ) {
     if (bookmarks.isEmpty()) {
         EmptyState(
+            icon = MtIcon.BOOKMARK,
             title = "还没有书签",
-            subtitle = "⋮ →「添加书签（当前目录）」，或在双列页 ⋮ 菜单里「添加书签」",
         )
         return
     }
@@ -474,8 +474,8 @@ private fun RecentList(
 ) {
     if (recents.isEmpty()) {
         EmptyState(
+            icon = MtIcon.TIME,
             title = "还没有访问记录",
-            subtitle = "在双列页打开过的目录会出现在这里",
         )
         return
     }

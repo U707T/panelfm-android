@@ -59,6 +59,7 @@ import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.ui.EmptyState
 import com.u707t.panelfm.core.ui.FileIcon
+import com.u707t.panelfm.core.ui.MtIcon
 import com.u707t.panelfm.core.ui.MtListRow
 import com.u707t.panelfm.tools.TrashRestoreOutcome
 import com.u707t.panelfm.tools.TrashService
@@ -121,7 +122,7 @@ fun TrashScreen(container: AppContainer, onBack: () -> Unit) {
         }
 
         if (items.isEmpty()) {
-            EmptyState("回收站是空的", "删除本地文件会先进这里，可随时还原")
+            EmptyState("回收站是空的", icon = MtIcon.DELETE)
         } else {
             val sorted = sortTrash(items, sortMode)
             val groups: List<Pair<String?, List<TrashService.Entry>>> =

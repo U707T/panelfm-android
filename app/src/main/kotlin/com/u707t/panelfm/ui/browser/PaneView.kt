@@ -395,6 +395,7 @@ fun PaneView(
                                 onAction = { controller.refresh(side) },
                             )
                             pane.filtered -> EmptyState(
+                                icon = MtIcon.SEARCH,
                                 title = "没有匹配项",
                                 actionLabel = "清除过滤",
                                 onAction = {
@@ -406,12 +407,13 @@ fun PaneView(
                             // —— 用户看到的是「目录是空的」，实际是「这次没读到」。给中性空态，
                             // 重试入口在上面的提示条上。
                             pane.errorNotice != null -> EmptyState(
+                                icon = MtIcon.INFO,
                                 title = "本次刷新没有读到内容",
-                                subtitle = "列表暂时无法确认，可点上方「重试」再试一次。",
                                 actionLabel = "重试",
                                 onAction = { controller.refresh(side) },
                             )
                             else -> EmptyState(
+                                icon = MtIcon.FOLDER,
                                 title = "空文件夹",
                                 actionLabel = if (pane.uri.scheme != "archive") "新建文件夹" else null,
                                 onAction = onCreateFolder,

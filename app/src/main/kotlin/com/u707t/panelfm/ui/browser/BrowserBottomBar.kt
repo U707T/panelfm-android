@@ -248,6 +248,7 @@ internal fun BrowserBottomBar(
                         MtBottomIconButton(
                             icon = MtIcon.PLUS,
                             label = "新建（长按直接新建文件）",
+                            highlighted = true,
                             onLongClick = { creatingFile = true },
                         ) { showCreateMenu = true }
                         // MT：新建（＋）弹出菜单

@@ -341,7 +341,6 @@ fun MtBottomIconButton(
         .fillMaxHeight()
         .width(MtSpec.BottomButtonWidth)
         .clip(androidx.compose.foundation.shape.RoundedCornerShape(MtSpec.CornerSmall))
-        .background(if (highlighted) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent)
     val modifier = if (onLongClick != null) {
         base
             .mtCombinedClickable(
@@ -363,9 +362,16 @@ fun MtBottomIconButton(
             }
     }
     Box(modifier, contentAlignment = Alignment.Center) {
+        if (highlighted && enabled) {
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f), CircleShape),
+            )
+        }
         MtVectorIcon(
             icon = icon,
-            size = MtSpec.BottomBarIcon,
+            size = if (highlighted) 26.dp else MtSpec.BottomBarIcon,
             tint = when {
                 !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
                 highlighted -> MaterialTheme.colorScheme.primary
