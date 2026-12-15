@@ -1,21 +1,17 @@
 package com.u707t.panelfm.core.ui
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 
 /**
  * MT 的「带历史记录的输入框」（`app:recordKey`）。
@@ -54,14 +50,12 @@ fun HistoryTextField(
             trailingIcon = {
                 Row {
                     trailing?.invoke()
-                    // MT：输入框右侧的 ▾ = 调出历史
-                    Box(
-                        Modifier
-                            .clickable(enabled = enabled) { menu = true }
-                            .padding(horizontal = 10.dp),
-                    ) {
-                        Text("▾", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                    MtIconButton(
+                        MtIcon.EXPAND, "输入历史",
+                        enabled = enabled,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        onClick = { menu = true },
+                    )
                     ClaudeDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         if (history.isEmpty()) {
                             ClaudeMenuItem(
@@ -89,9 +83,7 @@ fun HistoryTextField(
 fun HistoryButton(history: List<String>, modifier: Modifier = Modifier, onPick: (String) -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Box(modifier) {
-        TextButton(onClick = { menu = true }) {
-            Text("🕘", style = MaterialTheme.typography.titleMedium)
-        }
+        MtIconButton(MtIcon.TIME, "输入历史") { menu = true }
         ClaudeDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             if (history.isEmpty()) {
                 ClaudeMenuItem(

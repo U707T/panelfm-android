@@ -645,7 +645,7 @@ private fun ParentRow(enabled: Boolean = true, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .height(ROW_HEIGHT)
+            .heightIn(min = ROW_HEIGHT)
             .clickable(enabled = enabled, onClick = onClick)
             .clearAndSetSemantics {
                 contentDescription = "返回上级目录"
@@ -658,6 +658,8 @@ private fun ParentRow(enabled: Boolean = true, onClick: () -> Unit) {
         MtVectorIcon(MtIcon.UP, size = MtSpec.RowIcon, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(
             "上一级",
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.bodyMedium.copy(fontSize = MtSpec.RowNameSize, lineHeight = 17.sp),
             // 主题感知：深色主题下用 onSurface（旧实现写死近黑色 → 深色下不可读）
             color = MaterialTheme.colorScheme.onSurface,

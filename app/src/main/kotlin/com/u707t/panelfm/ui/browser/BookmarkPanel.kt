@@ -9,15 +9,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -56,6 +58,7 @@ import com.u707t.panelfm.core.ui.ClaudeDropdownMenu
 import com.u707t.panelfm.core.ui.EmptyState
 import com.u707t.panelfm.core.ui.FileIcon
 import com.u707t.panelfm.core.ui.MtIcon
+import com.u707t.panelfm.core.ui.MtIconButton
 import com.u707t.panelfm.core.ui.MtMenuRow
 import com.u707t.panelfm.core.ui.MtVectorIcon
 import com.u707t.panelfm.core.ui.mtCombinedClickable
@@ -282,24 +285,22 @@ private fun BookmarkPanelHeader(
     Row(
         modifier
             .fillMaxWidth()
-            .height(48.dp),
+            .heightIn(min = 48.dp)
+            .selectableGroup(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         BookmarkTab.entries.forEach { item ->
             val selected = item == tab
             Box(
                 Modifier
-                    .fillMaxHeight()
-                    .clickableNoRipple { onTabChange(item) }
-                    .padding(horizontal = 18.dp)
-                    .semantics {
-                        role = Role.Tab
-                        contentDescription = item.label
-                    },
+                    .heightIn(min = 48.dp)
+                    .selectable(selected, role = Role.Tab, onClick = { onTabChange(item) })
+                    .padding(horizontal = 18.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     item.label,
+                    modifier = Modifier.padding(vertical = 4.dp),
                     style = MaterialTheme.typography.bodyLarge.copy(
                         fontSize = 15.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
@@ -307,36 +308,22 @@ private fun BookmarkPanelHeader(
                     color = if (selected) MaterialTheme.colorScheme.onSurface
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                // MT 的 TabLayout 指示条：贴着标题行底边的一条强调色细线
+                // 下划线只跟随文字宽度，不参与测量，切换时不会推走相邻标签或菜单。
                 if (selected) {
-                    Box(
-                        Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth(0.74f)
-                            .height(2.5.dp)
-                            .background(MaterialTheme.colorScheme.primary),
-                    )
+                    Box(Modifier.matchParentSize(), contentAlignment = Alignment.BottomCenter) {
+                        Box(Modifier.fillMaxWidth().height(2.5.dp).background(MaterialTheme.colorScheme.primary))
+                    }
                 }
             }
         }
         Spacer(Modifier.weight(1f))
         Box {
-            Box(
-                Modifier
-                    .size(44.dp)
-                    .clickableNoRipple { menu = true }
-                    .semantics {
-                        role = Role.Button
-                        contentDescription = "书签菜单"
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                MtVectorIcon(
-                    icon = MtIcon.MORE,
-                    size = 20.dp,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            MtIconButton(
+                icon = MtIcon.MORE,
+                contentDescription = "书签菜单",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                onClick = { menu = true },
+            )
             ClaudeDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 MtMenuRow(MtIcon.BOOKMARK, "添加书签（当前目录）") {
                     menu = false

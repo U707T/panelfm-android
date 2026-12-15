@@ -3,6 +3,7 @@ package com.u707t.panelfm.ui.editor
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,12 +24,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.u707t.panelfm.core.ui.ClaudeDropdownMenu
 import com.u707t.panelfm.core.ui.ClaudeMenuItem
+import com.u707t.panelfm.core.ui.MtIcon
+import com.u707t.panelfm.core.ui.MtIconButton
 
 /** 查找条上的三个选项（对应 sora searcher 的「正则 / 大小写 / 全词」）。 */
 internal data class EditorSearchOptionsState(
@@ -149,6 +150,7 @@ private fun RowScope.SearchActionButton(label: String, enabled: Boolean, onClick
     TextButton(
         onClick = onClick,
         enabled = enabled,
+        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 8.dp),
         modifier = Modifier.weight(1f),
     ) {
         Text(label)
@@ -167,9 +169,7 @@ private fun SearchOptionsMenu(
     onToggleWholeWord: (Boolean) -> Unit,
 ) {
     Box {
-        TextButton(onClick = { onExpandedChange(true) }) {
-            Text("⋮", fontWeight = FontWeight.Bold, fontSize = 20.sp)
-        }
+        MtIconButton(MtIcon.MORE, "查找选项") { onExpandedChange(true) }
         ClaudeDropdownMenu(expanded = expanded, onDismissRequest = { onExpandedChange(false) }) {
             SearchOptionItem("正则表达式", options.regex) {
                 onToggleRegex(!options.regex)
@@ -232,9 +232,12 @@ internal fun EditorField(
         )
         if (historyEnabled) {
             Box {
-                TextButton(enabled = enabled, onClick = { historyMenu = true }) {
-                    Text("▾", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                MtIconButton(
+                    MtIcon.EXPAND, "输入历史",
+                    enabled = enabled,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    onClick = { historyMenu = true },
+                )
                 ClaudeDropdownMenu(expanded = historyMenu, onDismissRequest = { historyMenu = false }) {
                     if (history.isEmpty()) {
                         ClaudeMenuItem(

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.padding
@@ -103,7 +104,7 @@ import com.u707t.panelfm.core.vfs.VfsUri
 import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
-import com.u707t.panelfm.core.ui.ClaudeDropdownMenu
+import com.u707t.panelfm.core.ui.ClaudeMenuAboveAnchor
 
 // ================================================================================================
 // 从 DualPaneScreen 拆出（重审 🔴1b）：底栏（选择当前目录 / 多选工具栏 / 命令栏）。
@@ -133,28 +134,24 @@ internal fun BrowserBottomBar(
         // ---------------- 底部：MT「选择当前目录」模式 / 多选工具栏 / 命令栏
         val pickDir = ui.pickDirFor
         if (pickDir != null) {
-            // MT 0x7f0c0025：底栏上方浮出一个全宽按钮「选择当前目录」（090084）+ 取消
-            // 用局部 val 而不是 `!!`：确认按钮会先把 pickDirFor 置空再读它，
-            // 旧写法的 `!!` 在这一帧就是 NullPointerException（组合期 = 闪退）。
-            val purpose = pickDir
-            Row(
+            DividerPx()
+            Column(
                 Modifier
                     .fillMaxWidth()
-                    .height(MtSpec.BottomBarHeight)
-                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = BottomBarExtraPadding),
             ) {
                 Text(
-                    "选择当前目录：" + middleEllipsis(focused.uri.displayPath.ifEmpty { "/" }, maxChars = 22),
+                    "当前目录：" + focused.uri.displayPath.ifEmpty { "/" },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.MiddleEllipsis,
                 )
-                TextButton(onClick = {
-                    val picked = controller.confirmPickDir()
-                    if (picked != null) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { controller.cancelPickDir() }) { Text("取消") }
+                    TextButton(onClick = {
+                        val picked = controller.confirmPickDir() ?: return@TextButton
                         when (picked.purpose) {
                             PickDirPurpose.EXTRACT -> {
                                 // 两种来源：长按压缩包文件的「解压到文件夹…」 / 压缩包内选中项的解压
@@ -173,9 +170,8 @@ internal fun BrowserBottomBar(
                             PickDirPurpose.COPY_TO, PickDirPurpose.MOVE_TO ->
                                 controller.transferToPickedDir(picked)
                         }
-                    }
-                }) { Text(purpose.label) }
-                TextButton(onClick = { controller.cancelPickDir() }) { Text("取消") }
+                    }) { Text(pickDir.label) }
+                }
             }
         } else if (focused.hasSelection) {
             // MT：多选模式下底栏变成「全选 / 反选 / 类选 / …」动态按钮（0x7f11062b/632/633）
@@ -185,12 +181,11 @@ internal fun BrowserBottomBar(
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .height(MtSpec.BottomBarHeight + bottomExtraSel)
+                        .heightIn(min = MtSpec.BottomBarHeight + bottomExtraSel)
                         .padding(bottom = bottomExtraSel)
                         .background(MaterialTheme.colorScheme.surface)
                         .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
                     BottomTextCommand("全选") { controller.selectAll(focusSide) }
                     BottomTextCommand("反选") { controller.invertSelection(focusSide) }
@@ -210,7 +205,7 @@ internal fun BrowserBottomBar(
                         .height(MtSpec.BottomBarHeight + bottomExtra)
                         .padding(bottom = bottomExtra)
                         .background(MaterialTheme.colorScheme.surface)
-                        .pointerInput(Unit) {
+                        .pointerInput(settings.bookmarkSwipe) {
                             // 底栏上滑 → 书签抽屉（MT 0x7f1107ca「从底部工具栏上滑即可打开书签」）。
                             // 文档 G.1.3 提醒：热区要在底栏上边缘之上、并与全面屏手势错开；
                             // 阈值取 MtGesture.SwipeBookmarkDp（32dp，文档 G.5），且本次手势只触发一次。
@@ -231,28 +226,30 @@ internal fun BrowserBottomBar(
                         }
                         .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
                     // MT 底栏：后退 / 前进 / 新建 / 同步 / 上级（§1.5 + G.3.3）
                     MtBottomIconButton(
                         icon = MtIcon.CHEVRON_L,
+                        modifier = Modifier.weight(1f),
                         label = "后退",
                         enabled = focused.tab.back.isNotEmpty(),
                     ) { controller.back(focusSide) }
                     MtBottomIconButton(
                         icon = MtIcon.CHEVRON_R,
+                        modifier = Modifier.weight(1f),
                         label = "前进",
                         enabled = focused.tab.forward.isNotEmpty(),
                     ) { controller.forward(focusSide) }
-                    Box {
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                         MtBottomIconButton(
                             icon = MtIcon.PLUS,
+                            modifier = Modifier.fillMaxWidth(),
                             label = "新建（长按直接新建文件）",
                             highlighted = true,
                             onLongClick = { creatingFile = true },
                         ) { showCreateMenu = true }
                         // MT：新建（＋）弹出菜单
-                        ClaudeDropdownMenu(expanded = showCreateMenu, onDismissRequest = { showCreateMenu = false }) {
+                        ClaudeMenuAboveAnchor(expanded = showCreateMenu, onDismissRequest = { showCreateMenu = false }) {
                             MtMenuRow(MtIcon.FOLDER, "新建文件夹") { showCreateMenu = false; creatingFolder = true }
                             MtMenuRow(MtIcon.FILE, "新建文件") { showCreateMenu = false; creatingFile = true }
                         }
@@ -263,12 +260,14 @@ internal fun BrowserBottomBar(
                     // 语义是「把两个窗格同步成一样」= 两个相向的箭头（`0x7f0801f8`）。
                     MtBottomIconButton(
                         icon = MtIcon.SWAP,
+                        modifier = Modifier.weight(1f),
                         label = "同步路径到另一窗口（长按过滤）",
                         onLongClick = { filterInput = true },
                     ) { controller.syncPath() }
                     // 压缩包内部也能「↑」（回到压缩包所在目录），与 PaneView 的 canGoUp 一致
                     MtBottomIconButton(
                         icon = MtIcon.UP,
+                        modifier = Modifier.weight(1f),
                         label = "上级目录（长按跳转路径）",
                         enabled = focused.uri.parent != null || focused.uri.scheme == "archive",
                         onLongClick = { gotoPath = true },

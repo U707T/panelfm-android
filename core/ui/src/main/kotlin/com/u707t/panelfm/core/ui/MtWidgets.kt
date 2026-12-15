@@ -332,16 +332,17 @@ fun Modifier.mtCombinedClickable(
 fun MtBottomIconButton(
     icon: MtIcon,
     label: String,
+    modifier: Modifier = Modifier,
     enabled: Boolean = true,
     highlighted: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
-    val base = Modifier
+    val base = modifier
         .fillMaxHeight()
         .width(MtSpec.BottomButtonWidth)
         .clip(androidx.compose.foundation.shape.RoundedCornerShape(MtSpec.CornerSmall))
-    val modifier = if (onLongClick != null) {
+    val clickableModifier = if (onLongClick != null) {
         base
             .mtCombinedClickable(
                 enabled = enabled,
@@ -361,7 +362,7 @@ fun MtBottomIconButton(
                 role = Role.Button
             }
     }
-    Box(modifier, contentAlignment = Alignment.Center) {
+    Box(clickableModifier, contentAlignment = Alignment.Center) {
         if (highlighted && enabled) {
             Box(
                 Modifier

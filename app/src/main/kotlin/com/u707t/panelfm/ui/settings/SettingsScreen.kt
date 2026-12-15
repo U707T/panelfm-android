@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -726,6 +725,7 @@ private fun <T> ChoiceSheet(
             Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(bottom = 8.dp),
         ) {
             SheetTitle(title)
@@ -745,8 +745,8 @@ private fun <T> ChoiceSheet(
                                 }
                             },
                         )
-                        .height(52.dp)
-                        .padding(horizontal = 20.dp),
+                        .heightIn(min = 52.dp)
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -787,6 +787,7 @@ private fun PaletteSheet(
             Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(bottom = 8.dp),
         ) {
             SheetTitle("配色")
@@ -806,8 +807,8 @@ private fun PaletteSheet(
                                 }
                             },
                         )
-                        .height(56.dp)
-                        .padding(horizontal = 20.dp),
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

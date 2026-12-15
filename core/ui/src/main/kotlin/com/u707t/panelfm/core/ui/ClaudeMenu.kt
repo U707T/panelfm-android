@@ -1,27 +1,39 @@
 package com.u707t.panelfm.core.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -30,8 +42,15 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 
 /**
  * 浮层的「Claude 几何 + 应用主题色」。
@@ -92,7 +111,7 @@ fun ClaudeMenuTheme(content: @Composable () -> Unit) {
 /**
  * 统一菜单浮层（替换 `DropdownMenu`）：
  *  - 16dp 圆角、主题 surface、1px 细边、8dp 柔和阴影；
- *  - 内容四周 6dp 内边距，行本身再用 10dp 圆角点击态；
+ *  - 左右 6dp 内边距，上下沿用 Material 菜单留白，行本身再用 10dp 圆角点击态；
  *  - 宽度上限 360dp，避免长文案把菜单拉成整屏宽的「大白板」；
  *  - 位置仍由 Compose 按锚点自动避让，不会跑出屏幕。
  */
@@ -101,7 +120,7 @@ fun ClaudeDropdownMenu(
     expanded: Boolean,
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
-    scrollState: ScrollState = androidx.compose.foundation.rememberScrollState(),
+    scrollState: ScrollState = rememberScrollState(),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val p = currentClaudePalette()
@@ -117,7 +136,63 @@ fun ClaudeDropdownMenu(
             shadowElevation = 8.dp,
             border = BorderStroke(1.dp, p.border),
         ) {
-            Column(Modifier.padding(6.dp), content = content)
+            Column(Modifier.padding(horizontal = 6.dp), content = content)
+        }
+    }
+}
+
+/** 底栏按钮专用。以实测宽度定位，避免先按起边展开、下一帧才跳到中间。 */
+@Composable
+fun ClaudeMenuAboveAnchor(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    if (!expanded) return
+    val gap = with(LocalDensity.current) { 8.dp.roundToPx() }
+    val position = remember(gap) {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize,
+            ): IntOffset {
+                val (x, y) = menuAboveAnchor(
+                    anchorBounds.left, anchorBounds.right, anchorBounds.top,
+                    windowSize.width, windowSize.height, popupContentSize.width, popupContentSize.height, gap,
+                )
+                return IntOffset(x, y)
+            }
+        }
+    }
+    Popup(
+        popupPositionProvider = position,
+        onDismissRequest = onDismissRequest,
+        properties = PopupProperties(focusable = true),
+    ) {
+        ClaudeMenuTheme {
+            val p = currentClaudePalette()
+            val reveal = remember { Animatable(0f) }
+            LaunchedEffect(Unit) { reveal.animateTo(1f, tween(120)) }
+            Surface(
+                modifier = Modifier.widthIn(min = 148.dp, max = 360.dp).width(IntrinsicSize.Max)
+                    .graphicsLayer {
+                        transformOrigin = TransformOrigin(0.5f, 1f)
+                        scaleX = 0.94f + 0.06f * reveal.value
+                        scaleY = scaleX
+                        alpha = reveal.value
+                    },
+                shape = RoundedCornerShape(16.dp),
+                color = p.surface,
+                shadowElevation = 8.dp,
+                border = BorderStroke(1.dp, p.border),
+            ) {
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 8.dp),
+                    content = content,
+                )
+            }
         }
     }
 }
@@ -199,7 +274,7 @@ fun ClaudeMenuItem(
                 fontWeight = FontWeight.Normal,
             ),
             color = p.text.copy(alpha = alpha),
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .weight(1f)
@@ -212,6 +287,7 @@ fun ClaudeMenuItem(
                 trailingText,
                 style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
                 color = p.muted.copy(alpha = alpha),
+                modifier = Modifier.padding(start = 8.dp),
             )
         }
     }

@@ -2,7 +2,6 @@ package com.u707t.panelfm.ui.browser
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -10,8 +9,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -25,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.u707t.panelfm.core.ui.ClaudeMenuTheme
 import com.u707t.panelfm.core.ui.MtIcon
+import com.u707t.panelfm.core.ui.MtIconButton
 import com.u707t.panelfm.core.ui.MtVectorIcon
 import com.u707t.panelfm.core.ui.currentClaudePalette
 import com.u707t.panelfm.core.ui.mtCombinedClickable
@@ -80,10 +82,10 @@ fun MtActionSheet(
                                     .background(p.accent),
                             )
                             Text(
-                                "带 ● 的菜单表示可以长按触发单窗口操作",
+                                "长按带点的操作可在当前窗口执行",
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                                 color = p.muted,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier
                                     .weight(1f)
@@ -99,44 +101,29 @@ fun MtActionSheet(
                                 modifier = Modifier.weight(1f),
                             )
                         }
-                        Box(
-                            Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(p.hover)
-                                .clickable { onDismiss() },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            MtVectorIcon(
-                                icon = MtIcon.CLOSE,
-                                size = 15.dp,
-                                tint = p.muted,
-                            )
-                        }
+                        MtIconButton(MtIcon.CLOSE, "关闭操作菜单", tint = p.muted, onClick = onDismiss)
                     }
-                    androidx.compose.foundation.layout.Spacer(Modifier.padding(vertical = 4.dp))
-                    // 两列网格（MT 截图2 布局）；带 section 的项前插一行小标题
-                    //（按文件类型的二级菜单：压缩包的解压、APK 的安装等）
-                    var lastSection: String? = null
-                    actions.chunked(2).forEach { row ->
-                        val section = row.firstOrNull()?.section
-                        if (section != null && section != lastSection) {
-                            Text(
-                                section,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 10.5.sp,
-                                    letterSpacing = 0.06.sp,
-                                ),
-                                color = p.accent,
-                                modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 2.dp),
-                            )
-                        }
-                        lastSection = section
-                        Row(Modifier.fillMaxWidth()) {
-                            row.forEach { action ->
-                                MtActionCell(action, Modifier.weight(1f), onAction, onLongAction)
+                    // 先分组再排两列，避免专属操作填进上一组最后一个空位。
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        actions.groupBy { it.section }.forEach { (section, group) ->
+                            if (section != null) {
+                                Text(
+                                    section,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = p.accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.MiddleEllipsis,
+                                    modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 2.dp),
+                                )
                             }
-                            if (row.size == 1) Box(Modifier.weight(1f))
+                            group.chunked(2).forEach { row ->
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    row.forEach { action ->
+                                        MtActionCell(action, Modifier.weight(1f), onAction, onLongAction)
+                                    }
+                                    if (row.size == 1) Spacer(Modifier.weight(1f))
+                                }
+                            }
                         }
                     }
                 }
@@ -175,7 +162,7 @@ private fun MtActionCell(
             action.label,
             style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
             color = p.text.copy(alpha = alpha),
-            modifier = Modifier.padding(start = 10.dp),
+            modifier = Modifier.weight(1f, fill = false).padding(start = 10.dp),
         )
         if (action.singleWindow) {
             Box(

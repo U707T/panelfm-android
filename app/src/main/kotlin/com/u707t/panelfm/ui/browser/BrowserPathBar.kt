@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -219,8 +219,8 @@ private fun PathDialog(
                 Surface(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .statusBarsPadding()
-                        .padding(top = topGap, start = 16.dp, end = 16.dp)
+                        .safeDrawingPadding()
+                        .padding(top = topGap, start = 16.dp, end = 16.dp, bottom = 12.dp)
                         .widthIn(max = 360.dp)
                         .fillMaxWidth()
                         .clickableNoRipple { },

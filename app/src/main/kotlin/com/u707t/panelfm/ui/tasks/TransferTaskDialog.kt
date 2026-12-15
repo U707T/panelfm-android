@@ -6,18 +6,21 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,8 +38,6 @@ import com.u707t.panelfm.core.transfer.TaskState
 import com.u707t.panelfm.core.transfer.TransferTaskSnapshot
 import com.u707t.panelfm.core.transfer.itemProgress
 import com.u707t.panelfm.core.transfer.overallProgress
-import com.u707t.panelfm.core.ui.MtIcon
-import com.u707t.panelfm.core.ui.MtVectorIcon
 import com.u707t.panelfm.core.ui.ThinProgressBar
 
 /**
@@ -103,7 +104,7 @@ fun TransferTaskDialog(
                     focus.title,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -117,10 +118,13 @@ fun TransferTaskDialog(
             }
 
             // ---------------- 键值明细（与任务页同一份组件）
-            TaskDetailBlock(
-                snapshot = focus,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
+            key(focus.id) {
+                TaskDetailBlock(
+                    snapshot = focus,
+                    modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
+                )
+            }
 
             // ---------------- 进度条贴底：批量 = 当前文件（细）+ 总进度（粗）
             Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
@@ -144,11 +148,11 @@ fun TransferTaskDialog(
             }
 
             // ---------------- 动作行
-            Row(
+            FlowRow(
                 Modifier
                     .fillMaxWidth()
                     .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
             ) {
                 when (state) {
                     is TaskState.Running, TaskState.Queued ->
@@ -162,7 +166,6 @@ fun TransferTaskDialog(
                     is TaskState.Cancelling -> Unit // 已在收尾，不再提供操作
                     else -> TextButton(onClick = onCancel) { Text("取消") }
                 }
-                Spacer(Modifier.weight(1f))
                 // 「另有 N 个」= 去任务页看全部（对话框一次只显示一个，多重任务要有个出口）；
                 // 「后台运行」= 关掉对话框。任务照旧跑，回来靠底栏胶囊 / 通知栏 / 侧拉栏。
                 // 两个动作不能合成一个按钮：一个是「换地方看」，一个是「不看了」，语义相反。
@@ -226,6 +229,8 @@ fun TransferCapsule(
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
+            modifier = Modifier.weight(1f, fill = false),
+            overflow = TextOverflow.Ellipsis,
         )
         Text(
             "  ${snapshot.trailingLabel()}",

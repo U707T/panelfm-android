@@ -3,6 +3,7 @@ package com.u707t.panelfm.ui.browser
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -60,6 +61,7 @@ internal fun BrowserTopBar(
     ui: BrowserUiState,
     ds: BrowserDialogsState,
     onOpenDrawer: () -> Unit,
+    onOpenSettings: () -> Unit,
     onHeaderHeightChanged: (Int) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -119,12 +121,19 @@ internal fun BrowserTopBar(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    MtIconButton(
-                        icon = MtIcon.MORE,
-                        contentDescription = "更多菜单",
-                        tint = foreground,
-                        onClick = { showMoreMenu = true; hiddenSub = false },
-                    )
+                    Box {
+                        MtIconButton(
+                            icon = MtIcon.MORE,
+                            contentDescription = "更多菜单",
+                            tint = foreground,
+                            onClick = {
+                                hiddenSub = false
+                                browseSub = false
+                                showMoreMenu = true
+                            },
+                        )
+                        BrowserMoreMenu(controller, ui, ds, onOpenSettings = onOpenSettings)
+                    }
                 }
             }
             if (focused.tabs.size > 1) {

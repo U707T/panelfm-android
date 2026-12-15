@@ -100,7 +100,7 @@ fun TextInputDialog(
             }
         },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(
                     value = field,
                     onValueChange = { field = it },
@@ -146,7 +146,7 @@ fun ConfirmDialog(title: String, message: String, confirmText: String = "确定"
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
-        text = { Text(message) },
+        text = { Text(message, modifier = Modifier.verticalScroll(rememberScrollState())) },
         confirmButton = { TextButton(onClick = { onConfirm(); onDismiss() }) { Text(confirmText) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )

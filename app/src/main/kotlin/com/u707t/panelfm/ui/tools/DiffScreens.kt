@@ -3,17 +3,22 @@ package com.u707t.panelfm.ui.tools
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -30,7 +35,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.u707t.panelfm.core.ui.MtIcon
 import com.u707t.panelfm.core.ui.MtScreenTopBar
-import com.u707t.panelfm.core.ui.MtVectorIcon
+import com.u707t.panelfm.core.ui.MtIconButton
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.DiffIgnore
 import com.u707t.panelfm.core.common.DiffLine
@@ -47,6 +52,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.u707t.panelfm.core.ui.ClaudeDropdownMenu
+import com.u707t.panelfm.core.ui.ClaudeMenuDivider
 import com.u707t.panelfm.core.ui.ClaudeMenuItem
 import com.u707t.panelfm.core.ui.ClaudeMenuSection
 
@@ -82,9 +88,6 @@ object TextDiff {
     }
 }
 
-/** 对比器的 ⋮ 菜单（复刻 MT `0x7f0e000a`） */
-private enum class DiffMenu { IGNORE, VIEW, CASE }
-
 @Composable
 fun TextDiffScreen(container: AppContainer, left: VfsUri, right: VfsUri, onBack: () -> Unit) {
     var result by remember { mutableStateOf<TextDiffEngine.DiffResult?>(null) }
@@ -95,7 +98,7 @@ fun TextDiffScreen(container: AppContainer, left: VfsUri, right: VfsUri, onBack:
     var ignore by remember { mutableStateOf(DiffIgnore.NONE) }
     var caseSensitive by remember { mutableStateOf(true) }
     var viewMode by remember { mutableStateOf(DiffViewMode.AUTO) }
-    var menu by remember { mutableStateOf<DiffMenu?>(null) }
+    var menu by remember { mutableStateOf(false) }
     var hunkIndex by remember { mutableStateOf(-1) }
     /** 两侧文本读取完成（区分「还没读」与「读到了、但两边都是空文件」——否则空文件对比永远停在「正在对比…」） */
     var ready by remember { mutableStateOf(false) }
@@ -165,53 +168,31 @@ fun TextDiffScreen(container: AppContainer, left: VfsUri, right: VfsUri, onBack:
 
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
         MtScreenTopBar(title = "文本对比", onBack = onBack) {
-            // MT 0x7f11055f / 0x7f1104c5：上一个 / 下一个差异
-            TextButton(onClick = { jumpHunk(-1) }) {
-                MtVectorIcon(icon = MtIcon.UP, size = 18.dp)
-                Text("上个差异", style = MaterialTheme.typography.labelMedium)
-            }
-            TextButton(onClick = { jumpHunk(1) }) {
-                MtVectorIcon(icon = MtIcon.ARROW_DOWN, size = 18.dp)
-                Text("下个差异", style = MaterialTheme.typography.labelMedium)
-            }
-            // MT：⋮ 菜单（浏览模式 / 忽略 / 区分大小写）
+            MtIconButton(MtIcon.UP, "上一个差异") { jumpHunk(-1) }
+            MtIconButton(MtIcon.ARROW_DOWN, "下一个差异") { jumpHunk(1) }
             Box {
-                TextButton(onClick = { menu = DiffMenu.IGNORE }) {
-                    MtVectorIcon(icon = MtIcon.LOW_PRIORITY, size = 20.dp)
-                }
-                ClaudeDropdownMenu(expanded = menu == DiffMenu.IGNORE, onDismissRequest = { menu = null }) {
+                MtIconButton(MtIcon.MORE, "对比选项") { menu = true }
+                ClaudeDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     ClaudeMenuSection("忽略")
                     DiffIgnore.entries.forEach { opt ->
                         ClaudeMenuItem(
                             label = opt.label,
                             checked = opt == ignore,
-                        ) { ignore = opt; menu = null }
+                        ) { ignore = opt; menu = false }
                     }
-                }
-            }
-            Box {
-                TextButton(onClick = { menu = DiffMenu.VIEW }) {
-                    MtVectorIcon(icon = MtIcon.LAYERS, size = 20.dp)
-                }
-                ClaudeDropdownMenu(expanded = menu == DiffMenu.VIEW, onDismissRequest = { menu = null }) {
+                    ClaudeMenuDivider()
                     ClaudeMenuSection("浏览模式")
                     DiffViewMode.entries.forEach { mode ->
                         ClaudeMenuItem(
                             label = mode.label,
                             checked = mode == viewMode,
-                        ) { viewMode = mode; menu = null }
+                        ) { viewMode = mode; menu = false }
                     }
-                }
-            }
-            Box {
-                TextButton(onClick = { menu = DiffMenu.CASE }) {
-                    MtVectorIcon(icon = MtIcon.FONT, size = 20.dp)
-                }
-                ClaudeDropdownMenu(expanded = menu == DiffMenu.CASE, onDismissRequest = { menu = null }) {
+                    ClaudeMenuDivider()
                     ClaudeMenuItem(
                         label = "区分大小写",
                         checked = caseSensitive,
-                    ) { caseSensitive = !caseSensitive; menu = null }
+                    ) { caseSensitive = !caseSensitive; menu = false }
                 }
             }
         }
@@ -236,7 +217,8 @@ fun TextDiffScreen(container: AppContainer, left: VfsUri, right: VfsUri, onBack:
             },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 12.dp),
+            modifier = Modifier.heightIn(max = 96.dp).verticalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 6.dp),
         )
 
         when {
@@ -292,7 +274,7 @@ private fun DiffRow(line: DiffLine, wideEnough: Boolean) {
         }
         return
     }
-    Row(Modifier.fillMaxWidth().background(bg)) {
+    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).background(bg)) {
         // 左栏（只显示左侧的行：SAME / REMOVE）
         Box(Modifier.weight(1f).padding(horizontal = 6.dp, vertical = 1.dp)) {
             if (line.kind != DiffLineKind.ADD) {
@@ -305,7 +287,7 @@ private fun DiffRow(line: DiffLine, wideEnough: Boolean) {
                 )
             }
         }
-        Box(Modifier.width(1.dp).background(MaterialTheme.colorScheme.outlineVariant))
+        Box(Modifier.width(1.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
         // 右栏（只显示右侧的行：SAME / ADD）
         Box(Modifier.weight(1f).padding(horizontal = 6.dp, vertical = 1.dp)) {
             if (line.kind != DiffLineKind.REMOVE) {

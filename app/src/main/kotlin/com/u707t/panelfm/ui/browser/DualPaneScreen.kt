@@ -314,6 +314,7 @@ fun DualPaneScreen(
                 BrowserTopBar(
                     container, controller, ui, ds,
                     onOpenDrawer = { scope.launch { drawerState.open() } },
+                    onOpenSettings = onOpenSettings,
                     onHeaderHeightChanged = { browserHeaderHeightPx = it },
                 )
 
@@ -326,59 +327,71 @@ fun DualPaneScreen(
                 // v2.0.17：中缝**固定等分**（不再可拖动 —— 误拖之后左右不均且用户不知道去哪复位）。
                 val wideEnough = LocalConfiguration.current.screenWidthDp >= 600
                 LaunchedEffect(wideEnough) { controller.setWideEnough(wideEnough) }
-                Row(Modifier.weight(1f)) {
-                    val single = ui.effectiveBrowseMode == BrowseMode.SINGLE
-                    val showLeft = !single || ui.focused == PaneSide.LEFT
-                    val showRight = !single || ui.focused == PaneSide.RIGHT
-                    if (showLeft) {
-                        // 中缝阴影 v2.0.12：不再画在窗格边缘（旧版与 10dp 分隔条触摸区之间有空隙，
-                        // 实机"阴影悬空、与中心线割裂"），改为贴 1px 中线、画在触摸区内部
-                        // → 见下方分隔条里的 DividerSideShadow
-                        Box(Modifier.weight(1f)) {
-                            PaneView(
-                                container = container,
-                                side = PaneSide.LEFT,
-                                pane = ui.left,
-                                controller = controller,
-                                modifier = Modifier.fillMaxSize(),
-                                onCreateFolder = {
-                                    controller.focus(PaneSide.LEFT)
-                                    ds.creatingFolder = true
-                                },
-                                onRowAction = { ds.rowAction = it },
-                            )
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    Row(Modifier.fillMaxSize()) {
+                        val single = ui.effectiveBrowseMode == BrowseMode.SINGLE
+                        val showLeft = !single || ui.focused == PaneSide.LEFT
+                        val showRight = !single || ui.focused == PaneSide.RIGHT
+                        if (showLeft) {
+                            // 中缝阴影 v2.0.12：不再画在窗格边缘（旧版与 10dp 分隔条触摸区之间有空隙，
+                            // 实机"阴影悬空、与中心线割裂"），改为贴 1px 中线、画在触摸区内部
+                            // → 见下方分隔条里的 DividerSideShadow
+                            Box(Modifier.weight(1f)) {
+                                PaneView(
+                                    container = container,
+                                    side = PaneSide.LEFT,
+                                    pane = ui.left,
+                                    controller = controller,
+                                    modifier = Modifier.fillMaxSize(),
+                                    onCreateFolder = {
+                                        controller.focus(PaneSide.LEFT)
+                                        ds.creatingFolder = true
+                                    },
+                                    onRowAction = { ds.rowAction = it },
+                                )
+                            }
+                        }
+                        if (showLeft && showRight) {
+                            // 中缝：MT 的分隔线只有 1px（0x7f0c0033 的 090111/090112）；这里的 10dp 盒子
+                            // 只用于放「贴线阴影」，不再接手势（v2.0.17：比例固定等分）
+                            Box(
+                                Modifier
+                                    .width(10.dp)
+                                    .fillMaxHeight(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                // 中缝贴线阴影：锚定 1px 中线、在**活动窗格一侧**；
+                                // 整块画在 10dp 触摸区内部（不遮内容），切换焦点时交叉淡化
+                                DividerSideShadow(leftActive = ui.focused == PaneSide.LEFT)
+                                VDividerPx()
+                            }
+                        }
+                        if (showRight) {
+                            Box(Modifier.weight(1f)) {
+                                PaneView(
+                                    container = container,
+                                    side = PaneSide.RIGHT,
+                                    pane = ui.right,
+                                    controller = controller,
+                                    modifier = Modifier.fillMaxSize(),
+                                    onCreateFolder = {
+                                        controller.focus(PaneSide.RIGHT)
+                                        ds.creatingFolder = true
+                                    },
+                                    onRowAction = { ds.rowAction = it },
+                                )
+                            }
                         }
                     }
-                    if (showLeft && showRight) {
-                        // 中缝：MT 的分隔线只有 1px（0x7f0c0033 的 090111/090112）；这里的 10dp 盒子
-                        // 只用于放「贴线阴影」，不再接手势（v2.0.17：比例固定等分）
-                        Box(
-                            Modifier
-                                .width(10.dp)
-                                .fillMaxHeight(),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            // 中缝贴线阴影：锚定 1px 中线、在**活动窗格一侧**；
-                            // 整块画在 10dp 触摸区内部（不遮内容），切换焦点时交叉淡化
-                            DividerSideShadow(leftActive = ui.focused == PaneSide.LEFT)
-                            VDividerPx()
-                        }
-                    }
-                    if (showRight) {
-                        Box(Modifier.weight(1f)) {
-                            PaneView(
-                                container = container,
-                                side = PaneSide.RIGHT,
-                                pane = ui.right,
-                                controller = controller,
-                                modifier = Modifier.fillMaxSize(),
-                                onCreateFolder = {
-                                    controller.focus(PaneSide.RIGHT)
-                                    ds.creatingFolder = true
-                                },
-                                onRowAction = { ds.rowAction = it },
-                            )
-                        }
+
+                    // 贴住列表下缘，不依赖底栏、长操作状态条或导航栏的高度。
+                    ui.tasks.dialogFocus()?.let { capsule ->
+                        TransferCapsule(
+                            snapshot = capsule,
+                            otherCount = ui.tasks.size - 1,
+                            onClick = { ds.transferDialogOpen = true },
+                            modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp),
+                        )
                     }
                 }
 
@@ -420,7 +433,6 @@ fun DualPaneScreen(
 
                 // ---------------- 长操作状态条（审计 U4：压缩 / 校验 / 对比 / 完整性测试 / 远程包下载）
                 // 不可消失（没有关闭按钮），一律带「取消」；点过取消后转为「正在取消…」直到作业收尾。
-                // v2.3.2.1：传输胶囊已改成真正的悬浮层（见下方 BoxScope），不再在布局流里占一条底框。
                 ui.busy?.let { op ->
                     Column(
                         Modifier
@@ -505,31 +517,9 @@ fun DualPaneScreen(
         }
     }
 
-    BrowserMoreMenu(controller, ui, ds, onOpenSettings = onOpenSettings)
-
     BrowserActionSheets(container, controller, ui, ds)
 
     BrowserDialogHost(container, controller, ui, ds)
-
-    // ---------------- 传输胶囊：真正的悬浮层（v2.3.2.1）
-    //
-    // 真机截图指出的问题：胶囊之前放在 Column 的布局流里、外面还包了一条
-    // 「surface 底 + 1px 分隔线」的底框 —— 看起来像胶囊被钉在一块灰板上。
-    // 按需求改成悬浮：胶囊盖在文件列表上（BottomCenter），不给任何底板与分隔线；
-    // 位置在底栏上方 8dp，不遮底栏本身的按钮。
-    val capsule = ui.tasks.dialogFocus()
-    if (capsule != null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-            TransferCapsule(
-                snapshot = capsule,
-                otherCount = ui.tasks.size - 1,
-                onClick = { ds.transferDialogOpen = true },
-                modifier = Modifier.windowInsetsPadding(
-                    WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)
-                ).padding(bottom = 66.dp),
-            )
-        }
-    }
 
     // ---------------- 书签底部抽屉（MT 0x7f1107ca：底栏上滑拉出「最近 / 书签」）
     //

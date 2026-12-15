@@ -141,7 +141,7 @@ internal fun MtSortDialog(
         onDismissRequest = onDismiss,
         title = { Text("排序方式 - $paneLabel") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Row(Modifier.fillMaxWidth()) {
                     SortChoice("按名称", SortBy.NAME, by) { by = it }
                     SortChoice("按大小", SortBy.SIZE, by) { by = it }

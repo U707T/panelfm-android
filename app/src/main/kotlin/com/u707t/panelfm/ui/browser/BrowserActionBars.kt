@@ -1,6 +1,7 @@
 package com.u707t.panelfm.ui.browser
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -117,16 +118,17 @@ internal fun TopActionItems(
 
 /** 底栏文字按钮（多选工具栏用） */
 @Composable
-internal fun BottomTextCommand(label: String, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
+internal fun RowScope.BottomTextCommand(label: String, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
     Box(
         Modifier
+            .weight(1f)
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(8.dp))
             .mtCombinedClickable(onClick = onClick, onLongClick = onLongClick)
             .semantics { role = Role.Button }
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 2.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        Text(label, style = MaterialTheme.typography.labelLarge)
     }
 }

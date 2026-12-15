@@ -5,6 +5,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.RadioButton
@@ -13,6 +15,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -35,7 +38,7 @@ fun MoveConfirmDialog(pending: PendingMove, onConfirm: () -> Unit, onCancel: () 
         onDismissRequest = onCancel,
         title = { Text("移动到对面窗格？") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("共 ${pending.count} 项" + if (pending.bytes > 0) "，约 ${Fmt.size(pending.bytes)}" else "")
                 Text("从：${pending.fromLabel}", style = MaterialTheme.typography.bodySmall)
                 Text("到：${pending.toLabel}", style = MaterialTheme.typography.bodySmall)
@@ -83,7 +86,8 @@ fun ConflictDialog(
             }
         },
         text = {
-            Column {
+            val scroll = key(info.token) { rememberScrollState() }
+            Column(Modifier.verticalScroll(scroll)) {
                 Text("源：${info.sourceName}")
                 Text("目标：${info.destName}" + if (info.destSize >= 0) "（${Fmt.size(info.destSize)}）" else "")
                 Text(
