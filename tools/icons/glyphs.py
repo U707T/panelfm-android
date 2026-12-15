@@ -61,17 +61,17 @@ def rounded_rect(x0, y0, x1, y1, r) -> str:
     )
 
 
-# ---- 实心播放类：未倒角外框故意超出 14 单位，倒角后回到 14 单位光学高度 ----
-PLAY = rounded_polygon([(8.0, 4.2), (8.0, 19.8), (19.6, 12.0)], 2.0)
-PAUSE = rounded_rect(7.6, 5.2, 10.8, 18.8, 1.6) + rounded_rect(13.2, 5.2, 16.4, 18.8, 1.6)
-PREVIOUS = (
-    rounded_polygon([(18.2, 4.8), (18.2, 19.2), (9.4, 12.0)], 1.9)
-    + rounded_rect(5.3, 5.4, 7.5, 18.6, 1.1)
-)
-NEXT = (
-    rounded_polygon([(5.8, 4.8), (5.8, 19.2), (14.6, 12.0)], 1.9)
-    + rounded_rect(16.5, 5.4, 18.7, 18.6, 1.1)
-)
+# ---- 实心播放类：按圆角后的实际高度匹配，左右切换键镜像生成 ----
+PLAY = rounded_polygon([(7, 3.1), (7, 20.9), (20.8, 12)], 1.8)
+PAUSE = rounded_rect(7.5, 4.8, 10.7, 19.2, 1.6) + rounded_rect(13.3, 4.8, 16.5, 19.2, 1.6)
+
+
+def skip(next_item: bool) -> str:
+    points = [(5.1, 4.9), (5.1, 19.1), (15.9, 12)]
+    if not next_item:
+        points = [(24 - x, y) for x, y in points]
+    x = 18.1 if next_item else 5.9
+    return rounded_polygon(points, 1.45) + rounded_rect(x - 1.1, 5.85, x + 1.1, 18.15, 1.1)
 
 # ---- 线性开关类 ----
 SHUFFLE = [
@@ -80,18 +80,22 @@ SHUFFLE = [
     "M17.4 4.6 19.6 6.6 17.4 8.6",
     "M17.4 15.4 19.6 17.4 17.4 19.4",
 ]
-PLAY_ORDER = [
-    "M4 6.4h8.4",
-    "M4 12h7.2",
-    "M4 17.6h8.4",
-    "M14.2 12h5.4",
-    "M17.4 9.8 19.8 12l-2.4 2.2",
-]
-REPEAT_ONE = [
+PLAY_ORDER = ["M4 7.5H20M17.3 5 20 7.5 17.3 10", "M4 16.5H20M17.3 14 20 16.5 17.3 19"]
+REPEAT_ALL = [
     "M17.2 3.4 20.4 6.6 17.2 9.8",
     "M3.6 12.6V11a4.4 4.4 0 0 1 4.4-4.4h12",
     "M6.8 20.6 3.6 17.4 6.8 14.2",
     "M20.4 11.4V13a4.4 4.4 0 0 1-4.4 4.4h-12",
+]
+REPEAT_ONE = REPEAT_ALL + [
+    # 「1」与箭头共用圆头描边。上下等距，竖笔略偏右以平衡左上方的斜笔。
+    "M10.5 11.1 12.35 10V14",
+]
+PLAYLIST = [
+    rounded_rect(3, 5.5, 21, 7.5, 1),
+    rounded_rect(3, 11, 12, 13, 1),
+    rounded_rect(3, 16.5, 12, 18.5, 1),
+    rounded_polygon([(14, 9.4), (14, 20.1), (22.5, 14.75)], 1.1),
 ]
 
 # ---- 状态类 ----
@@ -105,30 +109,29 @@ _SPEAKER = (
 VOLUME = [_SPEAKER, "M16 9a5 5 0 0 1 0 6", "M19.4 18.4a9 9 0 0 0 0-12.8"]
 MUTED = [_SPEAKER, "M22 9l-6 6", "M16 9l6 6"]
 
-# name -> (paths, mode, strokeWidth, digits, digitSize)
+# name -> (paths, mode, strokeWidth)
 GLYPHS = {
-    "Play": ([PLAY], "fill", 1.85, None, None),
-    "Pause": ([PAUSE], "fill", 1.85, None, None),
-    "Previous": ([PREVIOUS], "fill", 1.85, None, None),
-    "Next": ([NEXT], "fill", 1.85, None, None),
-    "Shuffle": (SHUFFLE, "stroke", 2.0, None, None),
-    "PlayOrder": (PLAY_ORDER, "stroke", 2.0, None, None),
-    "RepeatOne": (REPEAT_ONE, "stroke", 1.85, "1", 7.0),
-    "Lock": (LOCK, "stroke", 1.85, None, None),
-    "Unlocked": (UNLOCKED, "stroke", 1.85, None, None),
-    "Volume": (VOLUME, "stroke", 1.85, None, None),
-    "Muted": (MUTED, "stroke", 1.85, None, None),
+    "Play": ([PLAY], "fill", 1.85),
+    "Pause": ([PAUSE], "fill", 1.85),
+    "Previous": ([skip(False)], "fill", 1.85),
+    "Next": ([skip(True)], "fill", 1.85),
+    "Shuffle": (SHUFFLE, "stroke", 2.0),
+    "PlayOrder": (PLAY_ORDER, "stroke", 1.85),
+    "RepeatAll": (REPEAT_ALL, "stroke", 1.85),
+    "RepeatOne": (REPEAT_ONE, "stroke", 1.85),
+    "Playlist": (PLAYLIST, "fill", 1.85),
+    "Lock": (LOCK, "stroke", 1.85),
+    "Unlocked": (UNLOCKED, "stroke", 1.85),
+    "Volume": (VOLUME, "stroke", 1.85),
+    "Muted": (MUTED, "stroke", 1.85),
 }
 
 
 def build():
-    glyphs = []
-    for name, (paths, mode, sw, digits, dsize) in GLYPHS.items():
-        g = {"name": name, "paths": paths, "mode": mode, "sw": sw, "digits": digits}
-        if dsize:
-            g["digitSize"] = dsize
-            g["digitY"] = 12.5
-        glyphs.append(g)
+    glyphs = [
+        {"name": name, "paths": paths, "mode": mode, "sw": sw}
+        for name, (paths, mode, sw) in GLYPHS.items()
+    ]
     return {"glyphs": glyphs}
 
 

@@ -4,7 +4,7 @@ package com.u707t.panelfm.ui.preview
 // MediaScreen 拆分（2026-10-08 重审 §2）：控制层交互控件
 //  - PlayerSlider：进度条（三层轨道 + 拖动/点按双检测器）
 //  - MediaTopBar / MediaBottomBar：悬浮顶栏 / 底栏（参数化，无页面状态所有权）
-//  - MediaMiniProgress：控制层收起时的迷你进度浮层
+//  - MediaSeekPreview：横滑时的底部时间预览
 //  - SpeedBoostIndicator：长按 2 倍速指示（顶部居中；弹簧入场 + 三箭头流光动效）
 //  - MediaErrorPanel：播放失败面板（重试 / 外部打开）
 // ================================================================================================
@@ -40,10 +40,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -68,7 +66,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -204,7 +201,7 @@ internal fun PlayerSlider(
 }
 
 /**
- * 悬浮顶栏：← / 文件名 / ⋮（倍速 · 循环 · 播放列表 · 画面 · 静音）。
+ * 悬浮顶栏：返回、文件名、倍速与画面比例菜单。
  *
  * 菜单开合状态由页面持有（[menuOpen] 参与「控制层自动隐藏」判定——菜单打开时不许收起），
  * 不能内化在本组件里；其余参数都是「当前值 + 变更回调」。
@@ -217,15 +214,8 @@ internal fun MediaTopBar(
     onMenuOpenChange: (Boolean) -> Unit,
     userSpeed: Float,
     onSpeedChange: (Float) -> Unit,
-    looping: Boolean,
-    onToggleLoop: () -> Unit,
     resizeMode: Int,
     onResizeModeChange: (Int) -> Unit,
-    muted: Boolean,
-    onToggleMute: () -> Unit,
-    /** 播放列表入口（底栏已改 5 键，面板从这里打开） */
-    onOpenPlaylist: () -> Unit,
-    canOpenPlaylist: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -270,16 +260,6 @@ internal fun MediaTopBar(
                         checked = userSpeed == s,
                     ) { onSpeedChange(s); onMenuOpenChange(false) }
                 }
-                ClaudeMenuItem(
-                    label = "循环播放",
-                    icon = MtIcon.REPEAT,
-                    checked = looping,
-                ) { onToggleLoop(); onMenuOpenChange(false) }
-                ClaudeMenuItem(
-                    label = "播放列表",
-                    icon = MtIcon.MENU,
-                    enabled = canOpenPlaylist,
-                ) { onOpenPlaylist(); onMenuOpenChange(false) }
                 listOf(
                     "适应" to AspectRatioFrameLayout.RESIZE_MODE_FIT,
                     "拉伸" to AspectRatioFrameLayout.RESIZE_MODE_FILL,
@@ -291,11 +271,6 @@ internal fun MediaTopBar(
                         checked = resizeMode == m,
                     ) { onResizeModeChange(m); onMenuOpenChange(false) }
                 }
-                ClaudeMenuItem(
-                    label = "静音",
-                    icon = MtIcon.AUDIO,
-                    checked = muted,
-                ) { onToggleMute(); onMenuOpenChange(false) }
             }
         }
     }
@@ -304,9 +279,7 @@ internal fun MediaTopBar(
 /**
  * 悬浮底栏：进度行（当前时间 — 进度条 — 总时长）+ 5 键控制行。
  *
- * 控制行为「随机播放 / 上一个 / 播放暂停（居中）/ 下一个 / 顺序播放」。
- * 右端按钮复用现有循环开关：关闭时是顺序播放，开启时是单曲循环。
- * 10 秒 / 15 秒快进快退已从底栏去掉，只保留双击左右手势（顶栏菜单没有对应入口）。
+ * 左侧模式键互斥切换，右侧播放列表，中间三个键直接操作当前队列。
  *
  * 进度拖动的三个回调由页面侧与「拖动前是否在播放」联动实现（本组件只负责转发）。
  */
@@ -319,17 +292,17 @@ internal fun MediaBottomBar(
     sliderDragging: Boolean,
     /** 播放键显示态：由 [MediaPlaybackPolicy.showPauseIcon] 从「播放意图」推导，不能用 isPlaying */
     showPause: Boolean,
-    shuffle: Boolean,
-    looping: Boolean,
-    playingIndex: Int,
+    mode: PlaybackMode,
+    canPrev: Boolean,
+    canNext: Boolean,
     playlistSize: Int,
     onSeekStart: () -> Unit,
     onSeek: (Long) -> Unit,
     onSeekEnd: () -> Unit,
-    onToggleShuffle: () -> Unit,
+    onChangeMode: () -> Unit,
     onPrev: () -> Unit,
     onNext: () -> Unit,
-    onToggleLoop: () -> Unit,
+    onOpenPlaylist: () -> Unit,
     onTogglePlay: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -358,101 +331,73 @@ internal fun MediaBottomBar(
             )
             Text(clock(durationMs), color = Color.White, style = MaterialTheme.typography.labelLarge)
         }
-        // 5 键 SpaceEvenly：第 3 键（播放/暂停，large）**正好落在屏幕正中**，
-        // 左右各 2 键对称（随机 / 上一个 … 下一个 / 顺序），整排不拥挤。
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val smallButton = ((maxWidth - 54.dp) / 5).coerceIn(44.dp, 48.dp)
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(top = 2.dp, bottom = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(
-                label = if (shuffle) "随机播放：开" else "随机播放：关",
-                buttonSize = smallButton,
-                // 打开态高亮（IRIS：未开启时颜色降到 60%）
-                enabled = playlistSize > 0,
-                onClick = onToggleShuffle,
-                dim = !shuffle,
+            val mainSize = minOf(54.dp, maxWidth / 5)
+            val sideSize = minOf(48.dp, (maxWidth - mainSize) / 4)
+            val accent = mediaAccent()
+            Row(
+                Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                drawShuffleGlyph()
+                PlayerButton(
+                    label = "播放模式：${mode.label}，切换到${mode.next(playlistSize).label}",
+                    glyph = mode.glyph,
+                    buttonSize = sideSize,
+                    onClick = onChangeMode,
+                    glyphSize = 26.dp,
+                    tint = if (mode == PlaybackMode.ORDERED) Color.White else accent,
+                )
+                PlayerButton("上一项", MediaIcons.Previous, sideSize, onPrev, enabled = canPrev)
+                PlayerButton(
+                    label = if (showPause) "暂停" else "播放",
+                    glyph = if (showPause) MediaIcons.Pause else MediaIcons.Play,
+                    buttonSize = mainSize,
+                    onClick = onTogglePlay,
+                    primary = true,
+                )
+                PlayerButton("下一项", MediaIcons.Next, sideSize, onNext, enabled = canNext)
+                PlayerButton(
+                    label = "播放列表",
+                    glyph = MediaIcons.Playlist,
+                    buttonSize = sideSize,
+                    onClick = onOpenPlaylist,
+                    enabled = playlistSize > 0,
+                    glyphSize = 26.dp,
+                )
             }
-            IconButton("上一集", buttonSize = smallButton, enabled = playingIndex > 0, onClick = onPrev) {
-                drawSkipGlyph(next = false)
-            }
-            IconButton(if (showPause) "暂停" else "播放", large = true, onClick = onTogglePlay) {
-                if (showPause) drawPauseGlyph() else drawPlayGlyph()
-            }
-            IconButton(
-                "下一集",
-                buttonSize = smallButton,
-                enabled = playingIndex >= 0 && playingIndex < playlistSize - 1,
-                onClick = onNext,
-            ) {
-                drawSkipGlyph(next = true)
-            }
-            // 最右：顺序播放 / 单曲循环（复用循环开关；开启循环时显示 ↻1）
-            IconButton(
-                if (looping) "单曲循环：开" else "单曲循环：关",
-                buttonSize = smallButton,
-                onClick = onToggleLoop,
-                dim = !looping,
-            ) {
-                if (looping) drawRepeatOneGlyph() else drawPlayOrderGlyph()
-            }
-        }
         }
     }
 }
 
-/**
- * 迷你进度浮层（照 IRIS）：控制层收起时（例如双击进退后），
- * 仍能在不唤出整套控件的情况下看到「文件名 + 细进度条 + 时间」。
- *
- * 根节点无 pointerInput / clickable → 不参与事件消费，不挡住下层手势层。
- */
+/** 横滑只显示这一处预览；不注册触摸事件，松手即消失。 */
 @Composable
-internal fun MediaMiniProgress(
-    title: String,
-    positionMs: Long,
-    seekPreview: Long?,
-    durationMs: Long,
-) {
-    Box(Modifier.fillMaxSize()) {
-        Text(
-            title,
-            color = Color.White,
-            style = MaterialTheme.typography.labelLarge,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                .padding(start = 16.dp, top = 12.dp)
-                .fillMaxWidth(0.72f),
-        )
-        Column(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth(),
-        ) {
-            Canvas(
-                Modifier
-                    .fillMaxWidth()
-                    .height(3.dp),
-            ) {
-                val f = ((seekPreview ?: positionMs).toFloat() / durationMs).coerceIn(0f, 1f)
-                drawRect(Color.White.copy(alpha = 0.25f))
-                drawRect(Color.White, size = Size(size.width * f, size.height))
+internal fun MediaSeekPreview(targetMs: Long, durationMs: Long, modifier: Modifier = Modifier) {
+    if (durationMs <= 0L) return
+    val target = targetMs.coerceIn(0L, durationMs)
+    val accent = mediaAccent()
+    Column(
+        modifier
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+            .padding(horizontal = 16.dp, vertical = 20.dp)
+            .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(clock(target), color = Color.White, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+            Text("  /  ${clock(durationMs)}", color = Color.White.copy(alpha = 0.7f),
+                style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+        }
+        Spacer(Modifier.height(6.dp))
+        Canvas(Modifier.width(176.dp).height(3.dp)) {
+            val end = Offset(size.width, center.y)
+            val start = Offset(0f, center.y)
+            drawLine(Color.White.copy(alpha = 0.3f), start, end, size.height, StrokeCap.Round)
+            if (target > 0) {
+                drawLine(accent, start, Offset(size.width * (target.toFloat() / durationMs), center.y),
+                    size.height, StrokeCap.Round)
             }
-            Text(
-                "${clock(seekPreview ?: positionMs)} / ${clock(durationMs)}",
-                color = Color.White,
-                style = MaterialTheme.typography.labelLarge,
-                modifier = Modifier.padding(start = 16.dp, top = 6.dp, bottom = 4.dp),
-            )
         }
     }
 }

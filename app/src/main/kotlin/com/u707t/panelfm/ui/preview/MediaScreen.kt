@@ -38,6 +38,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -63,14 +66,11 @@ import kotlinx.coroutines.launch
 
 /**
  * 媒体播放（MT 风格 · 纯悬浮控制层）：
- *  - 顶：← / 文件名 / ⋮（倍速 · 循环 · 播放列表 · 画面 · 静音），全部悬浮在画面上（无灰条）
- *  - 底：`当前时间 ——— 进度条 ——— 总时长` ＋ 矢量图标控制行：
- *    `⤨  |◀  ⏯（居中）  ▶|  ↻1`（5 键均分，播放键正好居中；最右 = 顺序播放 / 单曲循环开关）
- *  - 播放列表：右侧滑出面板，当前项高亮 + 打开时自动滚到当前项，点按切换（顶栏 ⋮ 或控制层入口打开）
+ *  - 顶：返回 / 文件名 / ⋮（倍速、画面比例）
+ *  - 底：时间进度条 + 播放模式 / 上一项 / 播放暂停 / 下一项 / 播放列表
  *  - 左缘：锁定小圆钮；右缘：静音小圆钮；竖滑浮现中央胶囊：右 = 音量 / 左 = 应用内亮度（照 IRIS）
  *  - 手势：单击显隐（播放中 5s 自动隐藏）；双击左右 ±10s、中间播放暂停；长按 2.0x；横滑进度；竖滑音量 / 亮度
- *    （底栏已没有 ±10s / 15s 按钮，这两个跨度只能靠双击左右半边触发）
- *  - 同目录音视频自动组成播放列表（⏮ ⏭）
+ *  - 取打开时同目录的可见同类媒体作为播放列表
  *  - 自动后台播放：设置 → 视频播放 里显式开启（**默认关 = 退到后台即暂停**）
  *
  * 拆分（2026-10-08 重审 §2）：本文件只保留页面骨架（状态 / 播放器效果 / 装配）；
@@ -229,7 +229,7 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
     var controlsVisible by remember { mutableStateOf(true) }
     var userSpeed by remember { mutableStateOf(1f) }
     var muted by remember { mutableStateOf(false) }
-    var looping by remember { mutableStateOf(false) }
+    var mode by remember(uri) { mutableStateOf(PlaybackMode.ORDERED) }
     var locked by remember { mutableStateOf(false) }
     var resizeMode by remember { mutableStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var menuOpen by remember { mutableStateOf(false) }
@@ -239,8 +239,6 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
     var playlistIndex by remember { mutableStateOf(-1) }
     /** 按文件本来的顺序（关闭随机时恢复它） */
     var orderedPlaylist by remember { mutableStateOf<List<com.u707t.panelfm.core.vfs.FileMetadata>>(emptyList()) }
-    /** 随机播放开关（照 IRIS：打开即重新洗牌，关闭恢复原顺序） */
-    var shuffle by remember { mutableStateOf(false) }
     /** 已缓冲到的位置（进度条第二层） */
     var bufferedMs by remember { mutableStateOf(0L) }
     /** 播放列表面板（右侧滑出；底栏最右按钮开关） */
@@ -330,7 +328,7 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                 // 旧实现只有手动点「下一集」：一集放完就停在最后一帧，用户以为卡死。
                 // 回调经 mutableStateOf 间接持有：监听器只注册一次，不能直接捕获
                 // playAt / playlist（否则切过歌后自动续播会跳回第一集）。
-                if (state == Player.STATE_ENDED && !looping) onEnded.value?.invoke()
+                if (state == Player.STATE_ENDED) onEnded.value?.invoke()
             }
         }
         player.addListener(listener)
@@ -454,7 +452,10 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
         if (playWhenReady) audioFocus.request() else audioFocus.abandon()
     }
     DisposableEffect(audioFocus) { onDispose { audioFocus.abandon() } }
-    LaunchedEffect(looping) { player.repeatMode = if (looping) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF }
+    // 播放器一次只装一项。列表循环在队列层处理，不能给单项播放器设 REPEAT_MODE_ALL。
+    LaunchedEffect(player, mode) {
+        player.repeatMode = if (mode == PlaybackMode.REPEAT_ONE) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    }
 
     // ------------------------------------------------------------------ 控制层显隐
     // 照 IRIS：显隐由明确的 show/hide 驱动，并用**令牌**让自动隐藏在每次唤出时重新计时。
@@ -504,19 +505,17 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
         }
     }
 
-    /** 切换随机播放：开 → 重新洗牌（当前曲目置顶）；关 → 恢复文件本来顺序。两者都把当前曲目保持在这首 */
-    fun toggleShuffle() {
-        val current = playlist.getOrNull(playlistIndex)?.uri?.toString()
-        val plan = planShuffleToggle(
-            isShuffled = shuffle,
-            playlist = playlist,
-            ordered = orderedPlaylist,
-            currentKey = current,
-        )
-        shuffle = plan.shuffleOn
-        playlist = plan.playlist
-        playlistIndex = playlist.indexOfFirst { it.uri.toString() == current }
-        ui.hud = if (shuffle) "随机播放：开" else "随机播放：关"
+    fun applyQueue() {
+        val current = requestedUri ?: loadedUri ?: uri
+        playlist = queueForMode(orderedPlaylist, current, mode)
+        playlistIndex = playlist.indexOfFirst { it.uri == current }
+    }
+
+    fun changeMode() {
+        mode = mode.next(playlist.size)
+        applyQueue()
+        ui.hud = mode.label
+        showControls()
     }
 
     // ------------------------------------------------------------------ 播放切换（意图令牌 + 失败回滚）
@@ -578,11 +577,11 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
 
     /**
      * 播完自动接下一集：每次组合刷新回调槽，槽里读的是**当前**的 playlist / playlistIndex。
-     * 列表末尾就停在最后一帧（不循环，符合「播放列表」语义）。
+     * 只有列表循环会在末尾自动回到首项。
      */
     onEnded.value = {
         // 旧曲目在手动切歌预检期间结束，不抢走这次手动意图。
-        if (requestedUri == null) nextTrackAfterEnded(playlist.size, playlistIndex, looping)?.let { playAt(it) }
+        if (requestedUri == null) nextTrackAfterEnded(playlist.size, playlistIndex, mode)?.let { playAt(it) }
     }
 
 
@@ -612,7 +611,7 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
         }.onFailure { container.browser.showStatus("外部打开失败：${it.message ?: "没有可用应用"}") }
     }
 
-    // 载入媒体 + 同目录播放列表
+    // 载入媒体
     LaunchedEffect(uri) {
         val token = playbackIntent.next()
         val pre = startPlayback(uri, token)
@@ -623,21 +622,18 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
             }
             showControls()
         }
-        val parent = uri.parent
-        if (parent != null) {
-            try {
-                val media = loadSiblingMedia(container, parent)
-                orderedPlaylist = media
-                // 若开着随机，切换文件后仍按随机顺序播放（当前曲目置顶）
-                val current = requestedUri ?: loadedUri ?: uri
-                playlist = if (shuffle) shuffledFrom(media, current.toString()) else media
-                playlistIndex = playlist.indexOfFirst { it.uri == current }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // 目录读取失败：保持现状（播放器本身仍可用，不把失败伪装成「空目录」）
-            }
+    }
+
+    // 与首次预检并行，避免慢预检期间丢失打开时的窗格顺序。
+    LaunchedEffect(uri) {
+        orderedPlaylist = try {
+            loadSiblingMedia(container, uri)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList() // 列目录失败不影响单文件播放
         }
+        applyQueue()
     }
 
     // ------------------------------------------------------------------ 手势层（见 MediaGestures.kt）
@@ -735,13 +731,14 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
         // 也避开了顶部三个瞬时提示（HUD / 倍速动效 / 顶栏）。
         // 底栏展开时按实测高度抬起来（`bottomBarHeightPx` 由 onGloballyPositioned 写入），
         // 收起时不占位。
-        val bottomBarDp = if (controlsVisible && !locked) {
+        val showChrome = controlsVisible && !locked && !ui.gestureSeeking
+        val bottomBarDp = if (showChrome) {
             with(androidx.compose.ui.platform.LocalDensity.current) { bottomBarHeightPx.toDp() }
         } else {
             0.dp
         }
         MediaStatusBanner(
-            message = MediaPlaybackPolicy.describeSuppression(suppressionReason)
+            message = if (ui.gestureSeeking) null else MediaPlaybackPolicy.describeSuppression(suppressionReason)
                 ?: when {
                     stalled -> MediaPlaybackPolicy.describeStall(
                         playbackState = playbackState,
@@ -768,8 +765,8 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                 .padding(bottom = bottomBarDp + 8.dp),
         )
 
-        // ---- 顶部：v2.9.1 悬浮工具栏保留，只继续使用新的矢量图标。
-        if (controlsVisible && !locked) {
+        // ---- 顶部悬浮工具栏
+        if (showChrome) {
             MediaTopBar(
                 title = displayTitle,
                 onBack = onBack,
@@ -777,21 +774,14 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                 onMenuOpenChange = { menuOpen = it },
                 userSpeed = userSpeed,
                 onSpeedChange = { userSpeed = it },
-                looping = looping,
-                onToggleLoop = { looping = !looping },
                 resizeMode = resizeMode,
                 onResizeModeChange = { resizeMode = it },
-                muted = muted,
-                onToggleMute = { muted = !muted },
-                // 底栏改 5 键后播放列表面板从 ⋮ 菜单进入（列表非空才可点）
-                onOpenPlaylist = { showPlaylist = true },
-                canOpenPlaylist = playlist.isNotEmpty(),
                 modifier = Modifier.onGloballyPositioned { topBarHeightPx = it.size.height },
             )
         }
 
         // ---- 左侧小圆钮：锁定（锁定时常驻，其余控件隐藏）
-        if (controlsVisible || locked) {
+        if (showChrome || locked) {
             Box(
                 Modifier
                     .align(Alignment.CenterStart)
@@ -800,9 +790,10 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                     .size(40.dp)
                     .clip(CircleShape)
                     .background(Color.White.copy(alpha = if (locked) 0.22f else 0.12f))
-                    .clickable {
+                    .semantics { contentDescription = if (locked) "解锁" else "锁定" }
+                    .clickable(role = Role.Button) {
                         locked = !locked
-                        if (!locked) controlsVisible = true
+                        if (!locked) showControls()
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -811,7 +802,7 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
         }
 
         // ---- 右侧小圆钮：静音（未锁定且控制栏可见）
-        if (controlsVisible && !locked) {
+        if (showChrome) {
             Box(
                 Modifier
                     .align(Alignment.CenterEnd)
@@ -820,7 +811,8 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                     .size(40.dp)
                     .clip(CircleShape)
                     .background(Color.White.copy(alpha = 0.12f))
-                    .clickable { muted = !muted },
+                    .semantics { contentDescription = if (muted) "取消静音" else "静音" }
+                    .clickable(role = Role.Button) { muted = !muted },
                 contentAlignment = Alignment.Center,
             ) {
                 Canvas(Modifier.size(20.dp)) { drawSpeakerGlyph(muted) }
@@ -869,18 +861,14 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
             LaunchedEffect(locked) { ui.hud = "已锁定，点左侧锁按钮解锁" }
         }
 
-        // ---- 迷你进度浮层（控制层收起时；见 MediaChrome.kt）
-        if (!controlsVisible && !locked && durationMs > 0 && ui.hud != null) {
-            MediaMiniProgress(
-                title = displayTitle,
-                positionMs = positionMs,
-                seekPreview = ui.seekPreview,
-                durationMs = durationMs,
-            )
+        if (ui.gestureSeeking && !locked) {
+            ui.seekPreview?.let { MediaSeekPreview(it, durationMs, Modifier.align(Alignment.BottomCenter)) }
         }
 
         // ---- 底部：进度行 + 矢量图标控制行（悬浮；见 MediaChrome.kt）
-        if (controlsVisible && !locked) {
+        if (showChrome) {
+            val prev = mode.adjacent(playlist.size, playlistIndex, forward = false)
+            val next = mode.adjacent(playlist.size, playlistIndex, forward = true)
             MediaBottomBar(
                 positionMs = positionMs,
                 durationMs = durationMs,
@@ -892,9 +880,9 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                     playbackState = playbackState,
                     isPlaying = isPlaying,
                 ),
-                shuffle = shuffle,
-                looping = looping,
-                playingIndex = playlistIndex,
+                mode = mode,
+                canPrev = prev != null,
+                canNext = next != null,
                 playlistSize = playlist.size,
                 onSeekStart = {
                     // 用 playWhenReady（意图）而不是 isPlaying（实况）：
@@ -919,10 +907,10 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                     if (ui.wasPlayingBeforeSeek) player.play()
                     stalled = false
                 },
-                onToggleShuffle = { toggleShuffle() },
-                onPrev = { playAt(playlistIndex - 1) },
-                onNext = { playAt(playlistIndex + 1) },
-                onToggleLoop = { looping = !looping },
+                onChangeMode = { changeMode() },
+                onPrev = { prev?.let { playAt(it) } },
+                onNext = { next?.let { playAt(it) } },
+                onOpenPlaylist = { showPlaylist = true },
                 onTogglePlay = { togglePlay() },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)

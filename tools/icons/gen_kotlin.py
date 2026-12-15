@@ -1,6 +1,6 @@
 """把 tools/icons/spec.json 写进 MediaPlayerIcons.kt 的 MediaIcons。
 
-顶栏三个图标（Back / More / Close）不属于设计稿，按原样保留；其余 11 个由 spec 覆盖。
+顶栏三个图标（Back / More / Close）不属于设计稿，按原样保留；其余由 spec 覆盖。
 生成后可以跑 tools/icons/extract_kotlin.py 再反抽一遍，JSON 相等即源码与设计稿一致。
 """
 import json
@@ -14,7 +14,7 @@ KT = REPO / "app/src/main/kotlin/com/u707t/panelfm/ui/preview/MediaPlayerIcons.k
 ORDER = [
     "Back", "More",
     "Play", "Pause", "Previous", "Next",
-    "Shuffle", "PlayOrder", "RepeatOne",
+    "Shuffle", "PlayOrder", "RepeatAll", "RepeatOne", "Playlist",
     "Lock", "Unlocked", "Volume", "Muted",
     "Close",
 ]
@@ -54,10 +54,6 @@ def render_entry(name: str, g: dict) -> str:
         args.append("fill = true")
     if g["mode"] != "fill" and abs(g["sw"] - DEFAULT_SW) > 1e-6:
         args.append(f"strokeWidth = {fmt(g['sw'])}f")
-    if g.get("digits"):
-        args.append(f'digits = "{g["digits"]}"')
-    if g.get("digitSize"):
-        args.append(f"digitSize = {fmt(g['digitSize'])}f")
     body = ",\n        ".join(args)
     return f"    val {name} = MediaGlyph(\n        {body},\n    )\n"
 

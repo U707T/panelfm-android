@@ -20,11 +20,6 @@ $cardBg  = Brush '#1e2226'
 $videoBg = Brush '#4a5158'
 $labelFg = Brush '#9aa0a6'
 $font    = New-Object System.Windows.Media.Typeface('Segoe UI')
-$fontDigit = New-Object System.Windows.Media.Typeface(
-  (New-Object System.Windows.Media.FontFamily('Segoe UI')),
-  [System.Windows.FontStyles]::Normal,
-  [System.Windows.FontWeights]::Bold,
-  [System.Windows.FontStretches]::Normal)
 
 function Text($s, $tf, $size, $brush, $maxW) {
   New-Object System.Windows.Media.FormattedText($s,
@@ -46,14 +41,6 @@ function Draw-Glyph($dc, $g, $x, $y, $px, $brush) {
     if ($g.mode -eq 'fill') { $dc.DrawGeometry($brush, $null, $geom) }
     else { $dc.DrawGeometry($null, $pen, $geom) }
   }
-  if ($g.digits) {
-    $ds = if ($g.digitSize) { [double]$g.digitSize } else { 8.6 }
-    $dy = if ($g.digitY) { [double]$g.digitY } else { 12.0 }
-    $ft = Text $g.digits $fontDigit $ds $brush 24
-    $ft.TextAlignment = [System.Windows.TextAlignment]::Center
-    $ft.MaxTextWidth = 24
-    $dc.DrawText($ft, ([System.Windows.Point]::new(0, [double]($dy - $ft.Height / 2))))
-  }
   $dc.Pop(); $dc.Pop()
 }
 
@@ -70,7 +57,7 @@ $names = @($json.glyphs | ForEach-Object { $_.name })
 $rows = [math]::Ceiling($names.Count / $cols)
 $gridH = $rows * ($cardH + $gap)
 
-$rampNames = @('Play','Pause','Previous','Next','Shuffle','PlayOrder','RepeatOne','Lock','Volume')
+$rampNames = $names
 $sizes = @(16, 24, 32)
 $rampRowH = 46.0
 $rampH = $rampNames.Count * $rampRowH + 40

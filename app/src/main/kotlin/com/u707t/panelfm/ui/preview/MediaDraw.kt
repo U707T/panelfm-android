@@ -2,7 +2,7 @@ package com.u707t.panelfm.ui.preview
 
 // ================================================================================================
 // MediaScreen 拆分（2026-10-08 重审 §2）：播放器的轻控件
-//  - IconButton：底栏图标按钮（固定触控尺寸 + 禁用/关闭态降透明度）
+//  - PlayerButton：底栏图标按钮（触控区与绘制区分开）
 //  - LevelPanel + LevelIcons：音量 / 亮度中央浮层（与 IRIS 逐项同规格）
 //  - clock：秒表格式（m:ss / h:mm:ss）；PlayerSlider 在 MediaChrome.kt
 //
@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -33,7 +32,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.semantics.Role
@@ -52,15 +50,15 @@ internal fun mediaAccent(): Color = androidx.compose.ui.graphics.lerp(
 
 /** 图标按钮：固定触控尺寸 + 矢量绘制内容（禁用整体降透明度） */
 @Composable
-internal fun IconButton(
+internal fun PlayerButton(
     label: String,
-    enabled: Boolean = true,
-    large: Boolean = false,
-    /** 开关类按钮的「关闭态」：降不透明度（IRIS 同款视觉） */
-    dim: Boolean = false,
-    buttonSize: Dp = if (large) 54.dp else 42.dp,
+    glyph: MediaGlyph,
+    buttonSize: Dp,
     onClick: () -> Unit,
-    draw: DrawScope.() -> Unit,
+    enabled: Boolean = true,
+    glyphSize: Dp = 32.dp,
+    tint: Color = Color.White,
+    primary: Boolean = false,
 ) {
     Box(
         Modifier
@@ -68,13 +66,13 @@ internal fun IconButton(
             .clip(CircleShape)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label }
-            .padding(if (large) 11.dp else 8.dp),
+            .alpha(if (enabled) 1f else 0.35f),
+        contentAlignment = Alignment.Center,
     ) {
-        Canvas(
-            Modifier
-                .fillMaxSize()
-                .alpha(if (!enabled) 0.35f else if (dim) 0.55f else 1f),
-        ) { draw() }
+        if (primary) Box(Modifier.size(42.dp).background(Color.White, CircleShape))
+        Canvas(Modifier.size(glyphSize)) {
+            drawMediaGlyph(glyph, if (primary) Color(0xFF18222C) else tint)
+        }
     }
 }
 

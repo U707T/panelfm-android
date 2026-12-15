@@ -37,26 +37,16 @@ def main() -> None:
             continue
 
         paths = re.findall(r'"([^"]*)"', args)
-        digit_m = re.search(r'digits\s*=\s*"(\w+)"', args)
-        digits = digit_m.group(1) if digit_m else None
-        if digits:
-            paths = [p for p in paths if p != digits]
-
         fill = bool(re.search(r"\bfill\s*=\s*true", args))
         strokes = bool(re.search(r"\bstrokes\s*=\s*true", args))
         sw_m = re.search(r"strokeWidth\s*=\s*([\d.]+)f", args)
-        ds_m = re.search(r"digitSize\s*=\s*([\d.]+)f", args)
 
         g = {
             "name": name,
             "paths": paths,
             "mode": "stroke+fill" if (fill and strokes) else ("fill" if fill else "stroke"),
             "sw": float(sw_m.group(1)) if sw_m else 1.85,
-            "digits": digits,
         }
-        if ds_m:
-            g["digitSize"] = float(ds_m.group(1))
-            g["digitY"] = 12.5
         glyphs.append(g)
 
     spec = json.loads((HERE / "spec.json").read_text(encoding="utf-8"))["glyphs"]

@@ -30,7 +30,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * 播放器手势层的对外依赖：全部是「读当前值 / 写目标状态」的回调。
+ * 播放器手势层的对外依赖：通过回调读写实时状态。
  *
  * 为什么要这种形状：手势注册在 `pointerInput(Unit)` 里、只捕获**首次组合**的闭包；
  * 页面状态若是普通值会被冻住。这里所有回调都指向 `remember` 的委托对象 / 稳定函数，
@@ -73,7 +73,7 @@ internal class MediaGestureHooks(
 private fun isInsideControls(hooks: MediaGestureHooks, x: Float, y: Float, width: Int, height: Int): Boolean =
     hooks.isControlsVisible() && (y <= hooks.topBarHeightPx() || y >= height - hooks.bottomBarHeightPx())
 
-/** 相对当前位置拨动 [deltaMs]（双击进退与底栏 ±10s·15s 共用） */
+/** 双击画面左右三分之一区域时相对当前位置拨动 [deltaMs]。 */
 internal fun seekPlayerBy(player: ExoPlayer, durationMs: Long, deltaMs: Long) {
     val target = (player.currentPosition + deltaMs).coerceIn(0, if (durationMs > 0) durationMs else Long.MAX_VALUE)
     player.seekTo(target)
@@ -139,7 +139,7 @@ internal fun rememberMediaPlayerGestures(hooks: MediaGestureHooks): Modifier {
                 hooks.setSpeedBoost(false)
             },
             onTap = {
-                if (!wokeThisGesture) hooks.toggleControls()
+                if (!hooks.isLocked() && !wokeThisGesture) hooks.toggleControls()
                 wokeThisGesture = false
             },
             onDoubleTap = { offset ->
@@ -149,7 +149,7 @@ internal fun rememberMediaPlayerGestures(hooks: MediaGestureHooks): Modifier {
         )
     }
 
-    val dragModifier = Modifier.pointerInput(Unit) {
+    val dragModifier = Modifier.pointerInput(hooks.player) {
         val audio = hooks.audio
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
@@ -171,6 +171,7 @@ internal fun rememberMediaPlayerGestures(hooks: MediaGestureHooks): Modifier {
             val levelFullScaleDp = MtGesture.levelFullScaleDp(with(density) { size.height.toDp().value })
             var mode = 0   // 0=未定 1=进度 2=右侧音量 3=左侧亮度
             var seekTarget = 0L
+            val initialItem = hooks.player.currentMediaItem
             // 进度基准：**按下那一刻的位置快照**（照 IRIS 的 startSeekPosition）。
             // 旧实现每帧以实时 currentPosition 作基准叠加累计位移，而拖动期间播放未暂停、
             // 位置持续推进 → 拖动时长被重复计入，慢拖时落点越拖越偏。
@@ -203,6 +204,7 @@ internal fun rememberMediaPlayerGestures(hooks: MediaGestureHooks): Modifier {
                             boostJob.value = null
                             hooks.setSpeedBoost(false)
                             mode = when {
+                                horizontal && hooks.getDurationMs() <= 0L -> break
                                 horizontal -> 1
                                 startPos.x > size.width / 2f -> 2
                                 else -> 3
@@ -210,6 +212,9 @@ internal fun rememberMediaPlayerGestures(hooks: MediaGestureHooks): Modifier {
                             // 进入手势的这一刻把位移基准挪到当前点（死区不吃进增量）
                             anchor = change.position
                             if (mode == 1) {
+                                hooks.setHud(null)
+                                hooks.setVolumeRatio(null)
+                                hooks.setBrightnessRatio(null)
                                 seekBase = hooks.player.currentPosition
                                 seekTarget = seekBase
                                 hooks.setGestureSeeking(true)
@@ -218,11 +223,12 @@ internal fun rememberMediaPlayerGestures(hooks: MediaGestureHooks): Modifier {
                     }
                     when (mode) {
                         1 -> if (hooks.getDurationMs() > 0) {
+                            // 自动续播可能已换文件，旧手势不能落到新媒体上。
+                            if (hooks.player.currentMediaItem != initialItem) break
                             // 固定灵敏度（3px = 1 秒），与屏幕宽度无关；位移从 anchor 起算
                             val delta = MtGesture.seekDeltaSeconds(change.position.x - anchor.x) * 1000L
                             seekTarget = (seekBase + delta).coerceIn(0, hooks.getDurationMs())
                             hooks.setSeekPreview(seekTarget)
-                            hooks.setHud("${clock(hooks.player.currentPosition)} → ${clock(seekTarget)} / ${clock(hooks.getDurationMs())}")
                             change.consume()
                         }
                         2 -> {
