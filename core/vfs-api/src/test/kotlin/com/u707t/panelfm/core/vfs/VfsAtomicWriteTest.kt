@@ -1,0 +1,147 @@
+package com.u707t.panelfm.core.vfs
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 原子写入（提取安装包 / 转换 APK 的落盘路径）。
+ *
+ * 锁住三条用户可见的保证：失败不留下正式名文件、临时文件一定被清掉、大小不符宁可报错。
+ */
+class VfsAtomicWriteTest {
+
+    private class FakeWriter(
+        private val vfs: FakeVfs,
+        private val path: String,
+        private val failAfter: Int?,
+    ) : VfsWriter {
+        private var bytes = 0L
+        override val writtenBytes: Long get() = bytes
+
+        override suspend fun write(buffer: ByteArray, offset: Int, length: Int) {
+            if (failAfter != null && bytes + length > failAfter) {
+                throw java.io.IOException("模拟写入失败")
+            }
+            val old = vfs.files[path] ?: ByteArray(0)
+            val merged = ByteArray(old.size + length)
+            old.copyInto(merged)
+            buffer.copyInto(merged, old.size, offset, offset + length)
+            vfs.files[path] = merged
+            bytes += length
+        }
+
+        override suspend fun flush() = Unit
+        override suspend fun commit() = Unit
+        override suspend fun abort() {
+            vfs.files.remove(path)
+        }
+
+        override fun close() = Unit
+    }
+
+    private class FakeVfs(
+        private val failWriteAfter: Int? = null,
+        private val renameResult: Boolean = true,
+    ) : VirtualFileSystem {
+        val files = linkedMapOf<String, ByteArray>()
+        var deleted = mutableListOf<String>()
+
+        override val id: String = "test"
+        override val scheme: String = "test"
+        override val label: String = "test"
+        override val capabilities = VfsCapabilities()
+        override val state = MutableStateFlow<VfsState>(VfsState.Ready)
+
+        override suspend fun connect() = Unit
+
+        override suspend fun list(uri: VfsUri, options: ListOptions): List<FileMetadata> =
+            files.map { (path, data) ->
+                FileMetadata(uri = uri.withPath(path), name = path.substringAfterLast('/'), isDirectory = false, size = data.size.toLong())
+            }
+
+        override suspend fun stat(uri: VfsUri): FileMetadata {
+            val data = files[uri.path] ?: throw VfsException.NotFound(uri)
+            return FileMetadata(uri = uri, name = uri.name, isDirectory = false, size = data.size.toLong())
+        }
+
+        override suspend fun mkdir(uri: VfsUri, parents: Boolean) = Unit
+
+        override suspend fun delete(uris: List<VfsUri>, onProgress: ProgressCallback?) {
+            uris.forEach {
+                deleted += it.path
+                files.remove(it.path)
+            }
+        }
+
+        override suspend fun rename(from: VfsUri, to: VfsUri): Boolean {
+            if (!renameResult) return false
+            val data = files.remove(from.path) ?: return false
+            files[to.path] = data
+            return true
+        }
+
+        override fun openRead(uri: VfsUri, offset: Long, length: Long): VfsReader =
+            ByteArrayReader(files[uri.path] ?: ByteArray(0))
+
+        override suspend fun openWrite(uri: VfsUri, size: Long?, offset: Long): VfsWriter =
+            FakeWriter(this, uri.path, failWriteAfter)
+    }
+
+    private fun target(name: String = "app.apk") = VfsUri.of("test", "host", "/dir/$name")
+
+    @Test
+    fun `成功后只留正式名，临时名被改名掉`() = runTest {
+        val vfs = FakeVfs()
+        vfs.writeFileAtomically(target(), size = 6) { w ->
+            w.write(byteArrayOf(1, 2, 3), 0, 3)
+            w.write(byteArrayOf(4, 5, 6), 0, 3)
+        }
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5, 6), vfs.files["/dir/app.apk"])
+        assertEquals(1, vfs.files.size)
+        assertFalse(vfs.files.keys.any { it.endsWith(".part") })
+    }
+
+    @Test
+    fun `写入失败不留下正式名，并清掉临时文件`() = runTest {
+        val vfs = FakeVfs(failWriteAfter = 4)
+        val error = runCatching {
+            vfs.writeFileAtomically(target(), size = 8) { w ->
+                w.write(ByteArray(8), 0, 8)
+            }
+        }.exceptionOrNull()
+        assertTrue("应抛 IOException，实际 $error", error is java.io.IOException)
+        assertTrue("失败时不能留下正式名", !vfs.files.containsKey("/dir/app.apk"))
+        assertTrue("临时文件必须清理：${vfs.files.keys}", vfs.files.isEmpty())
+        assertTrue("清理要真的调用 delete：${vfs.deleted}", vfs.deleted.any { it.endsWith(".part") })
+    }
+
+    @Test
+    fun `大小不符时按失败处理，不发布残缺文件`() = runTest {
+        val vfs = FakeVfs()
+        val error = runCatching {
+            vfs.writeFileAtomically(target(), size = 10) { w ->
+                w.write(ByteArray(4), 0, 4)
+            }
+        }.exceptionOrNull()
+        assertTrue("应抛写入失败，实际 $error", error is VfsException.Io)
+        assertFalse(vfs.files.containsKey("/dir/app.apk"))
+    }
+
+    @Test
+    fun `改名冲突时不覆盖已有文件`() = runTest {
+        val vfs = FakeVfs(renameResult = false)
+        vfs.files["/dir/app.apk"] = byteArrayOf(9, 9)
+        val error = runCatching {
+            vfs.writeFileAtomically(target(), size = 2) { w ->
+                w.write(byteArrayOf(1, 2), 0, 2)
+            }
+        }.exceptionOrNull()
+        assertTrue("应抛冲突，实际 $error", error is VfsException.Conflict)
+        assertArrayEquals("已有文件必须保持原样", byteArrayOf(9, 9), vfs.files["/dir/app.apk"])
+    }
+}

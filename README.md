@@ -10,7 +10,7 @@ MT 管理器风格的**双窗格文件管理器**，Kotlin + Jetpack Compose 原
 
 ```
 包名      com.u707t.panelfm
-版本      2.9.5 (163)
+版本      2.9.6 (164)
 minSdk    26（Android 8.0）
 targetSdk 37
 产物      PanelFM-release-{arm64-v8a, armeabi-v7a, x86_64}.apk
@@ -80,6 +80,7 @@ core/           公共层：common · model · data · transfer · apk · ui
 - [选择 / 多选模型](docs/SELECTION-MODEL.md) · [编辑器架构](docs/EDITOR-ENGINE.md) · [预览适配](docs/PREVIEW-UX-2026-12-07.md)
 - [Office / Markdown / CSV](docs/OFFICE-PREVIEW.md) · [SQLite / EPUB 阅读器](docs/READERS.md) · [打开方式](docs/OPEN-WITH.md)
 - [APK 信息卡片](docs/APK-INFO.md) · [APKS / XAPK / APKM → APK](docs/APKS-TO-APK.md) · [远程管理 Web](docs/REMOTE-WEB.md)
+- [WebDAV 超时 / 断线重连](docs/WEBDAV-RECONNECT.md)
 - [审计归档与索引](docs/archive/README.md) · [变更记录](CHANGELOG.md)
 
 ## 第三方与声明

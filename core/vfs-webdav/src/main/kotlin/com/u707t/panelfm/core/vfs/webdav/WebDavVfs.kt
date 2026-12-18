@@ -22,8 +22,11 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.HttpUrl
@@ -36,6 +39,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okio.BufferedSink
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.PipedInputStream
@@ -81,14 +85,60 @@ class WebDavVfs(
 
     private val http: OkHttpClient by lazy { DavHttp.client(cfg) }
 
+    /** 串行化首次探测：双窗格 / 多个入口同时 connect 时只发一次 PROPFIND。 */
+    private val connectMutex = Mutex()
+
+    /**
+     * 幂等懒连接。
+     *
+     * 浏览器每次导航 / 刷新都会调用 [connect]（见 `BrowserController.load`），旧实现每次都
+     * 发一次 PROPFIND —— 刷新慢、且网络抖动时容易连环超时。现在：
+     *  - 已是 [VfsState.Ready]：立即返回，**不发任何请求**；
+     *  - 否则串行探测一次：成功置 Ready，失败清掉连接池里的空闲连接（可能已被服务器 /
+     *    断网弄坏）并置 [VfsState.Error]，让下一次刷新重新探测；
+     *  - [close] 后回到 Idle，下次 `connect()` 会重新真正探测。
+     */
     override suspend fun connect() {
-        _state.value = VfsState.Connecting
-        try {
-            propfind(VfsUri.of(scheme, "${cfg.host}:${cfg.port}", "/"), depth = 0)
-            _state.value = VfsState.Ready
-        } catch (e: Exception) {
-            _state.value = VfsState.Error((e as? VfsException)?.userMessage ?: (e.message ?: "连接失败"))
-            throw wrap(e)
+        if (_state.value is VfsState.Ready) return
+        connectMutex.withLock {
+            if (_state.value is VfsState.Ready) return@withLock
+            _state.value = VfsState.Connecting
+            try {
+                retryingRead { probeRoot() }
+                _state.value = VfsState.Ready
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                _state.value = VfsState.Idle
+                throw e
+            } catch (e: Exception) {
+                // 断网 / 服务器重启后，连接池里的空闲连接多半已经不可用：清掉，下次重建。
+                runCatching { http.connectionPool.evictAll() }
+                _state.value = VfsState.Error((e as? VfsException)?.userMessage ?: (e.message ?: "连接失败"))
+                throw wrap(e)
+            }
+        }
+    }
+
+    /**
+     * 连接探测：只发 PROPFIND `Depth: 0` 看 HTTP 状态，不解析 multistatus。
+     *
+     * connect 只需要确认「地址通 + 认证过」；把 XML 解析留给 list / stat 有两个好处：
+     * 探测更快、失败原因更单纯（解析层的问题不会被误报成「连不上」）。
+     */
+    private suspend fun probeRoot() {
+        val root = VfsUri.of(scheme, "${cfg.host}:${cfg.port}", "/")
+        val url = DavHttp.url(cfg, "/")
+        execute(
+            Request.Builder().url(url)
+                .method("PROPFIND", BODY_PROPFIND.toRequestBody(XML))
+                .header("Depth", "0")
+                .build()
+        ).use { r ->
+            when {
+                r.code == 404 -> throw VfsException.NotFound(root)
+                r.code == 401 || r.code == 403 -> throw VfsException.Auth("认证失败或被拒绝（${r.code}）", r.code)
+                !r.isSuccessful -> throw httpError(r, root)
+                else -> Unit
+            }
         }
     }
 
@@ -103,34 +153,37 @@ class WebDavVfs(
         }
 
     override suspend fun stat(uri: VfsUri): FileMetadata = withContext(env.dispatchers.vfs) {
-        val url = DavHttp.url(cfg, uri.path)
-        val resp = execute(
-            Request.Builder().url(url)
-                .method("PROPFIND", BODY_PROPFIND.toRequestBody(XML))
-                .header("Depth", "0")
-                .build()
-        )
-        resp.use { r ->
-            if (r.code == 404) throw VfsException.NotFound(uri)
-            if (!r.isSuccessful) throw httpError(r, uri)
-            // stat：保留「自身」节点（skipSelf = false），才能拿到文件的类型与大小
-            val parsed = DavXml.parseMultiStatus(
-                DavXml.newParser().apply { setInput(r.body.byteStream(), null) },
-                uri,
-                cfg.basePath,
-                skipSelf = false,
+        // 只读请求：断链 / 超时自动重试（响应体解析也在重试范围内）。
+        retryingRead {
+            val url = DavHttp.url(cfg, uri.path)
+            val resp = execute(
+                Request.Builder().url(url)
+                    .method("PROPFIND", BODY_PROPFIND.toRequestBody(XML))
+                    .header("Depth", "0")
+                    .build()
             )
-            val self = parsed.firstOrNull() ?: FileMetadata(
-                uri = uri, name = uri.name.ifEmpty { "/" }, isDirectory = true,
-            )
-            if (self.uri.path == uri.path) self else self.copy(uri = uri.copy(path = self.uri.path), name = self.name)
+            resp.use { r ->
+                if (r.code == 404) throw VfsException.NotFound(uri)
+                if (!r.isSuccessful) throw httpError(r, uri)
+                // stat：保留「自身」节点（skipSelf = false），才能拿到文件的类型与大小
+                val parsed = DavXml.parseMultiStatus(
+                    DavXml.newParser().apply { setInput(r.body.byteStream(), null) },
+                    uri,
+                    cfg.basePath,
+                    skipSelf = false,
+                )
+                val self = parsed.firstOrNull() ?: FileMetadata(
+                    uri = uri, name = uri.name.ifEmpty { "/" }, isDirectory = true,
+                )
+                if (self.uri.path == uri.path) self else self.copy(uri = uri.copy(path = self.uri.path), name = self.name)
+            }
         }
     }
 
     override suspend fun exists(uri: VfsUri): Boolean =
         runCatching { stat(uri) }.isSuccess
 
-    private suspend fun propfind(uri: VfsUri, depth: Int): List<FileMetadata> {
+    private suspend fun propfind(uri: VfsUri, depth: Int): List<FileMetadata> = retryingRead {
         val url = DavHttp.url(cfg, uri.path)
         val resp = execute(
             Request.Builder().url(url)
@@ -146,7 +199,7 @@ class WebDavVfs(
                 else -> {
                     val parser = DavXml.newParser().apply { setInput(r.body.byteStream(), null) }
                     val list = DavXml.parseMultiStatus(parser, uri, cfg.basePath)
-                    return list.map { it.copy(uri = ensureAuthority(it.uri, uri)) }
+                    list.map { it.copy(uri = ensureAuthority(it.uri, uri)) }
                 }
             }
         }
@@ -366,7 +419,15 @@ class WebDavVfs(
     }
 
     override fun openRead(uri: VfsUri, offset: Long, length: Long): VfsReader =
-        DavReader(http, DavHttp.url(cfg, uri.path), env, uri, offset)
+        DavReader(
+            http = http,
+            url = DavHttp.url(cfg, uri.path),
+            env = env,
+            uri = uri,
+            start = offset,
+            onNetworkFailure = ::publishNetworkFailure,
+            onNetworkSuccess = ::markNetworkSuccess,
+        )
 
     /**
      * 目标是否存在（Direct 档覆盖保护用，v2.7.6）。
@@ -419,6 +480,9 @@ class WebDavVfs(
             cleanUpFinalOnFailure = mode == UploadMode.Direct && targetExists == false,
             // 真实上传被 HTTP 拒绝 → 清掉该目录的探测缓存，下次重新探测（v2.7.6，审计 🔵1）
             onUploadRejected = { uploadModes.remove(dirOfPath(uri.path)) },
+            // 上传中途断网 → 会话状态置 Error；上传成功 → 恢复 Ready（与只读请求同一口径）
+            onNetworkFailure = ::publishNetworkFailure,
+            onNetworkSuccess = ::markNetworkSuccess,
         )
     }
 
@@ -431,15 +495,99 @@ class WebDavVfs(
 
     // ------------------------------------------------------------------ 工具
 
+    /**
+     * 只读请求（PROPFIND / GET / HEAD / OPTIONS）的自动重试。
+     *
+     * 只在**可重试的传输层故障**上重试（见 [DavReconnect.isRetryableIo]）：超时、连接被
+     * 重置 / 中断、对端提前关流。认证失败、404 / 409 / 507、协议错误、DNS 失败一律立即
+     * 抛出 —— 重试只会把「明确的原因」拖成「白等 700ms，还是同一个错」。
+     *
+     * 每次重试都重新发起调用：OkHttp 在旧连接失败后会新建连接，所以**不清空连接池**，
+     * 避免误伤正在进行的其它传输 / 播放。
+     */
+    private suspend fun <T> retryingRead(read: suspend () -> T): T {
+        var attempt = 1
+        while (true) {
+            try {
+                val result = read()
+                markNetworkSuccess()
+                return result
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (attempt >= DavReconnect.MAX_ATTEMPTS || !isRetryableReadFailure(e)) {
+                    throw finalReadFailure(e, attempt)
+                }
+                Logx.w(
+                    "WebDavVfs",
+                    "只读请求第 $attempt 次失败，${DavReconnect.retryDelayMs(attempt)}ms 后重试：${e.message}",
+                )
+                delay(DavReconnect.retryDelayMs(attempt))
+                attempt++
+            }
+        }
+    }
+
+    /** 只有「可重试 IO」才重试；HTTP 状态映射出的 VfsException（认证 / 不存在 / 冲突…）一律不重试。 */
+    private fun isRetryableReadFailure(e: Exception): Boolean = when (e) {
+        is VfsException.Network -> DavReconnect.isRetryableIo(e.cause)
+        is VfsException -> false
+        else -> DavReconnect.isRetryableIo(e)
+    }
+
+    /** 重试耗尽：包成面向用户的 [VfsException.Network]（文案带重试次数），并同步会话状态。 */
+    private fun finalReadFailure(e: Exception, attempts: Int): Exception {
+        // 认证 / 不存在 / 冲突 / 配额 / 协议错误：服务器已明确答复，原样抛出且不改会话状态。
+        if (e is VfsException && e !is VfsException.Network) return e
+        // XML 解析失败 / 编程错误不是「换条连接就能好」：原样抛出，别伪装成网络错误 ——
+        // 否则服务器返回畸形 multistatus 时，用户会看到「无法访问该地址」而去查网络。
+        if (e !is VfsException.Network && e !is IOException) return e
+        val base = e as? VfsException.Network ?: networkError(e)
+        val failure = if (attempts > 1) {
+            VfsException.Network(
+                base.kind,
+                "${base.message ?: base.userMessage}（已重试 ${attempts - 1} 次，可重试）",
+                base.cause ?: e,
+            )
+        } else {
+            base
+        }
+        publishNetworkFailure(failure)
+        return failure
+    }
+
+    /** 把底层异常归一到 [VfsException.Network]（Kind 供 UI 给出可执行提示）。 */
+    private fun networkError(e: Exception): VfsException.Network = when (e) {
+        is VfsException.Network -> e
+        is UnknownHostException -> VfsException.Network(VfsException.Network.Kind.DNS, "域名解析失败：${cfg.host}", e)
+        is SocketTimeoutException -> VfsException.Network(
+            VfsException.Network.Kind.TIMEOUT,
+            "连接超时：${cfg.host}:${cfg.port}",
+            e,
+        )
+        is IOException -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, e.message ?: "网络错误", e)
+        else -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, e.message ?: "网络错误", e)
+    }
+
+    /**
+     * 网络失败 → 会话 [VfsState.Error]。浏览器导航 / 刷新会调用 [connect]，看到 Error 后
+     * 重新探测并恢复；不这样做时用户只能退出重进存储。
+     */
+    private fun publishNetworkFailure(failure: VfsException.Network) {
+        _state.value = VfsState.Error(failure.message?.takeIf { it.isNotBlank() } ?: failure.userMessage)
+    }
+
+    /** 有请求成功 → 从 Error 恢复 Ready（Idle / Connecting 保持不变）。 */
+    private fun markNetworkSuccess() {
+        if (_state.value is VfsState.Error) _state.value = VfsState.Ready
+    }
+
     private suspend fun execute(request: Request): Response = withContext(env.dispatchers.vfs) {
         try {
-            http.newCall(request).awaitDavResponse()
-        } catch (e: UnknownHostException) {
-            throw VfsException.Network(VfsException.Network.Kind.DNS, "域名解析失败：${cfg.host}", e)
-        } catch (e: SocketTimeoutException) {
-            throw VfsException.Network(VfsException.Network.Kind.TIMEOUT, "连接超时：${cfg.host}:${cfg.port}", e)
+            http.newCall(request).awaitDavResponse().also { markNetworkSuccess() }
         } catch (e: IOException) {
-            throw VfsException.Network(VfsException.Network.Kind.UNREACHABLE, e.message ?: "网络错误", e)
+            // 网络失败同步会话状态（含写请求）；是否重试由只读请求的调用方决定。
+            throw networkError(e).also { publishNetworkFailure(it) }
         }
     }
 
@@ -467,19 +615,40 @@ class WebDavVfs(
         """.trimIndent()
     }
 
-    /** 随机访问读：顺序读走长连接流，seek 时用 Range 重开。 */
+    /**
+     * 随机访问读：顺序读走长连接流，seek 时用 Range 重开。
+     *
+     * **断链透明续读**：流式读取中途超时 / 连接被重置 / 对端提前关流时，丢弃坏连接，
+     * 用 `Range: bytes=<pos>-` 从当前 position 重新打开。连续
+     * [DavReconnect.maxReaderReconnects] 次「没有任何字节进展」的失败才上报
+     * `VfsException.Network`（文案说明已重连几次、可重试）；只要读到过字节就重置连续失败
+     * 计数；已解析的总大小（[size]）跨重连保留。
+     *
+     * 并发：`response` / `stream` 与 position 只在 IO dispatcher 上访问（沿用旧结构），
+     * [seek] / [close] 只同步丢弃旧流，不引入新的共享状态。
+     */
     private class DavReader(
         private val http: OkHttpClient,
         private val url: HttpUrl,
         private val env: VfsEnv,
         private val uri: VfsUri,
         start: Long,
+        /** 重连也救不回来时上报会话状态：浏览器刷新会重新 connect。 */
+        private val onNetworkFailure: (VfsException.Network) -> Unit,
+        /** 读到字节 / 请求成功时恢复会话状态。 */
+        private val onNetworkSuccess: () -> Unit,
     ) : VfsReader {
 
         private var pos: Long = start
         private var response: Response? = null
         private var stream: InputStream? = null
         private var streamPos: Long = start
+
+        /** 自上次真正读到字节以来的连续失败次数；读到字节即清零。 */
+        private var consecutiveFailures = 0
+
+        /** 本轮连续失败中已经发起的重连次数（错误文案里的「已重连 N 次」）。 */
+        private var reconnects = 0
 
         override var size: Long? = null
             private set
@@ -491,36 +660,152 @@ class WebDavVfs(
             if (position != pos) {
                 pos = position
                 closeStream()
+                // 新位置是全新一次读取：不把上一段位置的连续失败计数带过来，
+                // 否则新位置第一次失败就只剩一次重试机会。
+                consecutiveFailures = 0
+                reconnects = 0
             }
         }
 
         override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int =
             withContext(env.dispatchers.vfs) {
-                ensureStream()
-                val active = stream!!; val n = readDavCancellable({ closeStream() }) { active.read(buffer, offset, length) }
-                if (n > 0) {
-                    pos += n
-                    streamPos += n
-                }
-                n
+                if (length == 0) return@withContext 0
+                readSequential(buffer, offset, length)
             }
 
+        /** 顺序读取的续读循环；单独成函数以明确 Int 返回类型（lambda 尾部 `while(true)` 会被推断成 Unit）。 */
+        private suspend fun readSequential(buffer: ByteArray, offset: Int, length: Int): Int {
+            while (true) {
+                try {
+                    ensureStream()
+                    val active = stream ?: throw IOException("读取流未就绪")
+                    val n = readDavCancellable({ closeStream() }) { active.read(buffer, offset, length) }
+                    when {
+                        n > 0 -> {
+                            pos += n
+                            streamPos += n
+                            // 有字节进展 = 网络确实恢复了：清零，下一次失败重新从 3 次算。
+                            consecutiveFailures = 0
+                            reconnects = 0
+                            onNetworkSuccess()
+                            return n
+                        }
+                        n == 0 -> return 0
+                        else -> {
+                            // 干净 EOF：已知总大小却还没读到底，说明响应被中间层提前截断
+                            // （有的服务器 / 代理断链时表现为正常 close 而不是抛异常）。
+                            val total = size
+                            if (total != null && pos < total) {
+                                throw EOFException("响应提前结束（$pos/$total）")
+                            }
+                            return -1
+                        }
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: VfsException) {
+                    // 认证 / 404 / 协议错误（含服务器忽略 Range 返回 200）：重连也不会变好，
+                    // 更不能把错位数据交给上层。
+                    throw e
+                } catch (e: IOException) {
+                    closeStream()
+                    if (!DavReconnect.isRetryableIo(e)) throw readerFailure(e)
+                    if (!awaitReconnectBudget()) throw readerFailure(e)
+                }
+            }
+        }
+
+        /**
+         * `readFullyAt`：固定 Range 的位置读，遇到可重试 IO 自动重试**一次**（重新发 Range）。
+         * 不走顺序读取的 position，因此不影响共享读指针。
+         */
         override suspend fun readFullyAt(position: Long, length: Int): ByteArray =
             withContext(env.dispatchers.vfs) {
                 if (position < 0L || length <= 0) throw VfsException.ProtocolError("Range 长度或偏移无效")
                 val end = position + length.toLong() - 1L
                 if (end < position) throw VfsException.ProtocolError("Range 偏移溢出")
-                val req = Request.Builder().url(url)
-                    .header("Range", "bytes=$position-$end")
-                    .get()
-                    .build()
-                http.newCall(req).awaitDavResponse().use { r ->
-                    validateDavRangeResponse(r.code, r.header("Content-Range"), position, length.toLong())
-                    val bytes = readDavCancellable({ r.close() }) { readDavBounded(r.body.byteStream(), length) }
-                    if (size == null) size = parseTotal(r, position, bytes.size.toLong())
-                    bytes
+                readRangeWithRetry(position, end, length)
+            }
+
+        private suspend fun readRangeWithRetry(position: Long, end: Long, length: Int): ByteArray {
+            var attempt = 1
+            while (true) {
+                try {
+                    return readRangeOnce(position, end, length)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: VfsException) {
+                    val network = e as? VfsException.Network ?: throw e
+                    if (attempt >= READ_FULLY_ATTEMPTS || !DavReconnect.isRetryableIo(network.cause)) {
+                        onNetworkFailure(network)
+                        throw network
+                    }
+                    delay(DavReconnect.retryDelayMs(attempt))
+                    attempt++
+                } catch (e: IOException) {
+                    if (attempt >= READ_FULLY_ATTEMPTS || !DavReconnect.isRetryableIo(e)) {
+                        val failure = rangeFailure(e, attempt)
+                        onNetworkFailure(failure)
+                        throw failure
+                    }
+                    delay(DavReconnect.retryDelayMs(attempt))
+                    attempt++
                 }
             }
+        }
+
+        private suspend fun readRangeOnce(position: Long, end: Long, length: Int): ByteArray {
+            val req = Request.Builder().url(url)
+                .header("Range", "bytes=$position-$end")
+                .get()
+                .build()
+            // IO 异常交给 readFullyAt：可重试的重新发一次 Range，不可重试的包成 VfsException.Network。
+            return http.newCall(req).awaitDavResponse().use { r ->
+                validateDavRangeResponse(r.code, r.header("Content-Range"), position, length.toLong())
+                val bytes = readDavCancellable({ r.close() }) { readDavBounded(r.body.byteStream(), length) }
+                if (size == null) size = parseTotal(r, position, bytes.size.toLong())
+                onNetworkSuccess()
+                bytes
+            }
+        }
+
+        /** 登记一次失败并按退避等待；返回 false = 连续失败已达上限，不再续读。 */
+        private suspend fun awaitReconnectBudget(): Boolean {
+            consecutiveFailures++
+            if (consecutiveFailures >= DavReconnect.maxReaderReconnects) return false
+            reconnects++
+            delay(DavReconnect.retryDelayMs(consecutiveFailures))
+            return true
+        }
+
+        /** 面向用户的读取失败文案：说明已重连几次、还能不能再试。 */
+        private fun readerFailure(e: IOException): VfsException.Network {
+            val kind = if (e is SocketTimeoutException || e.message.orEmpty().contains("timed out", ignoreCase = true)) {
+                VfsException.Network.Kind.TIMEOUT
+            } else {
+                VfsException.Network.Kind.UNREACHABLE
+            }
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: "网络错误"
+            val message = if (reconnects > 0) {
+                "读取中断：已重连 $reconnects 次，可重试（$detail）"
+            } else {
+                "读取中断：$detail"
+            }
+            val failure = VfsException.Network(kind, message, e)
+            onNetworkFailure(failure)
+            return failure
+        }
+
+        private fun rangeFailure(e: IOException, attempts: Int): VfsException.Network {
+            val kind = if (e is SocketTimeoutException) {
+                VfsException.Network.Kind.TIMEOUT
+            } else {
+                VfsException.Network.Kind.UNREACHABLE
+            }
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: "网络错误"
+            val retried = if (attempts > 1) "（已重试 ${attempts - 1} 次，可重试）" else ""
+            return VfsException.Network(kind, "Range 读取失败：$detail$retried", e)
+        }
 
         private suspend fun ensureStream() = withContext(env.dispatchers.vfs) {
             if (stream != null && streamPos == pos) return@withContext
@@ -529,11 +814,8 @@ class WebDavVfs(
                 .apply { if (pos > 0) header("Range", "bytes=$pos-") }
                 .get()
                 .build()
-            val r = try {
-                http.newCall(req).awaitDavResponse()
-            } catch (e: IOException) {
-                throw VfsException.Network(VfsException.Network.Kind.UNREACHABLE, e.message ?: "网络错误", e)
-            }
+            // IO 异常交给 read()：可重试的会从当前位置重连，不可重试的再包成 VfsException.Network。
+            val r = http.newCall(req).awaitDavResponse()
             if (!r.isSuccessful && r.code != 206) {
                 r.close()
                 throw when (r.code) {
@@ -555,6 +837,7 @@ class WebDavVfs(
             response = r
             stream = r.body.byteStream()
             streamPos = pos
+            // size 只在未知时解析：重连后的新响应不得覆盖已经解析出的总大小。
             if (size == null) size = parseTotal(r, pos, null)
         }
 
@@ -575,6 +858,11 @@ class WebDavVfs(
         }
 
         override fun close() = closeStream()
+
+        companion object {
+            /** readFullyAt 的总尝试次数：首次 + 1 次重试（单次 Range 请求，不需要 3 次）。 */
+            private const val READ_FULLY_ATTEMPTS = 2
+        }
     }
 
     /** 流式上传：write() 写入管道，OkHttp 在另一协程读管道发 HTTP（背压天然生效）。
@@ -595,6 +883,10 @@ class WebDavVfs(
         /** HTTP 拒绝上传时回调（清探测缓存，让下次重探）。
          *  取消 / 用户 abort 不回调 —— 那不是「服务器行为变了」。 */
         private val onUploadRejected: () -> Unit,
+        /** 上传因网络（断网 / 超时）失败时上报会话状态；上传本身不自动重试。 */
+        private val onNetworkFailure: (VfsException.Network) -> Unit,
+        /** 上传成功时恢复会话状态。 */
+        private val onNetworkSuccess: () -> Unit,
     ) : VfsWriter {
 
         /** 是否需要先写临时文件再 MOVE。 */
@@ -651,7 +943,11 @@ class WebDavVfs(
                 // 管道被关通常只是**结果**：PUT 协程已经因为断网 / 超时 / 5xx／被拒而结束，
                 // OkHttp 随即关掉请求体管道。真正的异常留在 [upload] 里没人读，
                 // 只报「Pipe closed」会把「网络断了」说成「本地上传中断」，用户查错方向全错。
-                throw uploadFailure() ?: VfsException.Io("上传中断：${e.message}", e)
+                uploadFailure()?.let { failure ->
+                    reportUploadNetworkFailure(failure.cause)
+                    throw failure
+                }
+                throw VfsException.Io("上传中断：${e.message}", e)
             }
             written += length
         }
@@ -693,6 +989,7 @@ class WebDavVfs(
                 // 用户取消不算「服务器行为变了」，不失效探测缓存（v2.7.6，审计 🔵1）。
                 runCatching { cleanupAfterFailure() }
                 if (e !is kotlinx.coroutines.CancellationException) notifyUploadRejected()
+                if (e !is kotlinx.coroutines.CancellationException) reportUploadNetworkFailure(e)
                 throw e
             }
             resp.use { r ->
@@ -713,6 +1010,7 @@ class WebDavVfs(
             }
             if (!usePart) {
                 // 直接写正式名：没有临时文件可 MOVE，到此即完成。
+                onNetworkSuccess()
                 Logx.d("WebDavVfs", "uploaded ${finalUrl.encodedPath} ($written bytes, direct)")
                 return
             }
@@ -726,7 +1024,24 @@ class WebDavVfs(
                 }
                 runCatching { cleanupAfterFailure() }
             }
+            onNetworkSuccess()
             Logx.d("WebDavVfs", "uploaded ${finalUrl.encodedPath} ($written bytes)")
+        }
+
+        /** 上传协程的真实网络异常 → 会话状态 Error（上传不自动重试，见 `docs/WEBDAV-RECONNECT.md`）。 */
+        private fun reportUploadNetworkFailure(cause: Throwable?) {
+            val io = cause as? IOException ?: return
+            onNetworkFailure(
+                VfsException.Network(
+                    if (io is SocketTimeoutException) {
+                        VfsException.Network.Kind.TIMEOUT
+                    } else {
+                        VfsException.Network.Kind.UNREACHABLE
+                    },
+                    "上传中断：${io.message ?: "网络错误"}",
+                    io,
+                ),
+            )
         }
 
         private fun movePart(overwrite: Boolean): Boolean = try {

@@ -36,10 +36,13 @@ import com.u707t.panelfm.core.apk.ConvertStage
 import com.u707t.panelfm.core.apk.SplitKind
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.vfs.FileMetadata
+import com.u707t.panelfm.core.vfs.writeFileAtomically
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -84,6 +87,8 @@ internal fun ApkConvertDialog(
     // 签名阶段是 apksig 的一次阻塞调用：这期间点「取消」也要等整包重写完才生效，
     // 所以直接把取消置灰并改文案，别让用户以为点了就停
     var signing by remember(item) { mutableStateOf(false) }
+    // 写盘阶段（写目标目录，可能是远端）：可取消，stageText 自带写盘百分比与字节数
+    var writing by remember(item) { mutableStateOf(false) }
     var errorText by remember(item) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(item) {
@@ -127,6 +132,7 @@ internal fun ApkConvertDialog(
         if (running) return
         running = true
         signing = false
+        writing = false
         errorText = null
         val merging = plan.needsMerge
         stageText = if (merging) "正在解压分包…" else "正在取出完整 APK…"
@@ -164,27 +170,52 @@ internal fun ApkConvertDialog(
                 // 写盘阶段（远端 VFS 可能几十秒到几分钟）还挂着 signing 的话，界面会说「正在签名」
                 // 而实际在拷文件，而且 onDismissRequest / 取消按钮都被禁掉 —— 写盘本身是可取消的
                 signing = false
-                stageText = "正在写入目标目录…"
+                writing = false
+                fraction = WRITE_PROGRESS_START
+                stageText = "正在准备写入目标目录…"
                 val parent = item.uri.parent ?: item.uri
                 val target = container.uniqueChild(parent, outputNameOf(item.name))
                 val vfs = container.locator.find(target) ?: error("目标目录不可写")
+                // 写前空间预检：目标 VFS 能报可用空间（主要是本地卷）时先算一遍，
+                // 不够就直接提示、一个字节都不写，避免写到一半 ENOSPC 留下残缺文件
+                val space = withContext(Dispatchers.IO) {
+                    runCatching { vfs.space(parent) }.getOrNull()
+                }
+                val shortfall = targetSpaceShortfall(result.outputBytes, space?.free)
+                if (shortfall != null) {
+                    // 只提示不关窗：用户清理空间后可以直接再点「开始转换」（tmp 已在 finally 删掉）
+                    errorText = shortfall
+                    return@launch
+                }
+                writing = true
+                stageText = writeStageText(0L, result.outputBytes)
                 withContext(Dispatchers.IO) {
-                    val writer = vfs.openWrite(target, result.outputBytes, 0L)
-                    try {
+                    // 原子写入：先在目标同目录写隐藏临时名，全部提交后再 rename 成正式名。
+                    // 取消 / 失败由 writeFileAtomically 负责 abort 并删除临时文件 ——
+                    // 目标目录里只会出现「完整产物」或「什么都没有」，不会有名字正常的残缺 APK
+                    vfs.writeFileAtomically(target, result.outputBytes) { writer ->
                         tmp.inputStream().use { input ->
                             val buffer = ByteArray(256 * 1024)
+                            var done = 0L
                             while (true) {
+                                // 每块（256 KB）检查一次取消：writer.write 写远端时可能长时间阻塞，
+                                // 但块与块之间必须能立刻响应「取消转换」
+                                currentCoroutineContext().ensureActive()
                                 val n = input.read(buffer)
                                 if (n < 0) break
                                 writer.write(buffer, 0, n)
+                                done += n
+                                // 状态写在 IO 线程上（与拖动合并进度回调同一模式）：
+                                // Compose 快照状态允许跨线程写，写盘阶段不再停在签名结束的进度
+                                stageText = writeStageText(done, result.outputBytes)
+                                fraction = writeOverallFraction(done, result.outputBytes)
                             }
                         }
-                        writer.commit()
-                    } catch (t: Throwable) {
-                        runCatching { writer.abort() }
-                        throw t
                     }
                 }
+                writing = false
+                fraction = 1f
+                stageText = writeStageText(result.outputBytes, result.outputBytes)
                 controller.showStatus(
                     buildString {
                         append("已生成 ").append(target.name)
@@ -202,6 +233,7 @@ internal fun ApkConvertDialog(
             } finally {
                 running = false
                 signing = false
+                writing = false
                 job = null
                 runCatching { if (tmp.exists()) tmp.delete() }
             }
@@ -288,7 +320,9 @@ internal fun ApkConvertDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text(
-                        "$stageText ${(fraction * 100).toInt()}%",
+                        // 写盘阶段 stageText 自带「写盘百分比 + 已写 / 总字节」，不再叠加总进度；
+                        // 其它阶段仍由这里补总百分比
+                        if (writing) stageText else "$stageText ${(fraction * 100).toInt()}%",
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(top = 6.dp),
                     )
@@ -398,14 +432,18 @@ private fun outputNameOf(sourceName: String): String {
 }
 
 /**
- * 三个阶段折算成一个总进度（解压 35% / 合并 50% / 签名 15%）。
- * 「直接取出」只有解压一步，占满 100%。
+ * 三个阶段折算成一个总进度（解压 35% / 合并 50% / 签名 10%），最后 5% 留给写盘。
+ *
+ * 最后 5% 是刻意留的：解压 / 合并 / 签名都在缓存 tmp 里跑，真正把产物写进目标目录
+ * （可能是远端）是耗时不可控的最后一步。SIGN 若直接顶到 100%，写盘阶段进度条就只能
+ * 停在 100% 不动（见 [WRITE_PROGRESS_START]），所以这里最多只到 95%。
+ * 「直接取出」只有解压一步，同样只走到 95%。
  */
 private fun overallOf(stage: ConvertStage, fraction: Float, merging: Boolean): Float {
-    if (!merging) return fraction.coerceIn(0f, 1f)
+    if (!merging) return fraction.coerceIn(0f, 1f) * WRITE_PROGRESS_START
     return when (stage) {
         ConvertStage.EXTRACT -> fraction * 0.35f
         ConvertStage.MERGE -> 0.35f + fraction * 0.5f
-        ConvertStage.SIGN -> 0.85f + fraction * 0.15f
-    }.coerceIn(0f, 1f)
+        ConvertStage.SIGN -> 0.85f + fraction * 0.10f
+    }.coerceIn(0f, WRITE_PROGRESS_START)
 }

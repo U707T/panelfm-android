@@ -66,6 +66,7 @@ import com.u707t.panelfm.core.ui.MtListRow
 import com.u707t.panelfm.core.ui.MtScreenTopBar
 import com.u707t.panelfm.core.ui.safeAreaPadding
 import com.u707t.panelfm.core.vfs.VfsUri
+import com.u707t.panelfm.core.vfs.writeFileAtomically
 import com.u707t.panelfm.ui.browser.PaneSide
 import com.u707t.panelfm.ui.browser.ThumbCache
 import com.u707t.panelfm.ui.browser.refresh
@@ -82,8 +83,27 @@ import kotlinx.coroutines.withContext
 // 副标题里），信息量不减、一屏能多看一倍。
 // ================================================================================================
 
-/** 提取完成后「提示」对话框要记的东西（定位需要目录 + 目标 URI） */
-private data class SavedApk(val side: PaneSide, val uri: VfsUri, val path: String)
+/**
+ * 提取完成后「提示」对话框要记的东西（定位需要窗格 + 目录 + 目标 URI + 连接号）。
+ *
+ * 自定义路径导出时目标可能不在当前窗格显示的目录里：定位必须按**实际目标目录**打开，
+ * 再高亮文件；`connectionId` / `label` 让远端目录定位到同一账号的会话。
+ */
+private data class SavedApk(
+    val side: PaneSide,
+    val dir: VfsUri,
+    val uri: VfsUri,
+    val connectionId: Long?,
+    val label: String?,
+    val path: String,
+)
+
+/** 打开导出位置对话框时的窗格快照（候选目录 / 自定义路径锚点都取自这一刻） */
+private data class ExportAsk(
+    val app: InstalledApp,
+    val options: List<ExportDestination>,
+    val anchor: VfsUri,
+)
 
 @Composable
 fun AppsScreen(
@@ -114,6 +134,8 @@ fun AppsScreen(
     var detail by remember { mutableStateOf<InstalledApp?>(null) }
     /** 提取完成后的「提示」对话框（MT：文件已保存到 … → 定位 / 关闭） */
     var saved by remember { mutableStateOf<SavedApk?>(null) }
+    /** 待选择导出位置的应用（null = 没有弹对话框） */
+    var exportAsk by remember { mutableStateOf<ExportAsk?>(null) }
 
     LaunchedEffect(Unit) {
         // ① 先出磁盘缓存（毫秒级）：600+ 个包现扫要 1–2 秒，不能让页面白着
@@ -133,14 +155,29 @@ fun AppsScreen(
         loaded = true
     }
 
-    fun export(app: InstalledApp) {
+    /**
+     * 点「导出 / 提取」：先弹目标选择，确认后才真正开始写。
+     *
+     * 旧实现直接写当前窗格，用户没法选位置；现在把「当前窗格 / 另一窗格 / 自定义路径」
+     * 交给对话框，导出流程只接收确认后的 [ExportDestination]。
+     */
+    fun askExport(app: InstalledApp) {
+        if (exporting != null || exportAsk != null) return
+        val state = container.browser.state.value
+        exportAsk = ExportAsk(
+            app = app,
+            options = exportDestinations(state.focusedPane, state.otherPane, state.focused),
+            anchor = state.focusedPane.uri,
+        )
+    }
+
+    fun export(app: InstalledApp, destination: ExportDestination) {
         if (exporting != null) return
         exporting = app.packageName
         status = "导出中：${app.label}…"
-        val side = container.browser.state.value.focused
         // 用容器作用域：旧实现用 rememberCoroutineScope，离开本页导出会被取消
         container.scope.launch {
-            val result = exportApk(context, container, side, app) { done, total ->
+            val result = exportApk(context, container, destination, app) { done, total ->
                 val pct = if (total > 0) (done * 100 / total) else -1
                 status = if (pct >= 0) "导出中：${app.label} $pct%"
                 else "导出中：${app.label} " + Fmt.transferred(done, total)
@@ -148,9 +185,7 @@ fun AppsScreen(
             status = result.message
             container.browser.showStatus(result.message)
             exporting = null
-            if (result.uri != null) {
-                saved = SavedApk(side, result.uri, result.uri.displayPath)
-            }
+            saved = result.saved
         }
     }
 
@@ -215,7 +250,7 @@ fun AppsScreen(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier
-                                        .clickable(enabled = exporting == null) { export(app) }
+                                        .clickable(enabled = exporting == null) { askExport(app) }
                                         .padding(horizontal = 10.dp, vertical = 8.dp),
                                 )
                             },
@@ -233,7 +268,22 @@ fun AppsScreen(
             onDismiss = { detail = null },
             onExtract = {
                 detail = null
-                export(app)
+                askExport(app)
+            },
+        )
+    }
+
+    exportAsk?.let { ask ->
+        ExportDestinationDialog(
+            container = container,
+            app = ask.app,
+            options = ask.options,
+            anchor = ask.anchor,
+            focusedSide = ask.options.first().side,
+            onDismiss = { exportAsk = null },
+            onConfirm = { destination ->
+                exportAsk = null
+                export(ask.app, destination)
             },
         )
     }
@@ -247,9 +297,9 @@ fun AppsScreen(
                 TextButton(onClick = {
                     saved = null
                     // 定位 = 回到文件列表并高亮刚导出的 APK（MT 的「定位」；只提示，不进多选）
-                    s.uri.parent?.let { parent ->
-                        container.browser.revealIn(s.side, parent, s.uri, connectionId = null, label = null)
-                    }
+                    // 目标目录取**实际导出目录**：自定义路径也要能定位过去；单列模式还要切到目标窗格
+                    container.browser.focus(s.side)
+                    container.browser.revealIn(s.side, s.dir, s.uri, s.connectionId, s.label)
                     onLocate()
                 }) { Text("定位") }
             },
@@ -374,19 +424,25 @@ private fun loadInstalledApps(context: android.content.Context): List<InstalledA
     )
 }
 
-/** 提取结果：成功时带目标 URI（「提示 → 定位」要用），失败只有文案 */
-private data class ExportResult(val message: String, val uri: VfsUri? = null)
+/** 提取结果：成功时带定位信息（「提示 → 定位」要用），失败只有文案 */
+private data class ExportResult(val message: String, val saved: SavedApk? = null)
 
 /**
- * 把已安装应用的 APK 提取到当前窗格。
+ * 把已安装应用的安装包提取到选中的目标目录。
  *
- * split 应用（base + 分包）打成 `.apks`，否则导出的 base.apk 装不上 —— 与 MT 同口径。
- * 打包先落缓存（`ZipOutputStream` 需要随机写，`VfsWriter` 只有顺序写），再顺序写进目标目录。
+ *  - 目标文件名先经 [AppContainer.uniqueChild] 取不冲突名字（不覆盖已有文件）；
+ *  - 内容走 [writeFileAtomically]：先写同目录隐藏临时名，成功后 rename —— 断网 / 取消 / 写满
+ *    都只会留下被清掉的临时文件，不会出现「名字正常、内容残缺」的 APK；
+ *  - 目标支持 `space()` 时写前预检剩余空间（[exportSpaceError]），不够就一个字节都不写；
+ *  - split 应用（base + 分包）先在 cache 打成 `.apks`（`ZipOutputStream` 需要随机写，
+ *    `VfsWriter` 只有顺序写），否则导出的 base.apk 装不上 —— 与 MT 同口径；
+ *  - 无论成功失败 finally 都删掉 cache 里的 `.apks`；
+ *  - 成功后返回实际目标目录 / URI / 连接号：自定义路径导出也能「定位」。
  */
 private suspend fun exportApk(
     context: android.content.Context,
     container: AppContainer,
-    side: PaneSide,
+    destination: ExportDestination,
     app: InstalledApp,
     onProgress: (done: Long, total: Long) -> Unit = { _, _ -> },
 ): ExportResult = withContext(Dispatchers.IO) {
@@ -422,12 +478,17 @@ private suspend fun exportApk(
         }
 
         try {
-            val pane = container.browser.state.value.pane(side)
-            val dest = container.uniqueChild(pane.uri, fileName)
-            val vfs = container.locator.find(pane.uri) ?: return@runCatching ExportResult("当前窗格不可写")
+            val destDir = destination.uri
+            val vfs = container.locator.find(destDir)
+                ?: return@runCatching ExportResult("目标目录不可写：${destDir.displayPath}")
             val total = source.length()
-            val writer = vfs.openWrite(dest, size = total, offset = 0L)
-            try {
+            // 本地 / 支持 space() 的目标：写前预检，避免写到一半才发现空间不够
+            val free = runCatching { vfs.space(destDir)?.free }.getOrNull()
+            if (free != null) {
+                exportSpaceError(total, free)?.let { return@runCatching ExportResult(it) }
+            }
+            val dest = container.uniqueChild(destDir, fileName)
+            vfs.writeFileAtomically(dest, total) { writer ->
                 source.inputStream().use { input ->
                     val buf = ByteArray(256 * 1024)
                     var done = 0L
@@ -445,19 +506,29 @@ private suspend fun exportApk(
                         }
                     }
                 }
-                writer.commit()
-            } catch (e: Exception) {
-                runCatching { writer.abort() }
-                throw e
             }
             onProgress(total, total)
-            container.browser.refresh(side)
+            container.browser.refresh(destination.side)
+            // 定位信息按**实际目标**取：自定义路径可能落在当前窗格显示的目录之外
+            val tab = container.browser.state.value.pane(destination.side).tab
+            val sameMount = destDir.sameMount(tab.uri)
+            val config = if (sameMount) null else container.connectionForUri(destDir)
             val note = if (isBundle) "（base + ${parts.size - 1} 个 split）" else ""
-            ExportResult("已提取 ${dest.name}$note", dest)
+            ExportResult(
+                "已提取到 ${dest.displayPath}$note",
+                SavedApk(
+                    side = destination.side,
+                    dir = destDir,
+                    uri = dest,
+                    connectionId = if (sameMount) tab.connectionId else config?.id,
+                    label = if (sameMount) tab.label else config?.name,
+                    path = dest.displayPath,
+                ),
+            )
         } finally {
             if (isBundle) runCatching { source.delete() }
         }
-    }.getOrElse { ExportResult("提取失败：${it.message}") }
+    }.getOrElse { ExportResult("提取失败：${it.message ?: it::class.java.simpleName}") }
 }
 
 /**
