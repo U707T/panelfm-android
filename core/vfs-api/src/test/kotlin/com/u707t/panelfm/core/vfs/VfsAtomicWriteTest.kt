@@ -47,6 +47,7 @@ class VfsAtomicWriteTest {
     private class FakeVfs(
         private val failWriteAfter: Int? = null,
         private val renameResult: Boolean = true,
+        private val copyResult: Boolean = false,
     ) : VirtualFileSystem {
         val files = linkedMapOf<String, ByteArray>()
         var deleted = mutableListOf<String>()
@@ -81,6 +82,13 @@ class VfsAtomicWriteTest {
         override suspend fun rename(from: VfsUri, to: VfsUri): Boolean {
             if (!renameResult) return false
             val data = files.remove(from.path) ?: return false
+            files[to.path] = data
+            return true
+        }
+
+        override suspend fun serverSideCopy(from: VfsUri, to: VfsUri): Boolean {
+            if (!copyResult) return false
+            val data = files[from.path] ?: return false
             files[to.path] = data
             return true
         }
@@ -143,5 +151,41 @@ class VfsAtomicWriteTest {
         }.exceptionOrNull()
         assertTrue("应抛冲突，实际 $error", error is VfsException.Conflict)
         assertArrayEquals("已有文件必须保持原样", byteArrayOf(9, 9), vfs.files["/dir/app.apk"])
+    }
+
+    @Test
+    fun `服务器不支持 MOVE 时用 COPY 兜底完成导出`() = runTest {
+        // 少数 WebDAV 服务器 / 网关只支持 COPY：不能因为 rename 失败就把能写的目录判死。
+        val vfs = FakeVfs(renameResult = false, copyResult = true)
+        vfs.writeFileAtomically(target(), size = 4) { w ->
+            w.write(byteArrayOf(7, 8, 9, 10), 0, 4)
+        }
+        assertArrayEquals(byteArrayOf(7, 8, 9, 10), vfs.files["/dir/app.apk"])
+        assertTrue("COPY 完成后临时文件必须删除：${vfs.files.keys}", vfs.files.keys.none { it.endsWith(".part") })
+    }
+
+    @Test
+    fun `COPY 兜底前必须确认目标不存在`() = runTest {
+        val vfs = FakeVfs(renameResult = false, copyResult = true)
+        vfs.files["/dir/app.apk"] = byteArrayOf(1, 1)
+        val error = runCatching {
+            vfs.writeFileAtomically(target(), size = 2) { w ->
+                w.write(byteArrayOf(2, 2), 0, 2)
+            }
+        }.exceptionOrNull()
+        assertTrue("目标已存在时必须报冲突，实际 $error", error is VfsException.Conflict)
+        assertArrayEquals("绝不能覆盖已有文件", byteArrayOf(1, 1), vfs.files["/dir/app.apk"])
+    }
+
+    @Test
+    fun `MOVE 与 COPY 都不支持时明确报错并清理`() = runTest {
+        val vfs = FakeVfs(renameResult = false, copyResult = false)
+        val error = runCatching {
+            vfs.writeFileAtomically(target(), size = 2) { w ->
+                w.write(byteArrayOf(3, 3), 0, 2)
+            }
+        }.exceptionOrNull()
+        assertTrue("应抛写入失败，实际 $error", error is VfsException.Io)
+        assertTrue("临时文件必须清理：${vfs.files.keys}", vfs.files.isEmpty())
     }
 }

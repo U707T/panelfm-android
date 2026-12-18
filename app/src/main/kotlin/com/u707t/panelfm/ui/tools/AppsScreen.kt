@@ -508,9 +508,14 @@ private suspend fun exportApk(
                 }
             }
             onProgress(total, total)
-            container.browser.refresh(destination.side)
+            // 只有导出到该窗格**当前目录**时才刷新：自定义路径落在别的目录时刷新当前目录
+            // 既看不到产物，还会多发一次远端 list 请求（大目录 / 慢网络下很明显）。
+            val pane = container.browser.state.value.pane(destination.side)
+            if (pane.uri.sameMount(destDir) && pane.uri.path.trimEnd('/') == destDir.path.trimEnd('/')) {
+                container.browser.refresh(destination.side)
+            }
             // 定位信息按**实际目标**取：自定义路径可能落在当前窗格显示的目录之外
-            val tab = container.browser.state.value.pane(destination.side).tab
+            val tab = pane.tab
             val sameMount = destDir.sameMount(tab.uri)
             val config = if (sameMount) null else container.connectionForUri(destDir)
             val note = if (isBundle) "（base + ${parts.size - 1} 个 split）" else ""

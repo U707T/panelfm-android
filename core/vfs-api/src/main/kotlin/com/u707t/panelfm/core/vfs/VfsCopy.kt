@@ -62,6 +62,8 @@ suspend fun VfsReader.copyTo(
  *  - 临时名带随机后缀，避免两个并发导出互相覆盖；名字以 `.` 开头，列目录时默认隐藏；
  *  - [write] 只负责写内容；提交、大小校验、改名、失败清理都在这里做；
  *  - 已知期望大小时校验实际写入字节数，避免「commit 成功但内容不完整」的静默损坏；
+ *  - rename 不支持时（少数 WebDAV 服务器 / 网关）退回 COPY + 删临时件；COPY 前先确认
+ *    目标不存在，绝不覆盖已有文件；
  *  - 任一步失败都会 abort / 删除临时文件，并把原始异常抛给调用方；
  *  - 目标已存在时 rename 可能返回 false 或抛 Conflict —— 调用方应先用
  *    `AppContainer.uniqueChild` 之类的方式取不冲突的名字，失败时提示重试。
@@ -92,12 +94,36 @@ suspend fun VirtualFileSystem.writeFileAtomically(
                 "写入字节数不符（应为 $size，实际 ${writer.writtenBytes}）：${target.name}",
             )
         }
-        val renamed = try {
+        val moved = try {
             rename(temp, target)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
-            throw e.asWriteFailure(target)
+            false
         }
-        if (!renamed) throw VfsException.Conflict(target)
+        if (!moved) {
+            // 少数 WebDAV 服务器 / 反向代理不实现 MOVE（或拒绝 Overwrite: F），但支持 COPY。
+            // 退回「确认目标不存在 → COPY → 删临时件」，避免把本来能导出的目录直接判死。
+            // 目标已存在时宁可报冲突，也绝不用 COPY 覆盖用户文件。
+            val targetExists = try {
+                stat(target)
+                true
+            } catch (e: VfsException.NotFound) {
+                false
+            }
+            if (targetExists) throw VfsException.Conflict(target)
+            val copied = try {
+                serverSideCopy(temp, target)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+            if (!copied) {
+                throw VfsException.Io("无法把临时文件改名为「${target.name}」（服务器不支持 MOVE/COPY）")
+            }
+            runCatching { delete(listOf(temp)) }
+        }
         return target
     } catch (e: Throwable) {
         withContext(NonCancellable) {
