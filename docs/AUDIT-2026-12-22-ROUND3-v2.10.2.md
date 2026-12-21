@@ -91,3 +91,15 @@
 - 由「上次中断」记录重跑时，已存在的目标默认跳过（不弹冲突框）；显式覆盖过的记录仍按原策略。
 - SYSTEM 模式下打开文件会真的拉起系统选择器，并提供「用内置查看器打开」。
 - `.aab` 与 apktool 重打包 zip 在应用内的包内改名/删除/加文件会被拒绝。
+
+## 发布过程中 CI 抓到并修掉的三处
+
+这一轮本地检查（PSI + 六个纯 JVM runner + actionlint）全绿，CI 仍然抓出三条 —— 两条是「本机工具看不见的层」，一条正是本轮新加的 `lint-core` 首次运行就兑现了价值：
+
+| 现象 | 真因 | 处置 |
+|---|---|---|
+| `:app:compileDebugKotlin` 失败：`Unresolved reference 'item'`（PreviewScreen:188） | 把 `effective` 从 `val` 改回可变时，`remember(item.uri)` 引用了当时还没声明的 `item`（形参只有 `uri`/`request`）。PSI 只做语法解析，查不出作用域。 | 改成 `remember(uri)`，并新增 `check-preview-scope.ps1`：对 preview 下每个 `remember(...)`/`LaunchedEffect(...)` 键的首个标识符检查「是否在更早处声明」，当前 33 个文件 0 嫌疑，自测能复现该 bug |
+| `:core:vfs-s3:testDebugUnitTest` 8/8 失败（NPE at `S3Client.kt` 的 parserFactory） | Android 单测里 `android.util.Xml.newPullParser()` 是桩、返回 null；仓库既有 S3 测试都在 `@Before` 把 `S3Client.parserFactory` 换成 kxml2，新写的两个测试类漏了这一步。**本机 runner 给的是 kxml2 实现，所以一直是绿的**。 | 两个测试类补 `@Before/@After`；并加 `-CiStub` 模式（把 `android.util.Xml` 换成「返回 null」的 CI 形态桩）做 A/B：有 setup 13 绿、去掉 setup 8 红，与 CI 报错一一对应 |
+| `lint-core` 首次运行报 `NewApi`：`OutputStream.nullOutputStream()` 需要 API 33（ArchiveVfs:1410） | `minSdk = 26`，该 API 在 API 26–32 上会 `NoSuchMethodError`；JDK 21 提供这个方法，所以 138 条纯 JVM 用例全绿也发现不了。 | 换成 companion 里的空 sink，注释写明原因；顺带确认全仓已无 `nullOutputStream` 调用 |
+
+结论写进纪律：**PSI 语法通过 ≠ 能编译；纯 JVM 用例全绿 ≠ Android minSdk 可用。** 前者要靠真实 `compileDebugKotlin`，后者要靠 `lint` 的 `NewApi` —— 这正是本轮把 `lint-core` 作为基线 job 加进来的理由（它第一次运行就抓到了真机崩溃级 bug）。
