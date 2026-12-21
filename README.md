@@ -10,7 +10,7 @@ MT 管理器风格的**双窗格文件管理器**，Kotlin + Jetpack Compose 原
 
 ```
 包名      com.u707t.panelfm
-版本      2.10.1 (167)
+版本      2.10.2 (168)
 minSdk    26（Android 8.0）
 targetSdk 37
 产物      PanelFM-release-{arm64-v8a, armeabi-v7a, x86_64}.apk
@@ -71,6 +71,7 @@ CI 依次执行单测、preview 测试、lint、三 ABI release 构建、**16 KB
 发布是幂等的：tag 已存在且就指在本次提交上 → 补传 / 覆盖附件并刷新备注；tag 指向别的提交（改了代码没 bump 版本）
 → 只给 `::warning::`，不覆盖已发布版本。真要创建 Release 时，`versionCode` 必须大于上一个 tag 的 `versionCode`
 （只在「本次要新建 Release」这条路径上校验；Release 已存在、走补传时跳过）。
+`core/**` 的 14 个模块另有 `lint-core` job，目前只「收集基线」（`continue-on-error`，不进 `release` 门禁）。
 
 ## 工程结构
 
@@ -88,6 +89,7 @@ core/           公共层：common · model · data · transfer · apk · ui
 - [WebDAV 超时 / 断线重连](docs/WEBDAV-RECONNECT.md)
 - [v2.10.0 全量审计与修复](docs/AUDIT-2026-12-22-FULL-v2.10.0.md)
 - [v2.10.1 第二轮审计与修复](docs/AUDIT-2026-12-22-ROUND2-v2.10.1.md)
+- [v2.10.2 第三轮审计与修复](docs/AUDIT-2026-12-22-ROUND3-v2.10.2.md)
 - [审计归档与索引](docs/archive/README.md) · [变更记录](CHANGELOG.md)
 
 ## 第三方与声明
