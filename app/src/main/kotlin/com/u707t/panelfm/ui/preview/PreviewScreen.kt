@@ -15,6 +15,8 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -41,6 +44,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntSize
@@ -55,8 +59,6 @@ import com.u707t.panelfm.core.common.imageDoubleTapTransform
 import com.u707t.panelfm.core.common.imageIsPannable
 import com.u707t.panelfm.core.common.imageTransform
 import com.u707t.panelfm.core.common.imageViewportMetrics
-import com.u707t.panelfm.core.common.RenderFormats
-import com.u707t.panelfm.core.common.SqliteFormats
 import com.u707t.panelfm.core.model.ConflictPolicy
 import com.u707t.panelfm.core.model.TransferOp
 import com.u707t.panelfm.core.ui.ErrorState
@@ -171,7 +173,19 @@ private fun PreviewRequestContent(
     var loadError by remember { mutableStateOf<String?>(null) }
     /** 点「重试」自增 → 重新跑一次首屏装载（stat） */
     var retryToken by remember { mutableStateOf(0) }
-    var effective by remember { mutableStateOf(request.mode) }
+    /**
+     * 这次打开用的模式。
+     *
+     * **唯一写入点是 SYSTEM 页的「用内置查看器打开」**（见 [SystemHandoff]）：就地换一次模式，
+     * 不经过路由 / 栈管理。其余情况一律取路由给的值 —— 页内不再有模式菜单（那些项永不可达，
+     * 已删除）。
+     *
+     * 为什么 SYSTEM 需要这个逃生口：`handlerId="system"` 可以来自「打开方式 → 长按某项设为默认」
+     * 或「上次打开的预览」恢复，那时 `effective` 就是 SYSTEM 本身；如果把 AUTO 传回去，
+     * AUTO 又会解析回 SYSTEM，用户永远出不去（死循环）。所以逃生口给的是
+     * [builtInOptionsFor] 具体化的内置模式。
+     */
+    var effective by remember(item.uri) { mutableStateOf(request.mode) }
     var modeMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(uri, retryToken) {
@@ -201,24 +215,10 @@ private fun PreviewRequestContent(
     val resolved: PreviewMode? = if (item != null && !item.isDirectory) {
         var r = effective
         if (r == PreviewMode.AUTO) {
-            val kind = MimeTypes.kindOf(item.extension)
-            r = when {
-                // 未识别但确实是数据库 → SQLite 浏览（别把二进制当文本预览显示一屏乱码）
-                kind == MimeTypes.Kind.OTHER && SqliteFormats.isSqlite(item.extension) -> PreviewMode.SQLITE
-                kind == MimeTypes.Kind.IMAGE -> PreviewMode.IMAGE
-                kind == MimeTypes.Kind.AUDIO || kind == MimeTypes.Kind.VIDEO -> PreviewMode.MEDIA
-                kind == MimeTypes.Kind.FONT -> PreviewMode.FONT
-                // MT 的 PDF 走内置查看器；PanelFM 用系统 PdfRenderer（只读，非逆向）
-                kind == MimeTypes.Kind.PDF -> PreviewMode.PDF
-                // APK：只读信息（PackageManager 解析），不做 dex/arsc 编辑
-                kind == MimeTypes.Kind.APK -> PreviewMode.APK_INFO
-                // 文本 / 代码 / 未识别 → 编辑器（v2.0.17：文本只有一个页面，查看与编辑合一）
-                kind == MimeTypes.Kind.TEXT || kind == MimeTypes.Kind.CODE -> PreviewMode.EDITOR
-                // Office 文档（docx/xlsx/pptx；旧 .doc/.ppt 进页面后给说明）：只读文档预览
-                kind == MimeTypes.Kind.DOCUMENT -> PreviewMode.OFFICE
-                // 未识别格式：同样交给编辑器（打开趟数由 EditorScreen 的打开档位把关）
-                else -> PreviewMode.EDITOR
-            }
+            // kind → 内置查看器：与 SYSTEM 页的逃生口共用同一张表（PreviewModeSelect.kt）。
+            // 这张表以前内联在这里、菜单里又抄一份「能不能切」的判断，两份漂移就成了
+            // 「注释说能切、实际切不了」。
+            r = builtInViewerFor(item.extension).toPreviewMode()
         }
         r
     } else null
@@ -288,63 +288,9 @@ private fun PreviewRequestContent(
                     onClick = { modeMenu = true },
                 )
                 ClaudeDropdownMenu(expanded = modeMenu, onDismissRequest = { modeMenu = false }) {
-                    // 菜单按类型给项：文本/代码/未识别 → 只有「编辑文本」（v2.0.17：不再有文本查看器页面）；
-                    // 字体/PDF/APK → 各自入口；本地文件才有「外部应用」。
-                    // 媒体/图片/压缩包在当前查看器里即可，不再堆无关入口。
-                    val kind = item?.extension?.let { MimeTypes.kindOf(it) }
-                    val textLike = kind == null ||
-                        kind == MimeTypes.Kind.TEXT || kind == MimeTypes.Kind.CODE || kind == MimeTypes.Kind.OTHER
-                    if (textLike) {
-                        ClaudeMenuItem(
-                            label = "编辑文本",
-                            icon = MtIcon.EDIT,
-                            checked = resolved == PreviewMode.EDITOR,
-                        ) { effective = PreviewMode.EDITOR; modeMenu = false }
-                    }
-                    if (kind == MimeTypes.Kind.DOCUMENT) {
-                        ClaudeMenuItem(
-                            label = "文档预览",
-                            icon = MtIcon.DESC,
-                            checked = resolved == PreviewMode.OFFICE,
-                        ) { effective = PreviewMode.OFFICE; modeMenu = false }
-                    }
-                    // Markdown / CSV：渲染预览（marked / SheetJS；默认进编辑器，可在这里或「打开方式」里切）
-                    if (item != null && RenderFormats.isRenderable(item.extension)) {
-                        ClaudeMenuItem(
-                            label = "渲染预览",
-                            icon = MtIcon.WEB,
-                            checked = resolved == PreviewMode.RENDER,
-                        ) { effective = PreviewMode.RENDER; modeMenu = false }
-                    }
-                    // SQLite 数据库：只读浏览
-                    if (item != null && SqliteFormats.isSqlite(item.extension)) {
-                        ClaudeMenuItem(
-                            label = "SQLite 浏览",
-                            icon = MtIcon.FILE,
-                            checked = resolved == PreviewMode.SQLITE,
-                        ) { effective = PreviewMode.SQLITE; modeMenu = false }
-                    }
-                    if (kind == MimeTypes.Kind.FONT) {
-                        ClaudeMenuItem(
-                            label = "字体",
-                            icon = MtIcon.FONT,
-                            checked = resolved == PreviewMode.FONT,
-                        ) { effective = PreviewMode.FONT; modeMenu = false }
-                    }
-                    if (kind == MimeTypes.Kind.PDF) {
-                        ClaudeMenuItem(
-                            label = "PDF",
-                            icon = MtIcon.DESC,
-                            checked = resolved == PreviewMode.PDF,
-                        ) { effective = PreviewMode.PDF; modeMenu = false }
-                    }
-                    if (kind == MimeTypes.Kind.APK) {
-                        ClaudeMenuItem(
-                            label = "APK 信息",
-                            icon = MtIcon.ANDROID,
-                            checked = resolved == PreviewMode.APK_INFO,
-                        ) { effective = PreviewMode.APK_INFO; modeMenu = false }
-                    }
+                    // 这里只放**动作**，不放模式切换：能走到本页的类型（图片 / 压缩包 / 系统打开）
+                    // 都没有第二个内置查看器；有第二个的（文本↔渲染、SQLite↔文本…）在各自的
+                    // 整屏查看器里就 `return` 了，这个菜单根本不会被组合（见 [effective] 的说明）。
                     if (item != null && uri.scheme == "local" &&
                         uri.authority == LocalVolumes.AUTHORITY_INCOMING
                     ) {
@@ -413,12 +359,77 @@ private fun PreviewRequestContent(
             item.isDirectory -> Text("这是一个文件夹：${uri.displayPath}", Modifier.padding(16.dp))
             else -> when (resolved) {
                 PreviewMode.IMAGE -> ImagePreview(container, item) { pagedItem = it }
-                PreviewMode.ARCHIVE -> Text("压缩包：请返回列表后点击它进入内部浏览", Modifier.padding(16.dp))
-                PreviewMode.SYSTEM -> Text("已交给系统应用打开（若未弹出，请检查是否有可用应用）", Modifier.padding(16.dp))
-                PreviewMode.OFFICE -> Text("文档预览（只读）", Modifier.padding(16.dp))
-                // v2.0.17 起文本 / 未识别都走编辑器（上面已 return），这里只剩「没有内置查看器」的兜底
+                // SYSTEM 是唯一**不早返回**的「非查看器」模式：`handlerId="system"` 可以来自
+                // 「打开方式 → 设为默认」或「上次打开的预览」恢复，那时本页就是这类文件唯一的
+                // 页内出口 —— 所以它必须自带「用内置查看器打开」（旧实现只写一句「已交给系统应用打开」，
+                // 选择器根本没弹，用户只能回列表清默认）。
+                PreviewMode.SYSTEM -> SystemHandoff(
+                    container = container,
+                    context = context,
+                    item = item,
+                    onUseBuiltIn = { effective = it },
+                )
+                // 其余模式都走上面对应的整屏查看器并 return；ARCHIVE 甚至从不进本页
+                // （openItem / openWith 直接交给「在压缩包里浏览」）。这里只留兜底。
                 else -> ErrorState("没有可用的内置查看器，可用「打开方式」换一个")
             }
+        }
+    }
+}
+
+/**
+ * SYSTEM 模式的落地页：**真的**把文件交给系统，并留一条页内出口。
+ *
+ * 两个问题一起修：
+ *  1. 旧实现只在页面上写「已交给系统应用打开」，`ACTION_VIEW` + 选择器压根没发出去 ——
+ *     用户以为已经交出去了，实际什么都没发生；
+ *  2. 页内没有任何切换到内置查看器的入口，这类文件被设为默认后只能在应用外打开。
+ *
+ * 「用内置查看器打开」给的是 [builtInOptionsFor] 具体化的模式（文本 / 渲染 / SQLite …），
+ * **不是 AUTO**：AUTO 会再次解析成 SYSTEM，形成死循环。
+ */
+@Composable
+private fun SystemHandoff(
+    container: AppContainer,
+    context: android.content.Context,
+    item: FileMetadata,
+    onUseBuiltIn: (PreviewMode) -> Unit,
+) {
+    var attempt by remember(item.uri) { mutableStateOf(0) }
+    var message by remember(item.uri) { mutableStateOf<String?>(null) }
+    LaunchedEffect(item.uri, attempt) {
+        message = null
+        // 失败原因（网络文件 / 没有可用应用 / 无法生成打开链接）直接显示，不让用户猜
+        com.u707t.panelfm.ui.browser.openWithSystem(container, context, item) { message = it }
+    }
+    Column(
+        Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text("已交给系统应用打开", style = MaterialTheme.typography.titleSmall)
+        Text(
+            message ?: "若没有弹出选择框，可以改用内置查看器。",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (message != null) {
+                MaterialTheme.colorScheme.error
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+        Row(
+            Modifier.padding(top = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            builtInOptionsFor(item.extension).forEach { viewer ->
+                val mode = viewer.toPreviewMode()
+                TextButton(onClick = { onUseBuiltIn(mode) }) { Text(mode.label) }
+            }
+            TextButton(onClick = { attempt++ }) { Text("再试一次") }
         }
     }
 }

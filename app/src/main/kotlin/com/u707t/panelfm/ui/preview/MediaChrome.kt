@@ -318,11 +318,14 @@ internal fun MediaBottomBar(
         Row(verticalAlignment = Alignment.CenterVertically) {
             // 时间列走 elapsedLabel：补零宽度只看总时长 → 播到 9:59 → 10:00 不会多出一位，
             // 进度条两端不会被文字挤动（旧实现直接把 clock() 塞进 Text）。
+            // 再加等宽数字（tnum）：字符数一致但比例字体的「1」比「8」窄，光靠补零挡不住
+            // 数字本身宽度变化带来的轻微抖动（OEM 字体尤其明显）。
+            val timeStyle = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum")
             val shownMs = seekPreview ?: positionMs
             Text(
                 elapsedLabel(shownMs, durationMs),
                 color = Color.White,
-                style = MaterialTheme.typography.labelLarge,
+                style = timeStyle,
                 maxLines = 1,
             )
             // 进度条照 IRIS：4dp 圆角轨道 + 三层（未播 / **已缓冲** / 已播）+ 6dp 圆拇指。
@@ -343,7 +346,7 @@ internal fun MediaBottomBar(
             Text(
                 elapsedLabel(durationMs, durationMs),
                 color = Color.White,
-                style = MaterialTheme.typography.labelLarge,
+                style = timeStyle,
                 maxLines = 1,
             )
         }

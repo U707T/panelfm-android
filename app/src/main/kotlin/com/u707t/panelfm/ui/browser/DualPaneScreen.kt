@@ -109,6 +109,34 @@ fun DualPaneScreen(
     val scope = rememberCoroutineScope()
 
     val ds = remember { BrowserDialogsState() }
+    // ---------------- 搜索的「返回后还能找回」提示（审计 🟡）
+    //
+    // 搜索作业与结果现在都在应用级控制器里（BrowserSearchStore），打开预览 / 编辑器 / 主页
+    // **不会**再取消它。这条效果负责把「回来时该看到什么」说清楚，两件事二选一：
+    //  - 还在搜 → 「搜索继续中（已找到 N 条）」，并且不自动弹窗（用户是被打断离开的）；
+    //  - 已经搜完 → 「搜索完成：N 条（可从 ⋮ →「搜索结果」查看）」，⋮ 菜单里那一行也能重开。
+    // 条数读 controller.search.visible：与结果对话框、⋮ 菜单同源。
+    // 只以 searchRunning 为 key：中间结果到达（size 变化）不该反复弹提示。
+    val searchRunning by controller.search.searching.collectAsState()
+    var searchWasRunning by remember { mutableStateOf(false) }
+    LaunchedEffect(searchRunning) {
+        val items = controller.search.visible.value ?: return@LaunchedEffect
+        // 对话框开着就不打扰（用户已经看得到结果）
+        if (ds.searchResultsOpen) {
+            searchWasRunning = searchRunning
+            return@LaunchedEffect
+        }
+        if (searchRunning) {
+            // 返回时只提示，不自动弹回结果对话框（用户刚才是主动离开的）。
+            // 自动弹窗逻辑已随 onPartial 一起删除，这里不需要额外标记。
+            controller.showStatus(searchRunningNotice(items.size))
+        } else if (searchWasRunning) {
+            // 只有「刚在这里看着它结束」才补一句：否则每次从预览返回都弹一次，纯噪音
+            // （已完成的结果靠 ⋮ →「搜索结果」重新打开，那是要求里的正路）。
+            controller.showStatus(searchFinishedNotice(items.size))
+        }
+        searchWasRunning = searchRunning
+    }
     // 不支持的类型单击 → 控制器请求弹出该项二级菜单（而不是直接进文本查看/编辑器）
     val openMenu by controller.openMenuRequest.collectAsState()
     LaunchedEffect(openMenu) {

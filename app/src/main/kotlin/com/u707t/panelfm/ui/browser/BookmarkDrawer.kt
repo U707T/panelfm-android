@@ -2,7 +2,7 @@ package com.u707t.panelfm.ui.browser
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.Orientation
@@ -20,9 +20,12 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -69,8 +72,34 @@ fun MtBookmarkDrawer(
     val half = BookmarkDrawerAnchor.HALF.fraction
     val full = BookmarkDrawerAnchor.FULL.fraction
     val height = remember { Animatable(0f) }
+    /**
+     * 拖动中的位移（<0 = 没在拖）。
+     *
+     * 审计 🔵：旧实现每个 delta 都起一个 `scope.launch { height.snapTo(...) }`，后启动的会把前一个
+     * 取消掉 —— 快速拖动时位移被丢掉，面板跟不上手。现在 delta 直接同步累加到普通状态里，
+     * 只在松手时把 Animatable 对齐到手的位置再吸附（动画仍走 [Animatable]）。
+     */
+    var dragFraction by remember { mutableFloatStateOf(-1f) }
+    /** 面板当前该显示的比例：拖动中取累积值，否则取动画值。 */
+    fun shownFraction(): Float = if (dragFraction >= 0f) dragFraction else height.value
+    /** 把手上的位置写回 [Animatable]（同步一次性），再动画到目标；松手吸附 / 收起都复用它。 */
+    fun settleTo(target: Float, spec: AnimationSpec<Float> = tween(220), then: () -> Unit = {}) {
+        val from = shownFraction()
+        scope.launch {
+            // 先把 Animatable 对齐到手的位置，**再**清拖动状态：反过来会在松手那一帧
+            // 短暂回到拖动前的 height.value（1 帧回退，审计 R6）。
+            height.snapTo(from)
+            dragFraction = -1f
+            height.animateTo(target, spec)
+            then()
+        }
+    }
+    /** 收起到 0 再通知宿主移除浮层；拖动中被打断时先对齐到手的位置（见 [settleTo]），避免跳一下。 */
+    fun closeNow() {
+        settleTo(0f, tween(200)) { onClose() }
+    }
     // 抽屉是浮层：返回键先收抽屉（组合顺序在 DualPaneScreen 之后 → 它的 BackHandler 先拿到事件）
-    BackHandler { scope.launch { close(height, onClose) } }
+    BackHandler { closeNow() }
     LaunchedEffect(Unit) {
         height.animateTo(half, tween(220))
     }
@@ -87,10 +116,10 @@ fun MtBookmarkDrawer(
             Modifier
                 .fillMaxSize()
                 .background(
-                    Color.Black.copy(alpha = ScrimMaxAlpha * (height.value / half).coerceIn(0f, 1f))
+                    Color.Black.copy(alpha = ScrimMaxAlpha * (shownFraction() / half).coerceIn(0f, 1f))
                 )
                 // 无涟漪点击区（整屏压暗层）：点击 / 无障碍「点击」都走同一个收起动画
-                .clickableNoRipple { scope.launch { close(height, onClose) } }
+                .clickableNoRipple { closeNow() }
                 .semantics { contentDescription = "收起书签" },
         )
 
@@ -99,7 +128,7 @@ fun MtBookmarkDrawer(
             Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .height(maxHeight * height.value)
+                .height(maxHeight * shownFraction())
                 .background(MaterialTheme.colorScheme.surface),
         ) {
             DividerPx()
@@ -108,26 +137,25 @@ fun MtBookmarkDrawer(
                 controller = controller,
                 tab = tab,
                 onTabChange = onTabChange,
-                onOpened = { scope.launch { close(height, onClose) } },
+                onOpened = { closeNow() },
                 pathOf = pathOf,
                 modifier = Modifier.weight(1f),
                 // 拖标题行 = 拉高 / 压低抽屉；松手吸附到最近的一档
                 headerModifier = Modifier.draggable(
                     state = rememberDraggableState { delta ->
-                        scope.launch {
-                            height.snapTo((height.value - delta / totalPxNow.value).coerceIn(0f, full))
-                        }
+                        // 同步累加（每帧都在主线程回调）：不排队、不互相取消，跟手
+                        dragFraction = (shownFraction() - delta / totalPxNow.value).coerceIn(0f, full)
                     },
                     orientation = Orientation.Vertical,
                     onDragStopped = { velocity ->
+                        val settled = shownFraction()
                         val target = when {
                             // 快速上滑 = 直接全屏；快速下滑 = 直接收起（MT 的甩动手感）
                             velocity < -900f -> BookmarkDrawerAnchor.FULL
                             velocity > 900f -> BookmarkDrawerAnchor.CLOSE
-                            else -> bookmarkDrawerAnchor(height.value)
+                            else -> bookmarkDrawerAnchor(settled)
                         }
-                        scope.launch {
-                            height.animateTo(target.fraction, tween(220))
+                        settleTo(target.fraction) {
                             if (target == BookmarkDrawerAnchor.CLOSE) onClose()
                         }
                     },
@@ -145,7 +173,7 @@ fun MtBookmarkDrawer(
                     Modifier
                         .fillMaxWidth()
                         .height(FooterHeight)
-                        .clickableNoRipple { scope.launch { close(height, onClose) } }
+                        .clickableNoRipple { closeNow() }
                         .semantics {
                             role = Role.Button
                             contentDescription = "收起书签"
@@ -161,10 +189,4 @@ fun MtBookmarkDrawer(
             }
         }
     }
-}
-
-/** 收起动画（0.2s 落到 0 再通知宿主移除浮层，避免「啪」地消失） */
-private suspend fun close(height: Animatable<Float, AnimationVector1D>, onClose: () -> Unit) {
-    height.animateTo(0f, tween(200))
-    onClose()
 }

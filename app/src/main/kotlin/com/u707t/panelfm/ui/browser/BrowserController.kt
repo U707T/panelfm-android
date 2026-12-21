@@ -91,6 +91,16 @@ class BrowserController(internal val container: AppContainer) {
     @Volatile
     internal var autoOpenedTaskIds = emptySet<String>()
 
+    /**
+     * 搜索状态与作业（应用级；审计 🟡「搜索作业随页面销毁而中断」）。
+     *
+     * 以前在 `BrowserDialogsState` + `rememberCoroutineScope()`：打开预览 / 编辑器 / 主页会把
+     * DualPaneScreen 移出组合 → 搜索被取消、结果丢失，「搜索继续中，可从 ⋮ → 搜索结果 重新打开」
+     * 变成空承诺。放在控制器（应用级单例）后，作业跑在 [com.u707t.panelfm.AppContainer.scope]，
+     * 离开页面既不取消搜索，也不丢结果。
+     */
+    internal val search = BrowserSearchStore(container.scope)
+
     /** Null until the initial paths have actually been read and restoration has settled. */
     @Volatile
     private var startupFallbacks: Pair<String?, String?>? = null

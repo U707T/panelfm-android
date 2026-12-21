@@ -16,6 +16,7 @@ import org.apache.sshd.common.util.net.SshdSocketAddress
 import org.apache.sshd.core.CoreModuleProperties
 import org.apache.sshd.sftp.client.SftpClient
 import org.apache.sshd.sftp.client.SftpClientFactory
+import org.apache.sshd.sftp.common.SftpException
 import java.net.SocketAddress
 import java.security.PublicKey
 import java.time.Duration
@@ -228,17 +229,8 @@ internal class SftpSession(
         return withContext(Dispatchers.IO) { SftpClientFactory.instance().createSftpClient(s) }
     }
 
-    private fun mapError(e: Exception, prefix: String): VfsException = when (e) {
-        is VfsException -> e
-        // sshd 2.x 没有独立的认证异常类：认证阶段在调用点直接归类为 Auth（见 connectBlocking）；
-        // 其余 SshException（连接中断 / 通道故障等）按网络错误处理，
-        // 旧实现一律映射成「认证失败」会把用户引向错误方向。
-        is SshException -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "$prefix：${e.message}", e)
-        is java.net.UnknownHostException -> VfsException.Network(VfsException.Network.Kind.DNS, "$prefix：域名解析失败")
-        is java.net.ConnectException -> VfsException.Network(VfsException.Network.Kind.REFUSED, "$prefix：连接被拒绝")
-        is java.net.SocketTimeoutException -> VfsException.Network(VfsException.Network.Kind.TIMEOUT, "$prefix：连接超时")
-        else -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "$prefix：${e.message}", e)
-    }
+    /** 会话层错误 → 统一异常（连接阶段没有目标路径，状态码口径见 [sftpSessionFailure]）。 */
+    private fun mapError(e: Exception, prefix: String): VfsException = sftpSessionFailure(e, prefix)
 
     override fun close() {
         runCatching { metaClient?.close() }
@@ -290,3 +282,36 @@ private const val MAX_DATA_IDLE_MS = 120_000L
 
 /** keepalive 间隔：保证空闲会话不被读超时误杀，同时让死链在几次无应答后断开。 */
 private const val HEARTBEAT_MS = 15_000L
+
+/**
+ * 会话层错误归类（`SftpSession.mapError` 的实现，抽成顶层便于单测）。
+ *
+ * **状态码语义只有一份定义**：`sftpFailureKind`（`SftpVfs.kt`，与 `mapSftp`、`sftpReadFailure` 共用）。
+ * 但会话层（连接 / 通道阶段）**没有目标路径**，`NotFound` / `Conflict` 需要真实 uri 才有意义，
+ * 所以这里只认与路径无关的两类：配额 / 权限 —— 其余状态码按连接错误处理，
+ * 不伪造 uri（那是上一轮审计明确禁止的）。
+ *
+ * sshd 2.x 没有独立的认证异常类：认证阶段在调用点直接归 Auth（见 `connectBlocking`）；
+ * 其余 `SshException`（连接中断 / 通道故障）按网络错误处理 —— 旧实现一律归「认证失败」
+ * 会把用户引向错误方向。
+ */
+internal fun sftpSessionFailure(e: Exception, prefix: String): VfsException {
+    if (e is VfsException) return e
+    if (e is SftpException) {
+        when (sftpFailureKind(e.status)) {
+            SftpFailureKind.Quota -> return VfsException.Quota("$prefix：服务器空间不足")
+            SftpFailureKind.Permission -> return VfsException.Permission("$prefix：没有权限")
+            SftpFailureKind.NotFound,
+            SftpFailureKind.Conflict,
+            null,
+            -> Unit // 没有路径可用：按连接 / 通道错误处理（会话层不会出现「某个文件不存在」）
+        }
+    }
+    return when (e) {
+        is SshException -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "$prefix：${e.message}", e)
+        is java.net.UnknownHostException -> VfsException.Network(VfsException.Network.Kind.DNS, "$prefix：域名解析失败")
+        is java.net.ConnectException -> VfsException.Network(VfsException.Network.Kind.REFUSED, "$prefix：连接被拒绝")
+        is java.net.SocketTimeoutException -> VfsException.Network(VfsException.Network.Kind.TIMEOUT, "$prefix：连接超时")
+        else -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "$prefix：${e.message}", e)
+    }
+}

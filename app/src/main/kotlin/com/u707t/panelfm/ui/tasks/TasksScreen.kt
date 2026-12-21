@@ -366,7 +366,12 @@ private fun UnfinishedTasksBanner(
             color = MaterialTheme.colorScheme.onSecondaryContainer,
         )
         Text(
-            "断点已保留：重新发起同一个复制 / 移动会从断点接着传。",
+            // 2026-12-22 审计 🔵 + 复核 R3：续跑时上个进程已经复制完的目标都还在。
+            // 横幅是**全局**文案（一条横幅可能覆盖多条记录，各自策略不同），所以这里只承诺
+            // 「从断点接着传」这件事，具体「已存在的目标怎么处理」交给历史行/任务说明
+            // （`resumeConflictNote` 按每条记录自己的 conflict 分叉：跳过 / 覆盖 / 保留两份）。
+            // 旧文案一律写「将跳过」，对一条用户显式选过覆盖的记录就是反向说谎。
+            "断点已保留：重新发起同一个复制 / 移动会从断点接着传；已存在目标的处理见该任务的历史说明。",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
         )

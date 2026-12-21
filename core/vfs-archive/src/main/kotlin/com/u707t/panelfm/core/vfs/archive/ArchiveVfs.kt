@@ -221,6 +221,42 @@ class ArchiveVfs(
 
     private var uncheckableEntries = false
 
+    /**
+     * 这个包**看起来就是安装包容器**（把 `a.apk` 改名成 `a.zip` 也算）。
+     *
+     * 只在 [buildIndex] 里判一次（写入口不该每次扫全包）：包内同一目录同时有
+     * `AndroidManifest.xml` 与 `classes.dex`（= 一棵 APK 目录树，根目录或嵌套都会命中），
+     * 或者有清单 + `META-INF 下的 .SF 签名文件`（v1 签名）—— 后者连缺 `classes.dex` 的畸形包也能认出来。
+     * [ZipEditor] 据此拒绝整包重写（重写会丢签名块与对齐）。普通 zip 里只放一个 `app.apk`
+     * **文件条目**不算：那只是数据，容器本身还是普通 zip。
+     */
+    @Volatile
+    internal var looksLikeApk: Boolean = false
+        private set
+
+    /** 按条目集合判定「像不像安装包容器」（见 [looksLikeApk] 的说明）。 */
+    private fun detectApkLike(entries: Map<String, Entry>): Boolean {
+        val parentsWithManifest = HashSet<String>()
+        val parentsWithDex = HashSet<String>()
+        var hasManifest = false
+        var hasSignatureFile = false
+        entries.keys.forEach { path ->
+            val lower = path.lowercase()
+            val name = lower.substringAfterLast('/')
+            val parent = lower.substringBeforeLast('/', "")
+            when {
+                name == "androidmanifest.xml" -> {
+                    hasManifest = true
+                    parentsWithManifest.add(parent)
+                }
+                name == "classes.dex" -> parentsWithDex.add(parent)
+                lower.startsWith("meta-inf/") && name.endsWith(".sf") -> hasSignatureFile = true
+            }
+        }
+        if (parentsWithManifest.any { it in parentsWithDex }) return true
+        return hasManifest && hasSignatureFile
+    }
+
     /** ZIP：是否存在加密条目（决定是否需要口令、探测能否走中央目录，第 5 批 🔴1） */
     private var zipHasEncryptedEntries = false
 
@@ -590,6 +626,7 @@ class ArchiveVfs(
         zipHasEncryptedEntries = hasEncrypted
         zipHasAesEntries = hasAes
         uncheckableEntries = uncheckable
+        looksLikeApk = detectApkLike(newIndex)
         Logx.i("ArchiveVfs", "index ${host.name}: ${newIndex.size} entries (${Fmt.size(localFile.length())})")
     }
 

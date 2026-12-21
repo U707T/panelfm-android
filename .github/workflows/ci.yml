@@ -96,6 +96,71 @@ jobs:
           path: app/build/reports/lint-results-debug.*
           if-no-files-found: warn
 
+  # ------------------------------------------------------------------ core 模块 lint（基线收集，不拦车）
+  # 上面的 lint job 只跑 `:app:lintDebug`：14 个 core 模块从未被 lint 覆盖，而 NewApi（minSdk 26 的 API
+  # 误用）、MissingPermission 这类高风险代码大量在 core/vfs-*、core/data、core/transfer、core/ui 里。
+  # 这一版**故意只是「收集基线」**：
+  #   · continue-on-error: true —— 只出报告，不让 PR / 发布变红；
+  #   · 不进 android / release 的 needs —— 发布链路的等待时间与门禁语义完全不变（与 android 并行跑）。
+  # **什么条件下把它并入门禁**：连续 ≥3 次 run（其中至少 1 次是 main 的发布 run）本 job 全绿，
+  # 且上传的报告里 NewApi / MissingPermission / UnspecifiedRegisterReceiverFlag 没有新增项；
+  # 届时去掉 continue-on-error，并把 lint-core 加进 release.needs（report 的 artifact 名保持不变）。
+  # 严重级别：仓库根目录 lint.xml 只被 app/build.gradle.kts 的 lintConfig 指过去，core 各模块没有
+  # lintConfig —— 所以**当前按各模块默认严重级别出报告**（NewApi / MissingPermission 默认 warning：
+  # 报告里看得到，但不会让本 job 红）。要不要把 lintConfig 提到根项目统一配置，另议，本轮不动。
+  lint-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      # 与 lint job 同样只做 licenses 接受：compileSdk 37 的平台包由 AGP 的 sdkDownload 在构建期拉。
+      - name: Accept SDK licenses (compileSdk 37 走 AGP sdkDownload)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER=$(ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -1 || true)
+          if [ -z "${SDKMANAGER:-}" ]; then
+            echo "::warning::未找到 sdkmanager，licenses 未预先接受（AGP 自动下载可能失败）"
+          else
+            yes 2>/dev/null | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            test -f "$SDK_ROOT/licenses/android-sdk-license" \
+              || echo "::warning::未写入 android-sdk-license，AGP 自动下载可能失败"
+          fi
+      # 模块清单来自 settings.gradle.kts 的 include(...) 里除 :app 之外的全部 14 个模块（新增 core 模块要同步加）。
+      # --continue：某个模块因 lint error 中断时其余模块照样跑完 —— 基线要的是「全量报告」，不是最早失败点。
+      - name: Android lint (core modules, baseline only)
+        run: |
+          chmod +x gradlew
+          ./gradlew \
+            :core:common:lintDebug \
+            :core:model:lintDebug \
+            :core:vfs-api:lintDebug \
+            :core:vfs-local:lintDebug \
+            :core:vfs-webdav:lintDebug \
+            :core:vfs-ftp:lintDebug \
+            :core:vfs-sftp:lintDebug \
+            :core:vfs-smb:lintDebug \
+            :core:vfs-s3:lintDebug \
+            :core:vfs-archive:lintDebug \
+            :core:apk:lintDebug \
+            :core:transfer:lintDebug \
+            :core:data:lintDebug \
+            :core:ui:lintDebug \
+            --continue --stacktrace
+      # 报告必须留档（本 job 不拦车，报告就是唯一产物）：失败也要上传。
+      - name: Upload core lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-results-core
+          path: '**/build/reports/lint-results-debug.*'
+          if-no-files-found: warn
+
   # ------------------------------------------------------------------ 构建 APK
   # PR：只出 debug（fork / Dependabot 拿不到 secrets，碰 release 会硬失败 → 永远红）
   # push / dispatch：debug + release；缺 keystore 时 release 依旧硬失败（禁止发 debug 签名的 release）

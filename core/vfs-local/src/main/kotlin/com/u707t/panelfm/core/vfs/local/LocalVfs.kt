@@ -94,6 +94,32 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
     }
 
     /**
+     * 把 `a/./b/../c` 折叠成 `a/c`（**纯字符串**，不碰磁盘、不解引用符号链接）。
+     *
+     * 为什么不用 `File.canonicalPath`：它会解析符号链接，把「链接指向哪」也当成落点，
+     * 于是「用户主动建的软链」会被误判成接收目录；这里只需要挡 `..` 折返。
+     * 越过根的 `..` 原样保留（交给系统拒绝），避免把路径「修」到别的目录上。
+     */
+    internal fun foldDotSegments(path: String): String {
+        val absolute = path.startsWith("/")
+        val segments = ArrayList<String>()
+        path.split('/').forEach { segment ->
+            when (segment) {
+                "", "." -> Unit
+                ".." -> if (segments.isNotEmpty() && segments.last() != "..") segments.removeAt(segments.size - 1)
+                    else if (!absolute) segments.add("..")
+                // 绝对路径上的 `..` 越过根：丢弃（等价于停在根）
+                else -> segments.add(segment)
+            }
+        }
+        val joined = segments.joinToString("/")
+        return when {
+            absolute -> "/$joined"
+            else -> joined
+        }
+    }
+
+    /**
      * Canonical path key for destructive-operation locks. `canonicalFile` resolves existing
      * symlinks and normalizes non-existent suffixes against the nearest existing ancestor.
      */
@@ -197,12 +223,36 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
      * 所以「用其他应用打开」的收文件链路不受影响；被挡住的只有用户在浏览页发起的写操作。
      * 只挡「往里写新内容」的入口：`delete` 仍然允许（删缓存是安全的），
      * `rename` 只挡**目标**在接收卷内（从接收卷移出去 = 用户主动保存到别处，必须放行）。
+     *
+     * 判据分两层（2026-12-22 复核）：
+     *  1. 卷声明：`local://incoming/...` 直接拒；
+     *  2. **落点**：`VfsUri` 不折叠 `..`，`local://app/../cache/incoming/x` 这种 authority 看着
+     *     不是接收卷，[toFile] 拼出来的路径却是接收目录里的文件 —— 必须先把路径折叠再比一次，
+     *     否则换个 URI 写法就绕过去了（写入仍然落进缓存目录）。
      */
     private fun denyIncomingWrite(uri: VfsUri) {
-        if (uri.scheme == scheme && uri.authority == LocalVolumes.AUTHORITY_INCOMING) {
+        if (uri.scheme != scheme) return
+        if (uri.authority == LocalVolumes.AUTHORITY_INCOMING) {
             throw VfsException.Permission(LocalVolumes.INCOMING_WRITE_DENIED)
         }
+        if (landsInIncoming(uri)) throw VfsException.Permission(LocalVolumes.INCOMING_WRITE_DENIED)
     }
+
+    /** 折叠 `..` 之后，这个 URI 是否落在「接收文件」目录里（纯字符串判定，不碰磁盘）。 */
+    private fun landsInIncoming(uri: VfsUri): Boolean {
+        // 关键：先按 [absolutePath] 拼出**和 toFile 完全一样**的字符串，再整体折叠 ——
+        // 先折叠 URI 路径会丢掉「从 filesDir 往上爬」的那几个 `..`，判据就白做了。
+        val path = foldDotSegments(slash(absolutePath(uri)))
+        val root = foldDotSegments(slash(File(env.appDirs.incomingDir).absolutePath)).trimEnd('/')
+        fun inside(p: String) = p == root || p.startsWith("$root/")
+        if (inside(path)) return true
+        // Windows 上 `VfsUri.of` 会给盘符路径强加一个前导 `/`（`/C:/...`），
+        // 而 `File.absolutePath` 是 `C:/...`：去掉前导斜杠再比一次（Android 上等价，不影响语义）。
+        val trimmed = path.removePrefix("/")
+        return trimmed != path && inside(trimmed)
+    }
+
+    private fun slash(p: String): String = p.replace('\\', '/')
 
     override suspend fun mkdir(uri: VfsUri, parents: Boolean) = withContext(env.dispatchers.io) {
         denyIncomingWrite(uri)

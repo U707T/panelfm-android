@@ -19,6 +19,7 @@ import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsWriter
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
 import com.u707t.panelfm.core.vfs.deleteTolerant
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -240,8 +241,22 @@ class S3Vfs(
         val fromKey = keyOf(from)
         val toKey = keyOf(to)
         withContext(env.dispatchers.vfs) {
-            copyRecursive(sourceBucket, fromKey, toKey)
-            deleteRecursive(sourceBucket, fromKey)
+            // 目标在复制前已确认不存在 → 不需要扫目标侧快照（回滚一定不会碰到用户原有对象）
+            val copied = copyRecursive(sourceBucket, fromKey, toKey, targetKnownEmpty = true)
+            try {
+                deleteRecursive(sourceBucket, fromKey)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 复制已完成、源还在：**必须抛 SourceCleanupFailed**（MOVE 快路径只认它来标记
+                // sourceCopied=true）。抛 Io 会把「目标已完整」这个语义丢掉，续传 / 断点判断随之出错。
+                throw VfsException.SourceCleanupFailed(
+                    from,
+                    to,
+                    detail = "已复制 $copied 个对象到 ${targetPrefixOf(sourceBucket, toKey)}；" +
+                        "删除源失败：${e.message ?: e.javaClass.simpleName}，源仍在 ${from.displayPath}，可手动删除",
+                )
+            }
         }
         return true
     }
@@ -254,22 +269,152 @@ class S3Vfs(
         return true
     }
 
-    private suspend fun copyRecursive(bucket: String, fromKey: String, toKey: String) {
-        val isFile = client.head(bucket, fromKey) != null
-        if (isFile) {
+    /** 目标前缀的展示形式（错误文案用）：`s3://bucket/key/`。 */
+    private fun targetPrefixOf(bucket: String, toKey: String): String =
+        "s3://$bucket/${toKey.trim('/')}/"
+
+    /**
+     * 复制单个对象或整个前缀（`fromKey/` → `toKey/`，保留相对路径）。
+     *
+     * 三条硬约束（审计 🟡）：
+     *  1. **源必须真的存在**：`head` 与 `list` 都为空 → [VfsException.NotFound]。
+     *     旧实现直接返回，`rename` 于是「没复制任何东西也算成功」然后把源删了；
+     *  2. 任一 `CopyObject` 失败（5xx / 限流 / 配额）→ 先**按已成功复制的 key 回删**，
+     *     再把「目标前缀 + 已写入数量 + 回滚结果」拼进错误，重试前用户知道该清理什么；
+     *  3. 回滚本身失败也要**如实报**（残留数量 + 前缀），绝不静默 —— 否则用户以为清干净了；
+     *  4. **绝不删目标侧本来就有的 key**：`serverSideCopy` 允许目标已存在，那些 key 是被
+     *     `CopyObject` 覆盖的（用户原有数据），回滚删掉等于把「被覆盖」变成「消失」。
+     *
+     * @param targetKnownEmpty 调用方已确认目标前缀不存在（`rename`）→ 省掉一次目标侧扫描
+     *
+     * @return 实际复制的对象数（成功摘要 / 后续报错引用）
+     */
+    private suspend fun copyRecursive(
+        bucket: String,
+        fromKey: String,
+        toKey: String,
+        targetKnownEmpty: Boolean = false,
+    ): Int {
+        if (fromKey == toKey) return 0
+        val sourceUri = VfsUri.of(scheme, bucket, "/$fromKey")
+        if (client.head(bucket, fromKey) != null) {
+            // 单对象：CopyObject 是原子的，失败不会留下半个目标；原样抛（类型语义不变）
             client.copyObject(bucket, fromKey, toKey)
-            return
+            Logx.d("S3Vfs", "copied 1 object $fromKey → $toKey")
+            return 1
         }
-        // 目录：复制所有子对象（保留相对路径）
+        // 目录：先取第一页，既做「源是否存在」判定，也避免空复制被当成成功
+        var page = client.listObjects(bucket, "$fromKey/", delimiter = null, continuationToken = null)
+        if (page.entries.isEmpty() && !page.truncated) throw VfsException.NotFound(sourceUri)
         var token: String? = null
-        do {
-            val page = client.listObjects(bucket, "$fromKey/", delimiter = null, continuationToken = token)
-            page.entries.forEach { entry ->
-                val relative = entry.key.removePrefix("$fromKey/")
-                client.copyObject(bucket, entry.key, "$toKey/$relative")
+        var copied = 0
+        val created = ArrayList<String>()
+        // 目标侧原有的 key（会被 CopyObject 覆盖，但回滚时**不能删**）
+        var overwritten = 0
+        val preexisting = if (targetKnownEmpty) emptySet() else existingTargetKeys(bucket, toKey)
+        try {
+            while (true) {
+                page.entries.forEach { entry ->
+                    val relative = entry.key.removePrefix("$fromKey/")
+                    val target = "$toKey/$relative"
+                    client.copyObject(bucket, entry.key, target)
+                    copied++
+                    if (target in preexisting) overwritten++ else created += target
+                }
+                token = advancedToken(page, token)
+                if (!page.truncated || token == null) break
+                page = client.listObjects(bucket, "$fromKey/", delimiter = null, continuationToken = token)
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 取消也要收拾干净：目标上不该留半份（回滚失败只记日志，别把取消变成另一个异常）
+            rollbackCopied(bucket, created, swallow = true)
+            throw e
+        } catch (e: Exception) {
+            throw partialCopyFailure(e, bucket, toKey, copied, created, overwritten)
+        }
+        if (copied > 0) Logx.i("S3Vfs", "copied $copied objects $fromKey/ → $toKey/")
+        return copied
+    }
+
+    /** 目标前缀下**已存在**的 key 快照（一次分页扫描）：回滚时这些 key 必须排除。 */
+    private suspend fun existingTargetKeys(bucket: String, toKey: String): Set<String> {
+        val prefix = "${toKey.trimEnd('/')}/"
+        val out = HashSet<String>()
+        var token: String? = null
+        while (true) {
+            val page = client.listObjects(bucket, prefix, delimiter = null, continuationToken = token)
+            page.entries.forEach { out += it.key }
             token = advancedToken(page, token)
-        } while (page.truncated && token != null)
+            if (!page.truncated || token == null) break
+        }
+        return out
+    }
+
+    /**
+     * 回滚已复制的对象。
+     *
+     * 删的是**本次新建的 key**（不是盲扫目标前缀，也不含目标侧原有的 key）：
+     * `serverSideCopy` 允许目标已存在，那些 key 只是被覆盖，删掉等于把用户原有对象弄丢。
+     *
+     * @param swallow true = 调用方是取消路径，回滚失败只记日志（不再叠加异常）
+     * @return 回滚失败时返回原因（供错误文案使用）；成功返回 null
+     */
+    private suspend fun rollbackCopied(bucket: String, created: List<String>, swallow: Boolean): String? {
+        if (created.isEmpty()) return null
+        return try {
+            withContext(NonCancellable) {
+                created.chunked(1000).forEach { client.deleteObjects(bucket, it) }
+            }
+            null
+        } catch (e: Exception) {
+            val reason = (e as? VfsException)?.message ?: e.message ?: e.javaClass.simpleName
+            if (swallow) {
+                Logx.w("S3Vfs", "取消后回滚失败，目标残留 ${created.size} 个对象：$reason", e)
+            }
+            reason
+        }
+    }
+
+    /**
+     * 复制中途失败 → 统一异常，文案要能直接指导用户下一步。
+     *
+     * 保留原始异常的**类型语义**（网络 / 配额 / 认证仍是原来的类别），只把上下文拼进文案。
+     */
+    private suspend fun partialCopyFailure(
+        cause: Exception,
+        bucket: String,
+        toKey: String,
+        copied: Int,
+        created: List<String>,
+        overwritten: Int,
+    ): VfsException {
+        val prefix = targetPrefixOf(bucket, toKey)
+        val rollback = rollbackCopied(bucket, created, swallow = false)
+        val state = if (rollback == null) {
+            when {
+                created.isNotEmpty() -> "已回滚本次新建的 ${created.size} 个对象"
+                overwritten > 0 -> "本次没有新建对象，无需回滚"
+                else -> "尚未写入任何对象"
+            }
+        } else {
+            "回滚失败（$rollback），目标仍残留 ${created.size} 个对象，请手动删除 $prefix"
+        }
+        // 目标侧原本就有、被本次覆盖的那部分：回滚**不删**（删掉就是用户原有数据丢失），
+        // 但必须让用户知道它们已被覆盖，需要自己核对。
+        val overwrittenNote = if (overwritten > 0) {
+            "（其中 $overwritten 个目标原本已存在、内容已被覆盖，未删除，请自行核对）"
+        } else {
+            ""
+        }
+        val reason = (cause as? VfsException)?.message ?: cause.message ?: cause.javaClass.simpleName
+        val detail = "复制到 $prefix 失败：已写入 $copied 个对象，$state$overwrittenNote。原始原因：$reason"
+        return when (cause) {
+            is VfsException.Network -> VfsException.Network(cause.kind, detail, cause)
+            is VfsException.Quota -> VfsException.Quota(detail)
+            is VfsException.Auth -> VfsException.Auth(detail, cause.code)
+            is VfsException.Permission -> VfsException.Permission(detail)
+            else -> VfsException.ProtocolError(detail, cause)
+        }
     }
 
     /**
@@ -332,6 +477,23 @@ class S3Vfs(
         override var size: Long? = null
             private set
 
+        /**
+         * 首读绑定的对象版本（服务端的 `ETag`）。
+         *
+         * 失败重开时用它发 `If-Match`：S3 是对象存储，两次 GET 之间对象完全可能被整体替换，
+         * 而 Range 只是个字节偏移 —— 不校验版本就会把「新对象的这一段」接在旧对象后面，
+         * 拼出一个看起来完整、实际是两代内容的文件。
+         */
+        override var etag: String? = null
+            private set
+
+        /** 首读的 `Last-Modified`（epoch 毫秒），供上层判断版本；`-1` = 未知。 */
+        override var lastModified: Long = -1L
+            private set
+
+        /** 没有 ETag 时的条件续读退路：首读的 `Last-Modified` 响应头原样保存。 */
+        private var lastModifiedHeader: String? = null
+
         override val supportsSeek: Boolean get() = true
         override val position: Long get() = pos
 
@@ -376,12 +538,32 @@ class S3Vfs(
 
         private suspend fun ensureStream() {
             if (stream != null) return
-            val r = client.openGet(bucket, key, pos)
+            val knownEtag = etag
+            val knownModified = lastModifiedHeader
+            val r = client.openGet(
+                bucket = bucket,
+                key = key,
+                offset = pos,
+                ifMatch = knownEtag,
+                ifUnmodifiedSince = if (knownEtag == null) knownModified else null,
+                preconditionFailedMessage = S3_READER_CHANGED,
+            )
             response = r
             stream = r.body.byteStream()
+            // 版本只在首读时绑定，重开不覆盖 —— 覆盖了就再也看不出对象变过
+            if (etag == null) etag = r.header("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+            if (lastModifiedHeader == null) {
+                lastModifiedHeader = r.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
+                lastModified = parseHttpDateMillis(lastModifiedHeader)
+            }
+            val total = r.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
+                ?: r.header("Content-Length")?.toLongOrNull()
             if (size == null) {
-                size = r.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
-                    ?: r.header("Content-Length")?.toLongOrNull()
+                size = total
+            } else if (total != null && total != size) {
+                // 服务端忽略了条件头（有的兼容实现不校验 If-Match）：总大小变化同样说明换了对象
+                closeStream()
+                throw VfsException.ProtocolError(S3_READER_CHANGED)
             }
         }
 
@@ -492,6 +674,8 @@ class S3Vfs(
 /**
  * 读流异常 → 统一口径（与 WebDAV `DavReader` 一致；S3 / SFTP / SMB / FTP 各有一份，改动请同步）。
  *
+ * （与 [S3_READER_CHANGED] 一起：前者是「读着读着断了」，后者是「对象换了版本」。）
+ *
  * `S3Client` 只在**请求阶段**归一错误（HTTP 状态 / 连接失败）；响应体读到一半断开时
  * OkHttp 抛的是原始 IOException，旧实现把它直接交给上层 —— `TransferTask` 用 `e.message`
  * 生成失败原因，用户看到「unexpected end of stream」，顶部会话状态还写着「就绪」。
@@ -514,3 +698,19 @@ internal fun s3ReadFailure(e: Exception): VfsException {
     }
     return VfsException.ProtocolError("读取中断：$detail", e)
 }
+
+/**
+ * 续读时发现**对象已换版本**（条件续读 412 / 总大小变化）。
+ *
+ * 这里是终态错误，不做「重试」「续拼」：S3 的 Range 只是字节偏移，把新版本的后半段接在
+ * 旧版本的前半段后面，会产出看起来完整、实际是两代内容的文件（视频花屏、压缩包校验失败）。
+ */
+private const val S3_READER_CHANGED = "对象已在服务端变化，请重新打开"
+
+/** `Last-Modified`（RFC 1123）→ epoch 毫秒；解析不了返回 `-1`。 */
+private fun parseHttpDateMillis(value: String?): Long = value?.let { raw ->
+    runCatching {
+        java.time.ZonedDateTime.parse(raw, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+            .toInstant().toEpochMilli()
+    }.getOrDefault(-1L)
+} ?: -1L

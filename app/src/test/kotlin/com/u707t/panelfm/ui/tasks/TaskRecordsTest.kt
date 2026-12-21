@@ -6,8 +6,10 @@ import com.u707t.panelfm.core.model.ConflictPolicy
 import com.u707t.panelfm.core.model.TransferOp
 import com.u707t.panelfm.core.model.VerifyMode
 import com.u707t.panelfm.core.transfer.FailedItem
+import com.u707t.panelfm.core.transfer.needsConflictPrompt
 import com.u707t.panelfm.core.vfs.VfsUri
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -111,8 +113,104 @@ class TaskRecordsTest {
         assertTrue(text.contains("失败原因：目标空间不足"))
     }
 
-    // ------------------------------------------------------------------ 历史行文案（2026-12-22 审计）
+    // ---------------------------------------------------------------- 跨进程续跑的冲突策略（2026-12-22 审计 🔵）
 
+    @Test
+    fun `跨进程续跑重跑时默认跳过已存在的目标`() {
+        // 进程被杀后遗留的记录：上一轮已经复制完的目标全都存在，而进程内状态已消失、
+        // .part 只覆盖「当前那个文件」→ 默认 ASK 会为每个已完成文件弹一次冲突框。
+        for (status in listOf(
+            TaskRecordStatus.RUNNING,
+            TaskRecordStatus.PAUSED,
+            TaskRecordStatus.QUEUED,
+            TaskRecordStatus.INTERRUPTED, // 被冷启动收敛出来的「上次没跑完」
+        )) {
+            val request = rerunRequestOf(record(status = status).copy(conflict = ConflictPolicy.ASK))
+            assertEquals("$status 重跑必须默认跳过已存在的目标", ConflictPolicy.SKIP, request?.conflict)
+            assertTrue(
+                "$status 重跑不能产生冲突询问（引擎只在 ASK 时问）",
+                request != null && !request.conflict.needsConflictPrompt(),
+            )
+        }
+    }
+
+    @Test
+    fun `终态记录的普通重试仍按原策略询问`() {
+        val failed = rerunRequestOf(record(status = TaskRecordStatus.FAILED).copy(conflict = ConflictPolicy.ASK))
+        assertEquals("失败记录重试不是续跑，保持逐项询问", ConflictPolicy.ASK, failed?.conflict)
+        assertTrue(failed != null && failed.conflict.needsConflictPrompt())
+        val done = rerunRequestOf(record(status = TaskRecordStatus.DONE).copy(conflict = ConflictPolicy.ASK))
+        assertEquals(ConflictPolicy.ASK, done?.conflict)
+    }
+
+    @Test
+    fun `用户显式选过的覆盖与保留两者不被降级`() {
+        // 「显式覆盖入口保持不变」：只降级默认 ASK，不替用户改决定。
+        val overwrite = rerunRequestOf(
+            record(status = TaskRecordStatus.RUNNING).copy(conflict = ConflictPolicy.OVERWRITE),
+        )
+        assertEquals(ConflictPolicy.OVERWRITE, overwrite?.conflict)
+        val keepBoth = rerunRequestOf(
+            record(status = TaskRecordStatus.INTERRUPTED).copy(conflict = ConflictPolicy.KEEP_BOTH),
+        )
+        assertEquals(ConflictPolicy.KEEP_BOTH, keepBoth?.conflict)
+    }
+
+    @Test
+    fun `历史行写明续跑会跳过已存在的目标`() {
+        assertTrue(
+            "续跑行要写明跳过，否则用户以为会把已存在的目标再覆盖一遍",
+            historySubtitle(record(status = TaskRecordStatus.RUNNING).copy(conflict = ConflictPolicy.ASK))
+                .contains("已存在的目标将跳过"),
+        )
+        assertTrue(
+            historySubtitle(record(status = TaskRecordStatus.INTERRUPTED).copy(conflict = ConflictPolicy.ASK))
+                .contains("已存在的目标将跳过"),
+        )
+        assertFalse(
+            "已完成的行不该出现这句",
+            historySubtitle(record(status = TaskRecordStatus.DONE).copy(conflict = ConflictPolicy.ASK))
+                .contains("已存在的目标"),
+        )
+    }
+
+    // ---------------------------------------------------------------- 脚注必须按策略分叉（2026-12-22 复核 R3）
+
+    @Test
+    fun `ASK 续跑脚注写跳过并说明不弹框`() {
+        val interrupted = record(status = TaskRecordStatus.INTERRUPTED).copy(conflict = ConflictPolicy.ASK)
+        val note = resumeConflictNote(interrupted)
+        assertEquals("重跑时已存在的目标将跳过（不弹冲突框）", note)
+        // 与 rerunRequestOf 的实际行为一致：ASK 被降级成 SKIP
+        assertEquals(ConflictPolicy.SKIP, rerunRequestOf(interrupted)?.conflict)
+    }
+
+    @Test
+    fun `OVERWRITE 续跑脚注写覆盖 不能说成跳过`() {
+        val interrupted = record(status = TaskRecordStatus.INTERRUPTED).copy(conflict = ConflictPolicy.OVERWRITE)
+        val note = resumeConflictNote(interrupted)
+        assertEquals("重跑时已存在的目标将被覆盖", note)
+        assertFalse("旧文案在这里反向说谎（实际会覆盖）：$note", note!!.contains("跳过"))
+        // 与 rerunRequestOf 的实际行为一致：显式覆盖不被降级
+        assertEquals(ConflictPolicy.OVERWRITE, rerunRequestOf(interrupted)?.conflict)
+        // 历史行里也必须是「覆盖」
+        assertTrue(historySubtitle(interrupted).contains("将被覆盖"))
+    }
+
+    @Test
+    fun `KEEP_BOTH 续跑脚注写保留两份 且非续跑记录没有脚注`() {
+        val keepBoth = record(status = TaskRecordStatus.RUNNING).copy(conflict = ConflictPolicy.KEEP_BOTH)
+        assertEquals("重跑时已存在的目标会保留两份", resumeConflictNote(keepBoth))
+        assertEquals(ConflictPolicy.KEEP_BOTH, rerunRequestOf(keepBoth)?.conflict)
+        // 非续跑（终态）记录：不写「已存在目标怎么处理」—— 那是重试，不是续跑
+        assertNull(resumeConflictNote(record(status = TaskRecordStatus.FAILED).copy(conflict = ConflictPolicy.ASK)))
+        assertFalse(
+            historySubtitle(record(status = TaskRecordStatus.FAILED).copy(conflict = ConflictPolicy.ASK))
+                .contains("已存在的目标"),
+        )
+    }
+
+    // ------------------------------------------------------------------ 历史行文案（2026-12-22 审计）
     @Test
     fun `冷启动收敛的 INTERRUPTED 有独立文案 不与已取消混淆`() {
         val interrupted = historySubtitle(record(status = TaskRecordStatus.INTERRUPTED))

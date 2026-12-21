@@ -28,12 +28,10 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.u707t.panelfm.AppContainer
-import com.u707t.panelfm.core.common.FileSearch
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.MimeTypes
 import com.u707t.panelfm.core.data.PrefsStore
 import com.u707t.panelfm.core.model.TransferOp
-import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.ui.preview.OpenWithDialog
 import com.u707t.panelfm.ui.preview.OpenWithManageDialog
 import com.u707t.panelfm.ui.preview.OpenWithOption
@@ -138,167 +136,66 @@ internal fun BrowserDialogHost(
         }
         // MT 的搜索：文件名 + 搜索子目录 + 高级搜索（内容 / 大小范围）
         // v1.0 补：搜索结果上限询问（0x7f110430）、停止搜索（0x7f110686）、在当前结果中搜索（0x7f110619）
+        //
+        // 审计 🟡：这里**只负责发起 / 展示**。搜索作业与结果都在应用级的
+        // `controller.search`（BrowserSearchStore）里 —— 打开预览 / 编辑器 / 主页会把本页移出组合，
+        // 旧实现连搜索协程一起被取消、结果随 remember 丢失，返回后 ⋮ 菜单里根本没有「搜索结果」。
+        val searchResults by controller.search.visible.collectAsState()
+        val searching by controller.search.searching.collectAsState()
+        val searchStopped by controller.search.stopped.collectAsState()
+        val searchFailedDirs by controller.search.failedDirs.collectAsState()
+        val searchContentFailures by controller.search.contentFailures.collectAsState()
+        val searchRootPath by controller.search.rootPath.collectAsState()
+        val searchAsk by controller.search.ask.collectAsState()
+
         if (showSearch) {
             MtSearchDialog(
                 initialQuery = focused.search,
                 history = settings.searchHistory,
+                // 决策（正则校验 / 目录内过滤短路 / 起后台作业）全在控制器里，对话框只发起
                 onSearch = { q, field, recursive, minSize, maxSize ->
-                    val hasSizeFilter = minSize >= 0 || maxSize >= 0
-                    // MT 0x7f110602「正则表达式有误」：写错的正则不再静默（旧实现会全命中 / 全不匹配）
-                    val regexInvalid = field == SearchField.REGEX && FileSearch.regexError("/$q")
-                    when {
-                        regexInvalid -> controller.showStatus("正则表达式有误")
-                        // 仅当前目录 + 无大小条件：等价于目录内过滤（沿用 /regex、!text、* 通配语法）
-                        !recursive && !hasSizeFilter && field == SearchField.NAME -> controller.setSearch(focusSide, q)
-                        !recursive && !hasSizeFilter && field == SearchField.REGEX -> controller.setSearch(focusSide, "/$q")
-                        else -> {
-                            // 代次隔离：旧协程取消后仍会跑完 catch 块的几行，只有当前代次能写状态
-                            val generation = ++searchGeneration
-                            searching = true
-                            searchStopped = false
-                            searchResults = emptyList()
-                            // 新一轮搜索 = 新的结果集：旧的细化关键字必须一起清掉，
-                            // 否则用户上次的细化条件会静默作用在新搜索上（审计 🟡2）。
-                            refineQuery = ""
-                            searchResultsOpen = true
-                            searchResultsDismissed = false
-                            searchFailedDirs = 0
-                            searchContentFailures = 0
-                            searchRootPath = focused.uri.displayPath
-                            searchAsk = null
-                            searchJob?.cancel()
-                            searchJob = scope.launch {
-                                // 历史写入失败不能连带整次搜索（DataStore 磁盘满时曾经会把按钮卡在「搜索中…」）
-                                runCatching { container.prefs.addSearchQuery(q) }
-                                // 注意：**不能用 runCatching 包 `searchTree`** —— 点「停止搜索」时
-                                // `searchJob.cancel()` 会让它抛 CancellationException，而 runCatching
-                                // 会把「取消」当成失败：弹一条「搜索失败：Job was cancelled」，
-                                // 并把刚才的「已停止搜索（已找到 N 条）」顶掉。
-                                val outcome = try {
-                                    controller.searchTree(
-                                        side = focusSide,
-                                        nameQuery = if (field == SearchField.CONTENT) "" else q,
-                                        recursive = recursive,
-                                        contentQuery = if (field == SearchField.CONTENT) q else "",
-                                        minSize = minSize,
-                                        maxSize = maxSize,
-                                        nameRegex = field == SearchField.REGEX,
-                                        // MT 0x7f110430：到 300 条先问「你确定继续搜索？」
-                                        confirmEvery = 300,
-                                        onAskContinue = { n ->
-                                            // 旧代次可能在被取消前走到询问点：不能让它把新搜索的确认框顶掉
-                                            if (generation != searchGeneration) {
-                                                false
-                                            } else {
-                                                val gate = kotlinx.coroutines.CompletableDeferred<Boolean>()
-                                                searchAsk = n to gate
-                                                gate.await()
-                                            }
-                                        },
-                                        isCancelled = { generation != searchGeneration || !searching },
-                                        onPartial = { partial ->
-                                            // 取消中的旧搜索可能还会回传一次中间结果：代次不符直接丢弃
-                                            if (generation == searchGeneration) {
-                                                searchResults = partial
-                                                // 只在用户没有收起结果时自动刷新弹窗（F13）
-                                                if (!searchResultsDismissed) searchResultsOpen = true
-                                            }
-                                        },
-                                    )
-                                } catch (e: kotlinx.coroutines.CancellationException) {
-                                    null        // 取消不是错误；「已停止搜索」已由 onStop 提示过
-                                } catch (e: Exception) {
-                                    if (generation == searchGeneration) {
-                                        controller.showStatus((e as? VfsException)?.userMessage ?: "搜索失败：${e.message}")
-                                    }
-                                    null
-                                }
-                                // 旧代次的收尾绝不能写新搜索的状态（旧实现就是在这里把 searching 置 false，
-                                // 导致紧随其后的新搜索在根目录被自己的「已停止」判定掐断）
-                                if (generation != searchGeneration) return@launch
-                                searching = false
-                                if (outcome != null) {
-                                    searchResults = outcome.items
-                                    searchFailedDirs = outcome.failedDirs
-                                    searchContentFailures = outcome.contentFailures
-                                    searchStopped = outcome.stopped || outcome.capped
-                                    if (!searchResultsDismissed) {
-                                        searchResultsOpen = true
-                                    } else {
-                                        // 条数与对话框 / ⋮ 菜单同一口径（= 细化过滤后的显示条数，审计 🟡2 复核）
-                                        val shown = refinedSearchResults(controller)?.size ?: outcome.items.size
-                                        controller.showStatus("搜索完成：$shown 条（可从 ⋮ →「搜索结果」查看）")
-                                    }
-                                    when {
-                                        // 这条是「引擎上限」反馈：数字说的是**命中总数**撞到了上限，
-                                        // 与「当前显示多少行」无关，因此刻意用原始条数（不是派生过滤后的）。
-                                        outcome.capped -> controller.showStatus("搜索结果达到上限（${outcome.items.size} 条），请缩小搜索范围")
-                                        outcome.stopped && outcome.items.size >= 300 -> controller.showStatus("搜索结果数量过多，已停止搜索")
-                                    }
-                                }
-                            }
-                        }
+                    // 只有**真的起了后台作业**才打开结果对话框（审计 R2）：两条短路（正则写错 /
+                    // 非递归且无大小 → 目录内过滤）不产生新结果，无条件打开会把上一次的结果连同
+                    // 旧 rootPath 一起弹出来，还盖掉「正则表达式有误」。
+                    if (controller.startSearch(focusSide, q, field, recursive, minSize, maxSize)) {
+                        searchResultsOpen = true
                     }
                 },
                 onDismiss = { showSearch = false },
             )
         }
-        // 细化关键字参与派生过滤：搜索还在跑（onPartial 不断换掉 searchResults）时，
-        // 显示出来的条目仍然只包含符合关键字的那些（审计 🟡2）。
-        if (searchResultsOpen) refinedSearchResults(controller)?.let { results ->
+        // 细化关键字参与派生过滤（controller.search.visible）：搜索还在跑（onPartial 不断换结果）时，
+        // 显示出来的条目仍然只包含符合关键字的那些；三处计数（这里 / ⋮ 菜单 / 提示）都读同一份。
+        val visibleResults = searchResults
+        if (searchResultsOpen && visibleResults != null) {
             MtSearchResultsDialog(
-                results = results,
+                results = visibleResults,
                 searching = searching,
                 stopped = searchStopped,
                 failedDirs = searchFailedDirs,
                 contentFailures = searchContentFailures,
                 rootPath = searchRootPath,
-                onStop = {
-                    // MT 0x7f110686「停止搜索」：代次先失效，旧协程的收尾就不能再写状态
-                    searchGeneration++
-                    searchJob?.cancel()
-                    searchAsk = null
-                    searching = false
-                    searchStopped = true
-                    controller.showStatus("已停止搜索（已找到 ${results.size} 条）")
-                },
+                onStop = { controller.stopSearch() },
                 onRefine = {
                     // MT 0x7f110619「在当前结果中搜索」：按关键字筛选**全量**搜索结果
                     // （复用目录内过滤语法）。关键字存状态、在渲染处派生，替换而非累积（审计 🟡2）。
                     refineInput = true
                 },
                 onClear = {
-                    // 边搜边清必须真正停下来：否则 onPartial 会立刻把结果又填回去
-                    if (searching) {
-                        searchGeneration++
-                        searchJob?.cancel()
-                        searchAsk = null
-                        searching = false
-                    }
-                    searchResults = null
+                    // 控制器负责真正停下 + 释放结果（否则后台 onPartial 会立刻把结果填回来）
+                    controller.clearSearch()
                     searchResultsOpen = false
-                    searchResultsDismissed = false
-                    searchStopped = false
-                    refineQuery = ""
-                    searchFailedDirs = 0
-                    searchContentFailures = 0
-                    searchRootPath = null
-                    controller.showStatus("已清除搜索")
                 },
                 onPick = { item ->
-                    // F13：收起但保留结果数据（可从 ⋮ →「搜索结果」重开）；后台搜索不再把它顶回来
+                    // F13：收起但保留结果数据（结果在应用级控制器里，⋮ →「搜索结果」可重开）
                     searchResultsOpen = false
-                    searchResultsDismissed = true
                     controller.reveal(focusSide, item.uri)
                 },
                 onDismiss = {
                     searchResultsOpen = false
-                    searchResultsDismissed = true
                     if (searching) {
-                        // 同一口径：这里说的条数必须等于重新打开后列表的条数（派生过滤后），
-                        // 否则「已找到 120 条」点开只有 3 行（审计 🟡2 复核）。
-                        val shown = refinedSearchResults(controller)?.size ?: 0
-                        controller.showStatus("搜索继续中（已找到 $shown 条）：可从 ⋮ →「搜索结果」重新打开")
+                        // 这句话现在是真的：搜索跑在 container.scope 上，离开页面也不会被取消
+                        controller.showStatus(searchRunningNotice(visibleResults.size))
                     }
                 },
             )
@@ -308,30 +205,28 @@ internal fun BrowserDialogHost(
                 title = "在当前结果中搜索",
                 initial = "",
                 label = "关键字",
-                // 文案与语义一致（审计 🟡2 复核）：筛选的是**全量搜索结果**，不是「当前这几条里再筛」；
-                // 再次输入会**替换**上一次的关键字（不是累积），所以不能说「在上一次的结果里再筛」。
-                hint = "按关键字筛选当前 ${refinedSearchResults(controller)?.size ?: 0} 条搜索结果（支持 /正则、!否定；再次输入会替换上次的关键字）",
+                // 文案与语义一致（审计 🟡2）：筛选的是**全量搜索结果**，不是「当前这几条里再筛」；
+                // 再次输入会**替换**上一次的关键字（不是累积）。
+                hint = "按关键字筛选当前 ${visibleResults?.size ?: 0} 条搜索结果（支持 /正则、!否定；再次输入会替换上次的关键字）",
                 onConfirm = { keyword ->
-                    // 只记关键字、不做一次性 filter：结果集之后还会被 onPartial / 最终快照替换，
-                    // 一次性过滤出来的列表随即会被覆盖（审计 🟡2）。过滤在渲染处派生。
-                    // 语义 = **替换**关键字（refineQuery 直接赋值），不是在上一次过滤结果上再叠加。
-                    refineQuery = keyword
+                    controller.refineSearch(keyword)
                     refineInput = false
                 },
                 onDismiss = { refineInput = false },
             )
         }
         // MT 0x7f110430「已搜索到 %s 个结果，你确定继续搜索？」（暂停搜索等回答）
-        searchAsk?.let { (count, gate) ->
+        // 等待位在控制器里：对话框被页面销毁/重建也不会让搜索协程永远挂着
+        searchAsk?.let { ask ->
             AlertDialog(
-                onDismissRequest = { searchAsk = null; gate.complete(false) },
+                onDismissRequest = { controller.answerSearchAsk(false) },
                 title = { Text("搜索结果较多") },
-                text = { Text("已搜索到 $count 个结果，你确定继续搜索？") },
+                text = { Text("已搜索到 ${ask.count} 个结果，你确定继续搜索？") },
                 confirmButton = {
-                    TextButton(onClick = { searchAsk = null; gate.complete(true) }) { Text("继续搜索") }
+                    TextButton(onClick = { controller.answerSearchAsk(true) }) { Text("继续搜索") }
                 },
                 dismissButton = {
-                    TextButton(onClick = { searchAsk = null; gate.complete(false) }) { Text("停止搜索") }
+                    TextButton(onClick = { controller.answerSearchAsk(false) }) { Text("停止搜索") }
                 },
             )
         }

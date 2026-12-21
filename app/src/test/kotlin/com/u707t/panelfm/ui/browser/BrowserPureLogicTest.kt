@@ -2,6 +2,7 @@ package com.u707t.panelfm.ui.browser
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -291,5 +292,67 @@ class BrowserPureLogicTest {
             "已删除 5 项（其中 2 项移入回收站）",
             summary(trashed = 2, remoteOnlyCount = 3, sourceCount = 5),
         )
+    }
+
+    // ---------------------------------------------------------------- 搜索可见性 / 文案（审计 🟡）
+
+    @Test
+    fun `有结果就该能从菜单重开，对话框开着时不重复给入口`() {
+        // 旧实现返回浏览页后结果已随页面销毁丢失，菜单里那一行根本不出现（这就是「空承诺」）
+        assertTrue(searchMenuVisible(hasResults = true, dialogOpen = false))
+        assertFalse(searchMenuVisible(hasResults = true, dialogOpen = true))
+        assertFalse(searchMenuVisible(hasResults = false, dialogOpen = false))
+    }
+
+    @Test
+    fun `菜单文案与计数同源且标明搜索中`() {
+        assertEquals("搜索结果（120） · 搜索中", searchMenuLabel(120, searching = true))
+        assertEquals("搜索结果（3）", searchMenuLabel(3, searching = false))
+        // 0 条也要给入口（用户可能刚清除过滤 / 细化条件筛掉了全部）
+        assertEquals("搜索结果（0）", searchMenuLabel(0, searching = false))
+    }
+
+    @Test
+    fun `返回浏览页时的两种提示都带同一条数`() {
+        assertTrue(searchRunningNotice(42).contains("搜索继续中"))
+        assertTrue(searchRunningNotice(42).contains("42"))
+        assertTrue(searchRunningNotice(42).contains("搜索结果"))
+        assertTrue(searchFinishedNotice(42).contains("42"))
+        assertTrue(searchFinishedNotice(42).contains("搜索结果"))
+        // 两句话必须是不同的场景，不能靠同一句含糊过去
+        assertNotEquals(searchRunningNotice(42), searchFinishedNotice(42))
+    }
+
+    @Test
+    fun `达到上限与数量过多才提示，其它收尾不打扰`() {
+        // 上限文案用**原始**命中数（撞到引擎上限），与「当前显示多少行」无关
+        assertEquals("搜索结果达到上限（8000 条），请缩小搜索范围", searchCapNotice(capped = true, stopped = false, count = 8000))
+        assertEquals("搜索结果数量过多，已停止搜索", searchCapNotice(capped = false, stopped = true, count = 300))
+        // 用户主动停止（不到 300 条）由 stopSearch 自己提示，这里不重复
+        assertNull(searchCapNotice(capped = false, stopped = true, count = 120))
+        assertNull(searchCapNotice(capped = false, stopped = false, count = 500))
+    }
+
+    @Test
+    fun `细化后的显示列表就是三处计数用的那份`() {
+        // 三处（结果对话框 / ⋮ 菜单 / 提示）都读 refineResults 的产物：
+        // 原始 3 条、细化后 1 条 → 菜单与提示都必须说 1，不能说 3（否则点开只有一行）
+        val all = listOf("a.jpg", "b.png", "c.jpg")
+        val visible = refineResults(all, "png", names, contains).orEmpty()
+        assertEquals(1, visible.size)
+        assertEquals(searchMenuLabel(visible.size, searching = false), "搜索结果（1）")
+        assertTrue(searchRunningNotice(visible.size).contains("（已找到 1 条）"))
+    }
+
+    @Test
+    fun `收尾窗口内清除搜索后结果不得复活`() {
+        // 复核 R9：作业已把 searching 置 false、结果还没写回的那段窗口里点「清除搜索」。
+        // clearSearch 现在**无条件**推进代次（不再只在 searching == true 时推进），
+        // 于是这次迟到的写回被 searchWriteAllowed 拒绝 —— 结果不会复活。
+        val captured = 7              // 作业启动时捕获的代次
+        val afterClear = captured + 1 // 清除 → 代次推进
+        assertFalse("清除之后迟到的写回必须被拒", searchWriteAllowed(captured, afterClear))
+        // 反证：如果清除没有推进代次（旧实现只在 searching==true 时推进），写回就会被放行 = 结果复活
+        assertTrue("旧路径（代次没动）会放行写回，正是那个 bug", searchWriteAllowed(captured, captured))
     }
 }

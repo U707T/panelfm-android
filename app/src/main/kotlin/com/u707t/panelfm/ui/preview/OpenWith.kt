@@ -75,6 +75,24 @@ enum class PreviewMode(val handlerId: String, val label: String, val icon: MtIco
     }
 }
 
+/**
+ * 纯逻辑给出的「内置查看器」→ [PreviewMode]（见 [builtInViewerFor] / [builtInOptionsFor]）。
+ *
+ * 分成两步是因为 [PreviewMode] 带着 [MtIcon]（Compose 类型），纯逻辑那一半要能在隔离 JVM 里测；
+ * 这一层只是枚举映射，`when` 穷尽由编译器保证。
+ */
+internal fun BuiltInViewer.toPreviewMode(): PreviewMode = when (this) {
+    BuiltInViewer.EDITOR -> PreviewMode.EDITOR
+    BuiltInViewer.RENDER -> PreviewMode.RENDER
+    BuiltInViewer.SQLITE -> PreviewMode.SQLITE
+    BuiltInViewer.IMAGE -> PreviewMode.IMAGE
+    BuiltInViewer.MEDIA -> PreviewMode.MEDIA
+    BuiltInViewer.PDF -> PreviewMode.PDF
+    BuiltInViewer.OFFICE -> PreviewMode.OFFICE
+    BuiltInViewer.APK_INFO -> PreviewMode.APK_INFO
+    BuiltInViewer.FONT -> PreviewMode.FONT
+}
+
 data class OpenWithOption(val mode: PreviewMode, val available: Boolean = true)
 
 /** 打开预览的请求（带「打开方式」模式） */

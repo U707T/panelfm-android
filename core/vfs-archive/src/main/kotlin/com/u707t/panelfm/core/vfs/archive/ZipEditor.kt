@@ -61,9 +61,13 @@ class ZipEditor(
         // 安装包（.apk / .apks / .xapk / .apkm）本身也是 ZIP，但**不能**按普通 ZIP 整包重写：
         // 重写会丢掉 v1/v2/v3 签名块与 zip 对齐（Android 直接拒绝安装），而回传是「原子替换」，
         // 原包一旦被覆盖就不可恢复 —— 且界面上没有任何提示。所以必须在**写入口**拒绝。
-        // 判据是「打开的那个压缩包文件自身的名字」（大小写不敏感），与包内条目名无关：
-        // outer.zip 里放一个 app.apk 仍然照常可写 —— 内嵌 APK 只是数据，宿主才是 outer.zip。
-        if (isInstallerPackage(archive.host.name)) {
+        //
+        // 两层判据：
+        //  1. 宿主文件名后缀（大小写不敏感）—— 便宜，但**改个名就绕过去了**（a.apk → a.zip）；
+        //  2. 内容嗅探 [ArchiveVfs.looksLikeApk]（建索引时算好）：包内同一目录同时有
+        //     AndroidManifest.xml 与 classes.dex，或有清单 + META-INF 下的 .SF 签名文件（v1 签名）。
+        // 与包内**条目名**无关：outer.zip 里放一个 app.apk 仍然照常可写 —— 那只是数据。
+        if (isInstallerPackage(archive.host.name) || archive.looksLikeApk) {
             throw VfsException.Unsupported(INSTALLER_PACKAGE_READONLY)
         }
 
@@ -131,7 +135,8 @@ class ZipEditor(
             }
         }
 
-        val tmp = File.createTempFile("panelfm-zip-", ".zip")
+        // 临时副本落在 cache/tmp/zipwork（进程被杀时的残留由 AppContainer 按龄回收）
+        val tmp = ArchiveTempFiles.createFile("panelfm-zip-", ".zip")
         try {
             onStage?.invoke(ZipEditStage.LOCAL_REWRITE)
             withContext(Dispatchers.IO) {
@@ -227,6 +232,7 @@ class ZipEditor(
             }
             Logx.i("ZipEditor", "rewrote ${archive.host.name}: -${remove.size} +${additions.size} ~${rename.size}")
         } finally {
+            ArchiveTempFiles.release(tmp)
             runCatching { tmp.delete() }
         }
     }

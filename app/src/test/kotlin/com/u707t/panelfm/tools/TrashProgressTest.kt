@@ -82,6 +82,77 @@ class TrashProgressTest {
         assertFalse(real.exists())
     }
 
+    // ---------------------------------------------------------------- 混合远端项（2026-12-22 审计 🔵）
+
+    @Test
+    fun `进度总量只统计 local 项 远端项不参与`() = runBlocking {
+        val svc = newService()
+        val tree = tmp.newFolder("mixed")
+        File(tree, "a.txt").writeText("a")
+        File(tree, "sub").mkdirs()
+        File(tree, "sub/b.txt").writeText("b")
+        // 远端项：没有本地路径。旧实现对它也调 absolutePathOf → 异常被吞成 null
+        // → 整批 total 被打成 -1，明明本地这 4 个条目完全可枚举。
+        val remote = VfsUri.of("sftp", "host:22", "/remote/file.txt")
+
+        val totals = linkedSetOf<Int>()
+        val names = mutableListOf<String>()
+        svc.moveToTrashDetailed(listOf(localUri(tree), remote)) { _, total, name ->
+            totals += total
+            names += name
+        }
+
+        assertEquals("远端项不能把总量打成 -1", setOf(4), totals)
+        assertTrue("远端项要在进度文案里区分出来：$names", names.any { it.contains("远端项") && it.contains("不参与") })
+        assertEquals("本地项仍然照常搬走", 1, svc.list().size)
+        assertFalse("源目录已被搬走", tree.exists())
+    }
+
+    @Test
+    fun `进度总量的三条口径（纯函数）`() {
+        // ① 只累加 local 项的条目数，远端项不参与
+        assertEquals(
+            5,
+            trashProgressTotal(
+                listOf(TrashItemCount.Local(3), TrashItemCount.Remote, TrashItemCount.Local(2)),
+            ),
+        )
+        // ② local 项枚举失败 → -1（既有语义：不假装知道总量）
+        assertEquals(-1, trashProgressTotal(listOf(TrashItemCount.Local(3), TrashItemCount.LocalUnknown)))
+        // ③ 全远端 / 空批 → 0（UI 的 busyFraction 对 total<=0 走不定进度，等价于未知）
+        assertEquals(0, trashProgressTotal(listOf(TrashItemCount.Remote, TrashItemCount.Remote)))
+        assertEquals(0, trashProgressTotal(emptyList()))
+    }
+
+    @Test
+    fun `远端项名字带标注且不污染 local 项`() {
+        val remote = VfsUri.of("sftp", "host:22", "/r/a.txt")
+        assertTrue(progressNameOf(remote, 1).contains("远端项，不参与条目统计"))
+        assertTrue(progressNameOf(remote, 3).contains("本批共 3 项"))
+        // local 项保持原名：调用方自己会加「移入回收站：」前缀
+        assertEquals("a.txt", progressNameOf(VfsUri.of("local", "root", "/tmp/a.txt"), 3))
+    }
+
+    @Test
+    fun `远端项不推进已处理数 保证 done 不超过 total`() = runBlocking {
+        val svc = newService()
+        val tree = tmp.newFolder("r7")
+        File(tree, "a.txt").writeText("a") // 目录 + 1 个文件 = 2 个条目
+        val remote = VfsUri.of("sftp", "host:22", "/r/f.txt")
+
+        val events = mutableListOf<Pair<Int, Int>>()
+        // 远端项排在最前面：旧实现 advanceAll 会 done += 1 → done > total（total 只算 local），
+        // 于是进度条先到 100% 再继续搬（复核 R7 的现象）。
+        svc.moveToTrashDetailed(listOf(remote, localUri(tree))) { done, total, _ ->
+            events += done to total
+        }
+
+        assertTrue("done 不能超过 total：$events", events.all { (done, total) -> total <= 0 || done <= total })
+        assertEquals("总量只算 local 条目", setOf(2), events.map { it.second }.toSet())
+        assertEquals("收尾必须正好走满，不许多出一格", 2, events.last().first)
+        assertEquals("本地项照常搬走", 1, svc.list().size)
+    }
+
     @Test
     fun `被拒绝的条目也推进进度`() = runBlocking {
         val svc = newService()

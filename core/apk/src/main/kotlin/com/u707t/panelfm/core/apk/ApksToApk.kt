@@ -119,7 +119,8 @@ class ApksToApk(private val workRoot: File, signingKeyDir: File) {
     ): ConvertResult {
         // 先拒绝，不要「存在就先删」：这是 core 的公共入口，调用方传错路径就是静默删用户文件
         require(!output.exists()) { "输出文件已存在：${output.name}" }
-        val work = File(workRoot, "convert-${System.currentTimeMillis()}").apply { mkdirs() }
+        // 工作目录登记到 ApkTempFiles：清理方按 keep 跳过「本进程正在用」的目录
+        val work = ApkTempFiles.newWorkDir(workRoot, "convert-${System.currentTimeMillis()}")
         try {
             output.parentFile?.mkdirs()
             plan.direct?.let { direct ->
@@ -196,6 +197,7 @@ class ApksToApk(private val workRoot: File, signingKeyDir: File) {
             runCatching { if (output.isFile) output.delete() }
             throw t
         } finally {
+            ApkTempFiles.release(work)
             runCatching { work.deleteRecursively() }
         }
     }

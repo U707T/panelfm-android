@@ -55,6 +55,58 @@ internal fun trashCopyLacksSpace(
     reserveBytes: Long = TrashMinFreeReserveBytes,
 ): Boolean = needBytes > 0L && freeBytes > 0L && needBytes + reserveBytes > freeBytes
 
+/**
+ * 一个选中项在**进度统计**里的角色（纯数据，单测在 `TrashProgressTest`）。
+ *
+ * ## 这是防御性加固，不是用户可见缺陷的修复（2026-12-22 复核 R8）
+ *
+ * `TrashService.moveToTrashDetailed` 是 `internal` API，现有唯一调用方
+ * （`BrowserControllerFileOps.deleteSelected`）**已经**先把 `localOnly` / `remoteOnly` 分开，
+ * 所以「混合远端项」的入参在 App 里目前不可达。这里改的是 API 自身的语义正确性：
+ * 不变量应当是「不论调用方怎么传，进度都自洽」，
+ * 否则将来多一个调用点就会把整批 `total` 打成 -1（旧实现：远端项没有本地路径 → 异常吞成 null）。
+ */
+internal sealed interface TrashItemCount {
+    /** local 项：预枚举到的条目数（文件 / 目录 / 链接各算 1，与搬运口径一致）。 */
+    data class Local(val entries: Int) : TrashItemCount
+
+    /** local 项但枚举失败（路径不存在 / 权限 / IO 错）：整批 `total` 退回 -1。 */
+    data object LocalUnknown : TrashItemCount
+
+    /** 远端项：没有本地路径，**不参与**条目统计（由调用方单独直接删除）。 */
+    data object Remote : TrashItemCount
+}
+
+/**
+ * 本批进度总量（纯函数，单测钉住三件事）：
+ *  1. 只累加 local 项的条目数；
+ *  2. 任一 local 项枚举失败 → -1（既有语义：不假装知道总量）；
+ *  3. 全批都是远端项 / 空批 → 0（UI 的 `busyFraction` 对 `total <= 0` 走不定进度，等价于未知）。
+ *
+ * 配套不变量：`done` 只在 local 项上推进，因此恒有 `done <= total`（见 [progressNameOf] 的用法与
+ * `moveToTrashDetailed` 里远端项的处理）。远端项既不进 `total` 也不进 `done`。
+ */
+internal fun trashProgressTotal(items: List<TrashItemCount>): Int {
+    if (items.any { it is TrashItemCount.LocalUnknown }) return -1
+    return items.sumOf { (it as? TrashItemCount.Local)?.entries ?: 0 }
+}
+
+/**
+ * 进度文案里的名字：远端项明确标出来（"远端项，不参与条目统计"），
+ * 否则用户看到「已处理 3 项 / 共 5000」时无法理解为什么这个选中项没有计入。
+ *
+ * ⚠️ 远端项**不推进** `done`（2026-12-22 复核 R7）：它不在 `total` 里，推进 `done` 会让
+ * `done > total` —— 远端项排在前面时进度条先到 100%，然后还在继续搬东西。
+ */
+internal fun progressNameOf(uri: VfsUri, remoteCount: Int): String =
+    if (uri.scheme == "local") {
+        uri.name
+    } else if (remoteCount > 1) {
+        "${uri.name}（远端项，本批共 $remoteCount 项不参与条目统计）"
+    } else {
+        "${uri.name}（远端项，不参与条目统计）"
+    }
+
 /** 还原的真实结果：UI 需要区分「副本已经没了」和「原位置写不进去」。 */
 internal enum class TrashRestoreOutcome {
     RESTORED,
@@ -256,8 +308,10 @@ class TrashService(
      * 把选中项移入回收站（跨卷时复制 + 删源）。
      *
      * @param onProgress 逐条目进度：`done` = 已处理条目数（文件 / 目录 / 链接各算 1），
-     *   `total` = 开始前预枚举的条目总数（枚举失败时为 **-1**，调用方退化成「已处理 N 项」），
-     *   `name` = 当前条目名。回调在 IO 线程上、每个条目最多一次；它**不是**取消点
+     *   `total` = 开始前预枚举的**本批 local 项**条目总数（2026-12-22 审计 🔵：远端项不参与统计，
+     *   否则混一个远端项就会把整批打成未知）；**local 项**枚举失败时为 **-1**
+     *   （调用方退化成「已处理 N 项」），`name` = 当前条目名（远端项会带上「不参与条目统计」的标注）。
+     *   回调在 IO 线程上、每个条目最多一次；它**不是**取消点
      *   （真正的取消检查在下面每个条目前的 `ensureActive()`），但调用方在里面抛
      *   `CancellationException`（例如 `BusyReporter.report` 的 `ensureActive`）也会安全地取消整批。
      *
@@ -284,22 +338,34 @@ class TrashService(
             }
 
             // 逐条目进度：先按选中项预枚举条目数（几万条目的跨卷删除以前进度条完全不动）。
-            // 任一枚举失败 → 整批 total = -1（只报「已处理 N 项」，不假装知道总量）。
-            val counts = uris.map { uri ->
-                runCatching { countEntriesNoFollow(File(absolutePathOf(uri))) }.getOrNull()
+            //
+            // 2026-12-22 审计 🔵：**只统计本批 local 项**。旧实现对传入的每一项都调
+            // `absolutePathOf(uri)`，远端项没有本地路径、异常被吞成 null，于是「本地 5000 个条目 +
+            // 1 个远端项」整批 total 被打成 -1 —— 明明本地这边完全可枚举，进度条却只能显示
+            // 「已处理 N 项」。远端项单独计数（[remoteCount]），并在进度文案里区分开。
+            // 既有语义保持不变：**local 项**枚举失败时仍退回 -1（不假装知道总量）。
+            val itemCounts = uris.map { uri ->
+                if (uri.scheme != "local") {
+                    TrashItemCount.Remote
+                } else {
+                    runCatching { countEntriesNoFollow(File(absolutePathOf(uri))) }.getOrNull()
+                        ?.let { TrashItemCount.Local(it) }
+                        ?: TrashItemCount.LocalUnknown
+                }
             }
-            val total = if (counts.all { it != null }) counts.sumOf { it ?: 0 } else -1
+            val total = trashProgressTotal(itemCounts)
+            val remoteCount = itemCounts.count { it is TrashItemCount.Remote }
             var done = 0
             var itemCount = 0
             fun report(name: String) = onProgress(done, total, name)
             // 首帧就报一次（慢速枚举 / 大目录的第一个条目可能好几秒），名字取第一个选中项
-            report(uris.firstOrNull()?.name ?: "")
+            report(uris.firstOrNull()?.let { progressNameOf(it, remoteCount) } ?: "")
 
             try {
                 uris.forEachIndexed { index, uri ->
                     // 取消点③：每个选中项开始前（① 在复制/删除的逐条目循环里，② 在 indexMutex 之外由调用方保证）
                     currentCoroutineContext().ensureActive()
-                    itemCount = counts[index] ?: 0
+                    itemCount = (itemCounts[index] as? TrashItemCount.Local)?.entries ?: 0
                     // 这一条最终没能搬（跳过 / 拒绝 / 失败）时，也要把它的条目数记进 done，
                     // 否则进度条永远差一截，看起来像卡住。
                     fun advanceAll(name: String) {
@@ -308,7 +374,13 @@ class TrashService(
                         done += if (itemCount > 0) itemCount else 1
                         report(name)
                     }
-                    if (uri.scheme != "local") return@forEachIndexed advanceAll(uri.name)
+                    // 远端项：**不推进 done**（2026-12-22 复核 R7）。
+                    // 它不在 total 里（见 itemCounts），推进 done 会造成 done > total ——
+                    // 远端项排在前面时进度条先到 100% 然后还在继续搬（正是 R7 报的现象）。
+                    // 只更新文案，让用户知道这一项已经处理完。
+                    if (uri.scheme != "local") {
+                        return@forEachIndexed report(progressNameOf(uri, remoteCount))
+                    }
                     val originalPath = absolutePathOf(uri)
                     val src = File(originalPath)
                     if (!src.exists() && !src.isSymlinkNoFollow()) return@forEachIndexed advanceAll(src.name)

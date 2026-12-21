@@ -46,8 +46,23 @@ sealed class VfsException(message: String, val code: Int? = null, cause: Throwab
 
     class Io(message: String, cause: Throwable? = null) : VfsException(message, cause = cause)
 
-    class SourceCleanupFailed(val source: VfsUri, val target: VfsUri) :
-        VfsException("已复制但删除源失败：${source.displayPath}")
+    /**
+     * 已复制、但删除源失败。
+     *
+     * **MOVE 快路径靠它判断「源还在、目标已完整」**（`TransferTask` 的 `sourceCopied = true`），
+     * 所以「复制成功 + 删源失败」必须抛这个类型，抛 [Io] 会把语义丢掉（续传 / 断点判断会误判）。
+     *
+     * @param detail 额外上下文（各协议自己的数量 / 前缀，如「已复制 3 个对象到 s3://b/x/」）；
+     *   为空时文案与旧版一致，不破坏既有展示。
+     */
+    class SourceCleanupFailed(
+        val source: VfsUri,
+        val target: VfsUri,
+        detail: String? = null,
+    ) : VfsException(
+        "已复制但删除源失败：${source.displayPath}" +
+            (detail?.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: ""),
+    )
 
     class IllegalArgument(message: String) : VfsException(message)
 

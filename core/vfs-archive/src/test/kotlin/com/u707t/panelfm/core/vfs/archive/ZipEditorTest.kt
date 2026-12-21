@@ -197,6 +197,7 @@ class ZipEditorTest {
         val archive = ArchiveVfs(host, ArchiveVfs.ArchiveKind.ZIP, zip, env())
         try {
             archive.connect()
+            assertTrue("普通 zip（内嵌 APK 只是数据）不该被判定成安装包容器", !archive.looksLikeApk)
             ZipEditor(archive, memoryLocator(mem)).rewrite(rename = mapOf("app.apk" to "app2.apk"))
             val rewritten = File(dir, "rewritten.zip").apply { writeBytes(mem.content("/outer.zip")) }
             java.util.zip.ZipFile(rewritten).use { zf ->
@@ -204,6 +205,96 @@ class ZipEditorTest {
                 assertTrue("改名后旧名不应留下", zf.getEntry("app.apk") == null)
                 assertEquals(2, zf.size())
             }
+        } finally { archive.close(); dir.deleteRecursively() }
+    }
+
+    /**
+     * 内容嗅探（2026-12-22 复核 🔵2）：`a.apk` 改名成 `a.zip` 后扩展名判据失效，
+     * 但包内容还是安装包 —— 建索引时就要认出来，同样拒写。
+     */
+    @Test
+    fun `apk 改名成 zip 后仍按安装包拒写`() = runBlocking {
+        val dir = Files.createTempDirectory("zipedit-renamed").toFile()
+        val apk = File(dir, "a.apk")
+        ZipOutputStream(apk.outputStream()).use { out ->
+            out.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            out.write(ByteArray(64) { 1 })
+            out.closeEntry()
+            out.putNextEntry(ZipEntry("classes.dex"))
+            out.write(ByteArray(32) { 2 })
+            out.closeEntry()
+        }
+        // 只改名字，字节完全一致
+        val zip = File(dir, "a.zip").apply { writeBytes(apk.readBytes()) }
+        val before = zip.readBytes()
+        val host = VfsUri.of("mem", "one", "/a.zip")
+        val mem = MemoryVfs()
+        val archive = ArchiveVfs(host, ArchiveVfs.ArchiveKind.ZIP, zip, env())
+        try {
+            archive.connect()
+            assertTrue("清单 + dex 必须被认成安装包容器", archive.looksLikeApk)
+            val error = runCatching {
+                ZipEditor(archive, memoryLocator(mem)).rewrite(rename = mapOf("classes.dex" to "c2.dex"))
+            }.exceptionOrNull()
+            assertTrue("改名绕过必须被内容嗅探拦住，实际 ${error?.javaClass?.name}", error is VfsException.Unsupported)
+            assertTrue("文案复用安装包那条：${error?.message}", error?.message.orEmpty().contains("签名会失效"))
+            assertTrue("拒绝时不得回传", mem.files["/a.zip"] == null)
+            assertTrue("拒绝时原包字节不变", before.contentEquals(zip.readBytes()))
+        } finally { archive.close(); dir.deleteRecursively() }
+    }
+
+    /** 嵌套目录里的整棵 APK 目录树同样算「容器是安装包」（不然 rename 一层就绕过去了）。 */
+    @Test
+    fun `嵌套目录里的 APK 目录树也算安装包容器`() = runBlocking {
+        val dir = Files.createTempDirectory("zipedit-nested-apk").toFile()
+        val zip = File(dir, "bundle.zip")
+        ZipOutputStream(zip.outputStream()).use { out ->
+            out.putNextEntry(ZipEntry("payload/AndroidManifest.xml"))
+            out.write(ByteArray(48) { 3 })
+            out.closeEntry()
+            out.putNextEntry(ZipEntry("payload/classes.dex"))
+            out.write(ByteArray(24) { 4 })
+            out.closeEntry()
+            out.putNextEntry(ZipEntry("readme.txt"))
+            out.write("hi".toByteArray())
+            out.closeEntry()
+        }
+        val host = VfsUri.of("mem", "one", "/bundle.zip")
+        val mem = MemoryVfs()
+        val archive = ArchiveVfs(host, ArchiveVfs.ArchiveKind.ZIP, zip, env())
+        try {
+            archive.connect()
+            assertTrue("同一目录下清单 + dex 必须被认出来", archive.looksLikeApk)
+            val error = runCatching {
+                ZipEditor(archive, memoryLocator(mem)).rewrite(remove = setOf("readme.txt"))
+            }.exceptionOrNull()
+            assertTrue("嵌套 APK 目录树必须拒写，实际 ${error?.javaClass?.name}", error is VfsException.Unsupported)
+        } finally { archive.close(); dir.deleteRecursively() }
+    }
+
+    /** v1 签名（`META-INF 下的 .SF 签名文件`）是第二条判据：清单在但 dex 缺失的畸形包也要认出来。 */
+    @Test
+    fun `只有签名文件的安装包也能认出来`() = runBlocking {
+        val dir = Files.createTempDirectory("zipedit-sf").toFile()
+        val zip = File(dir, "signed.zip")
+        ZipOutputStream(zip.outputStream()).use { out ->
+            out.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            out.write(ByteArray(40) { 5 })
+            out.closeEntry()
+            out.putNextEntry(ZipEntry("META-INF/CERT.SF"))
+            out.write(ByteArray(16) { 6 })
+            out.closeEntry()
+        }
+        val host = VfsUri.of("mem", "one", "/signed.zip")
+        val mem = MemoryVfs()
+        val archive = ArchiveVfs(host, ArchiveVfs.ArchiveKind.ZIP, zip, env())
+        try {
+            archive.connect()
+            assertTrue("清单 + META-INF 下的 .SF 签名文件 必须被认出来", archive.looksLikeApk)
+            val error = runCatching {
+                ZipEditor(archive, memoryLocator(mem)).rewrite(rename = mapOf("AndroidManifest.xml" to "M.xml"))
+            }.exceptionOrNull()
+            assertTrue("v1 签名包必须拒写，实际 ${error?.javaClass?.name}", error is VfsException.Unsupported)
         } finally { archive.close(); dir.deleteRecursively() }
     }
 

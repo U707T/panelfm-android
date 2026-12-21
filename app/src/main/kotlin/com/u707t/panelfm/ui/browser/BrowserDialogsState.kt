@@ -5,8 +5,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.u707t.panelfm.core.model.TransferOp
 import com.u707t.panelfm.core.vfs.FileMetadata
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Job
 
 /**
  * DualPaneScreen 的屏幕局部 UI 状态（重审 🔴1b 拆分产物）。
@@ -42,37 +40,14 @@ internal class BrowserDialogsState {
     var filterInput by mutableStateOf(false)
     var showTypeFilter by mutableStateOf(false)
 
-    // 搜索（对话框 + 结果 + 二次确认）
+    // 搜索：这里只留**对话框开关**（屏幕级 UI 状态）。
+    // 搜索作业 / 结果 / 代次 / 细化关键字全部搬到应用级的 BrowserController.search
+    // （见 BrowserSearchStore.kt）—— 挂在这里会随页面销毁一起丢失（审计 🟡）。
     var showSearch by mutableStateOf(false)
-    var searchResults by mutableStateOf<List<FileMetadata>?>(null)
+    /** 结果对话框是否打开（屏幕级；返回浏览页后默认关着，由 ⋮ 菜单重新打开）。 */
     var searchResultsOpen by mutableStateOf(false)
-    var searchResultsDismissed by mutableStateOf(false)
-    var searching by mutableStateOf(false)
-    var searchStopped by mutableStateOf(false)
-    /** 不参与重组：只在「停止 / 新搜索」时取消用；放 state 里会让每次搜索都多一次全屏重组 */
-    var searchJob: Job? = null
-    /**
-     * 搜索代次：旧协程被取消后仍会跑完 catch 块的几行，只有当前代次允许写 UI 状态。
-     * 旧实现没有这层隔离，重搜时旧协程会把 `searching` 置 false，新搜索在根目录就被掐断。
-     *
-     * `@Volatile`：`isCancelled` 在内容搜索的 IO 线程上读它，「停止」必须立刻可见。
-     */
-    @Volatile
-    var searchGeneration: Int = 0
-    var searchFailedDirs by mutableStateOf(0)
-    var searchContentFailures by mutableStateOf(0)
+    /** 「在当前结果中搜索」输入框是否打开（屏幕级）。 */
     var refineInput by mutableStateOf(false)
-    /**
-     * 「在当前结果中搜索」的细化关键字（审计 🟡2）。
-     *
-     * 为什么必须是状态、而不是点确认时 filter 一次：[searchResults] 会被后续 `onPartial`
-     * 与最终快照整体换掉，一次性 filter 的结果随即被覆盖，列表里又冒出不符合关键字的条目。
-     * 现在只在渲染/派生处过滤（见 [refinedSearchResults]），新到的批次同样受约束。
-     */
-    var refineQuery by mutableStateOf("")
-    var searchAsk by mutableStateOf<Pair<Int, CompletableDeferred<Boolean>>?>(null)
-    /** 本次搜索的起点路径（结果行显示相对路径用） */
-    var searchRootPath by mutableStateOf<String?>(null)
 
     // 单窗口操作（长按「复制/移动 ->」）
     var singleWindowOp by mutableStateOf<TransferOp?>(null)
@@ -126,20 +101,3 @@ internal fun BrowserDialogsState.startRename(items: List<FileMetadata>, inArchiv
         RenameDispatch.None -> Unit
     }
 }
-
-/**
- * 搜索结果**当前实际要显示的那批**：原始结果 + 细化关键字派生过滤（审计 🟡2）。
- *
- * 每次重组都重新算（列表本身不大，且 [refineQuery] 是 Compose 状态 → 关键字一变就重算），
- * 所以「边搜边细化」时新到的批次也自动受关键字约束，不会出现「条件失效」的结果混进列表。
- * 纯逻辑在 [refineResults]，单测在 `BrowserPureLogicTest`。
- */
-internal fun BrowserDialogsState.refinedSearchResults(
-    controller: BrowserController,
-    items: List<FileMetadata>? = searchResults,
-): List<FileMetadata>? = refineResults(
-    items = items,
-    query = refineQuery,
-    nameOf = { item -> item.name },
-    matches = { name, query -> controller.matchesSearch(name, query) },
-)

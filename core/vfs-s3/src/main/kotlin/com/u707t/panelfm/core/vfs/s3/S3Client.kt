@@ -260,11 +260,39 @@ class S3Client(private val cfg: S3Config) {
         }
     }
 
-    suspend fun openGet(bucket: String, key: String, offset: Long = 0L): Response {
-        val headers = if (offset > 0) mapOf("Range" to "bytes=$offset-") else emptyMap()
+    /**
+     * 打开 GET 响应流（顺序读 / 续读）。
+     *
+     * @param offset 起始偏移（>0 时发 `Range: bytes=<offset>-`）
+     * @param ifMatch 条件续读：首读拿到的 ETag（`If-Match`）。命中失败时服务端回 412 ——
+     *   说明对象在两代 GET 之间被改写，**绝不能再把新内容接在旧内容后面**
+     * @param ifUnmodifiedSince 没有 ETag 时的退路：首读的 `Last-Modified`（`If-Unmodified-Since`）
+     * @param preconditionFailedMessage 412 时给用户的文案（续读专用）
+     */
+    suspend fun openGet(
+        bucket: String,
+        key: String,
+        offset: Long = 0L,
+        ifMatch: String? = null,
+        ifUnmodifiedSince: String? = null,
+        preconditionFailedMessage: String? = null,
+    ): Response {
         require(offset >= 0L)
+        val headers = buildMap {
+            if (offset > 0) put("Range", "bytes=$offset-")
+            ifMatch?.let { put("If-Match", it) }
+            ifUnmodifiedSince?.let { put("If-Unmodified-Since", it) }
+        }
+        val conditional = ifMatch != null || ifUnmodifiedSince != null
         val r = execute("GET", bucket, key, extraHeaders = headers)
         try {
+            // 条件未命中：不是「读失败」，而是「对象换了」——按可执行的文案明确报错
+            if (conditional && r.code == 412) {
+                r.close()
+                throw VfsException.ProtocolError(
+                    preconditionFailedMessage ?: "对象已在服务端变化，请重新打开",
+                )
+            }
             check(r, bucket, key)
             if (offset > 0L) validateS3RangeResponse(r.code, r.header("Content-Range"), offset, Long.MAX_VALUE)
             return r

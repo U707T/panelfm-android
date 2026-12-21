@@ -3,6 +3,7 @@ package com.u707t.panelfm.ui.tasks
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.data.TaskRecord
 import com.u707t.panelfm.core.data.TaskRecordStatus
+import com.u707t.panelfm.core.model.ConflictPolicy
 import com.u707t.panelfm.core.model.TransferOp
 import com.u707t.panelfm.core.transfer.FailedItem
 import com.u707t.panelfm.core.transfer.FAILURES_KEPT
@@ -15,6 +16,22 @@ import com.u707t.panelfm.core.transfer.TransferRequest
  * 是两条容易在重排 UI 时改错的逻辑，独立出来可以在 CI 的 `testDebugUnitTest` 里钉住
  * （本机没有 Android SDK，Compose 里那段跑不了）。
  */
+
+/**
+ * 这条记录是不是「上次没跑完」—— 即跨进程/跨轮续跑场景（2026-12-22 审计 🔵）。
+ *
+ * 两种形态都算：
+ *  - [TaskRecord.resumable]（RUNNING / QUEUED / PAUSED / WAITING）：进程里还没结束；
+ *  - [TaskRecordStatus.INTERRUPTED]：上次进程被杀后被冷启动收敛出来的终态 —— 语义上仍是
+ *    「没跑完」，只是不再重复弹横幅（见 `TaskRecordStatus.INTERRUPTED` 的 KDoc）。
+ *
+ * 为什么重要：这种记录重跑时，**上一轮已经复制完成的目标文件全都存在**，而进程内的
+ * `completedItems` / `retainedFileTargets` 已随进程消失、`.part` 只覆盖「当前那个文件」。
+ * 于是每个已完成的文件都会命中「目标已存在」，默认 ASK 就变成 N 次冲突框点击 ——
+ * 而横幅还写着「从断点接着传」。所以这条路径的默认策略要降级成 SKIP（见 [rerunRequestOf]）。
+ */
+internal fun TaskRecord.isResumeRerun(): Boolean =
+    resumable || status == TaskRecordStatus.INTERRUPTED
 
 /**
  * 用一条历史记录重建「再来一次」的入队请求（Wave B · A2）。
@@ -30,6 +47,11 @@ import com.u707t.panelfm.core.transfer.TransferRequest
  *
  * ⚠️ 永远只由用户显式点击触发，不做自动重跑：自动重跑会在用户不知道的情况下
  * 覆盖目标（冲突策略是 ASK 时还会卡在无人处理的对话框上）。
+ *
+ * 冲突策略（2026-12-22 审计 🔵）：**续跑**（[isResumeRerun]）且记录里存的是「逐项询问」
+ * （[ConflictPolicy.ASK]，也就是默认值）时，改成 [ConflictPolicy.SKIP] —— 已存在的目标直接跳过，
+ * 不再逐个弹框；横幅/历史文案会写明「已存在的目标将跳过」。
+ * 只降级 ASK：用户当初**显式选过**覆盖 / 保留两者的任务仍照原样执行（不替用户改决定）。
  */
 internal fun rerunRequestOf(record: TaskRecord): TransferRequest? {
     if (record.sources.isEmpty()) return null
@@ -37,11 +59,17 @@ internal fun rerunRequestOf(record: TaskRecord): TransferRequest? {
     if (record.op == TransferOp.MOVE && record.status == TaskRecordStatus.DONE && record.failedCount == 0) {
         return null
     }
+    // 跨进程续跑：上个进程写好的目标都已经存在，ASK 会退化成 N 次点击（横幅却承诺「接着传」）。
+    val conflict = if (record.isResumeRerun() && record.conflict == ConflictPolicy.ASK) {
+        ConflictPolicy.SKIP
+    } else {
+        record.conflict
+    }
     return TransferRequest(
         sources = record.sources,
         destDir = dest,
         op = record.op,
-        conflict = record.conflict,
+        conflict = conflict,
         verify = record.verify,
         destinations = record.destinations,
     )
@@ -111,6 +139,29 @@ internal fun historySubtitle(record: TaskRecord): String {
         append("\n$time")
         // A1：历史里同样回看「实际校验结果」，不是只显示配置档位。
         append("\n校验：${record.verifyResultText()}")
+        // 2026-12-22 审计 🔵 + 复核 R3：「再来一次」对**没跑完**的记录怎么处理已存在的目标，
+        // 必须按这条记录存的策略分叉 —— 只写「将跳过」会对旧记录说谎（用户当初选过覆盖时实际会覆盖）。
+        resumeConflictNote(record)?.let { append("\n$it") }
         record.error?.takeIf { it.isNotBlank() }?.let { append("\n上次失败：$it") }
+    }
+}
+
+/**
+ * 续跑重跑时「已存在的目标怎么处理」的脚注（纯函数，单测钉住四种策略）。
+ *
+ * 为什么必须分叉（2026-12-22 复核 R3）：`rerunRequestOf` 只把**默认的 ASK** 降级成 SKIP，
+ * 用户当初显式选过的 OVERWRITE / KEEP_BOTH 会照原样执行。脚注若一律写「将跳过」，
+ * 对一条 OVERWRITE 记录就是反向说谎（实际会覆盖）。
+ *
+ * 返回 null = 不需要脚注（不是续跑记录，或状态本身已经说明一切）。
+ */
+internal fun resumeConflictNote(record: TaskRecord): String? {
+    if (!record.isResumeRerun()) return null
+    return when (record.conflict) {
+        // 默认策略：重跑时被降级成 SKIP（见 rerunRequestOf），所以连「不弹框」一起说清。
+        ConflictPolicy.ASK -> "重跑时已存在的目标将跳过（不弹冲突框）"
+        ConflictPolicy.SKIP -> "重跑时已存在的目标将跳过"
+        ConflictPolicy.OVERWRITE -> "重跑时已存在的目标将被覆盖"
+        ConflictPolicy.KEEP_BOTH -> "重跑时已存在的目标会保留两份"
     }
 }

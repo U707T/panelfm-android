@@ -91,6 +91,56 @@ class LocalVfsIncomingAuthorityTest {
 
     private fun incoming(path: String): VfsUri = VfsUri.of("local", LocalVolumes.AUTHORITY_INCOMING, path)
 
+    /**
+     * 写保护的**落点**判据（2026-12-22 复核 🔵3）。
+     *
+     * 旧实现只看 `uri.authority == incoming`：换一种**写法**（`..` 折返 / 用 `root` 卷给绝对路径）
+     * 就能绕过去 —— `VfsUri` 不折叠 `..`，而 `toFile` 直接拼路径，系统会把它解析进接收目录。
+     * 这里的目录布局刻意做成 `root/files` + `root/cache` 的兄弟关系，
+     * 才能真实复现 `local://app/../cache/incoming/x` 这种折返。
+     */
+    @Test
+    fun `路径折返或根卷写法落到接收目录时同样被拒`() = runBlocking {
+        val root = Files.createTempDirectory("panelfm-sibling").toFile()
+        val dirs = AppDirs(File(root, "files").absolutePath, File(root, "cache").absolutePath)
+        dirs.ensure()
+        val vfs = LocalVfs(
+            VfsEnv(
+                appDirs = dirs,
+                dispatchers = PanelDispatchers(Dispatchers.IO, Dispatchers.IO, Dispatchers.Default, Dispatchers.Default),
+            ),
+        )
+        try {
+            // ① authority 是「应用私有目录」，`..` 折返后落点 = cache/incoming
+            val sneaky = VfsUri.of("local", LocalVolumes.AUTHORITY_APP, "/../cache/incoming/evil.txt")
+            assertIncomingWriteDenied { vfs.openWrite(sneaky, 3, 0) }
+            assertFalse("被拒绝后不能落盘", File(dirs.incomingDir, "evil.txt").exists())
+
+            // ② 同形态的 mkdir / touch 也要拦
+            val sneakyDir = VfsUri.of("local", LocalVolumes.AUTHORITY_APP, "/../cache/incoming/sub")
+            assertIncomingWriteDenied { vfs.mkdir(sneakyDir) }
+            assertFalse("被拒绝后不能建目录", File(dirs.incomingDir, "sub").exists())
+            val sneakyTouch = VfsUri.of("local", LocalVolumes.AUTHORITY_APP, "/../cache/incoming/t.txt")
+            assertIncomingWriteDenied { vfs.touch(sneakyTouch) }
+            assertFalse("被拒绝后不能留空文件", File(dirs.incomingDir, "t.txt").exists())
+
+            // ③ `root` 卷直接给绝对路径（不需要 `..`）：落点在接收目录内也要拦
+            val absolute = VfsUri.of("local", LocalVolumes.AUTHORITY_ROOT, File(dirs.incomingDir, "abs.txt").absolutePath)
+            assertIncomingWriteDenied { vfs.openWrite(absolute, 1, 0) }
+            assertFalse("被拒绝后不能落盘", File(dirs.incomingDir, "abs.txt").exists())
+
+            // ④ 反向：折返到 cache 里但**不在** incoming 下（缓存缩略图）必须照旧允许
+            val thumbs = VfsUri.of("local", LocalVolumes.AUTHORITY_APP, "/../cache/thumbs/ok.png")
+            val writer = vfs.openWrite(thumbs, 1, 0)
+            writer.write(byteArrayOf(7), 0, 1)
+            writer.commit()
+            writer.close()
+            assertTrue("非接收目录的缓存路径必须可写", File(dirs.cacheDir, "thumbs/ok.png").isFile)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     /** 断言抛出的就是「缓存目录」这条用户可见文案，而不是别的失败（权限/IO 之类）。 */
     private fun assertIncomingWriteDenied(block: suspend () -> Unit) = runBlocking {
         try {

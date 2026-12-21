@@ -203,13 +203,8 @@ class SftpVfs(
                     val existing = try {
                         client.lstat(current)
                     } catch (e: SftpException) {
-                        if (e.status == SftpConstants.SSH_FX_NO_SUCH_FILE ||
-                            e.status == SftpConstants.SSH_FX_NO_SUCH_PATH
-                        ) {
-                            null
-                        } else {
-                            throw mapSftp(e, uri)
-                        }
+                        // 「不存在」的判断走共享口径（sftpFailureKind），别再内联一份状态码比较
+                        if (sftpFailureKind(e.status) == SftpFailureKind.NotFound) null else throw mapSftp(e, uri)
                     }
                     if (existing == null || !isDir(existing) || isLink(existing)) {
                         if (createFailure != null) throw mapSftp(createFailure, uri)
@@ -550,19 +545,36 @@ internal fun sftpPermissionBits(attrs: SftpClient.Attributes): Int? =
     runCatching { attrs.permissions and 0xFFF }.getOrNull()?.takeIf { it != 0 }
 
 /**
+ * SFTP 状态码的语义类别（**两个入口共用**：`SftpVfs` 的文件操作与 `SftpSession` 的会话 / 通道）。
+ *
+ * 只有这里一份「状态码 → 语义」的定义，两边再各自渲染文案，避免改一处忘另一处
+ * （旧实现里 `SftpSession.mapError` 与 `SftpVfs.mapSftp` 是两套判断）。
+ */
+internal enum class SftpFailureKind { NotFound, Permission, Conflict, Quota }
+
+/** 状态码 → 语义类别；`null` = 该状态码没有更细语义（按普通错误处理）。 */
+internal fun sftpFailureKind(status: Int): SftpFailureKind? = when (status) {
+    SftpConstants.SSH_FX_NO_SUCH_FILE, SftpConstants.SSH_FX_NO_SUCH_PATH -> SftpFailureKind.NotFound
+    SftpConstants.SSH_FX_PERMISSION_DENIED -> SftpFailureKind.Permission
+    SftpConstants.SSH_FX_FILE_ALREADY_EXISTS -> SftpFailureKind.Conflict
+    SftpConstants.SSH_FX_NO_SPACE_ON_FILESYSTEM, SftpConstants.SSH_FX_QUOTA_EXCEEDED -> SftpFailureKind.Quota
+    else -> null
+}
+
+/**
  * SFTP 状态码 → 统一异常；状态码没有明确语义时返回 `null`（交给调用方按异常类型判断）。
  *
  * 抽成顶层纯函数是为了让「读流失败」与普通操作共用同一套状态口径：不存在的文件不能因为
  * 发生在 `read()` 里就变成网络错误。
  */
-internal fun sftpStatusFailure(status: Int, uri: VfsUri): VfsException? = when (status) {
-    SftpConstants.SSH_FX_NO_SUCH_FILE, SftpConstants.SSH_FX_NO_SUCH_PATH -> VfsException.NotFound(uri)
-    SftpConstants.SSH_FX_PERMISSION_DENIED -> VfsException.Permission("没有权限：${uri.displayPath}")
-    SftpConstants.SSH_FX_FILE_ALREADY_EXISTS -> VfsException.Conflict(uri)
-    SftpConstants.SSH_FX_NO_SPACE_ON_FILESYSTEM, SftpConstants.SSH_FX_QUOTA_EXCEEDED ->
-        VfsException.Quota("服务器空间不足")
-    else -> null
-}
+internal fun sftpStatusFailure(status: Int, uri: VfsUri): VfsException? =
+    when (sftpFailureKind(status)) {
+        SftpFailureKind.NotFound -> VfsException.NotFound(uri)
+        SftpFailureKind.Permission -> VfsException.Permission("没有权限：${uri.displayPath}")
+        SftpFailureKind.Conflict -> VfsException.Conflict(uri)
+        SftpFailureKind.Quota -> VfsException.Quota("服务器空间不足")
+        null -> null
+    }
 
 /**
  * 读流异常 → 统一口径（与 WebDAV `DavReader` 一致；S3 / SFTP / SMB / FTP 各有一份，改动请同步）。

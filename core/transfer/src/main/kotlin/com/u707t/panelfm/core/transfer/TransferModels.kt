@@ -6,6 +6,20 @@ import com.u707t.panelfm.core.model.TransferOp
 import com.u707t.panelfm.core.model.VerifyMode
 import com.u707t.panelfm.core.vfs.VfsUri
 
+/**
+ * 这个冲突策略是否需要**询问用户**：只有 [ConflictPolicy.ASK] 才问。
+ *
+ * 抽成函数是为了让「某条入队路径会不会弹冲突框」变成可断言的事实，而不只是引擎内部细节：
+ *  - 引擎侧：[TransferTask.decideConflict] 用它做「显式策略优先」的判定；
+ *  - UI 侧：`ui/tasks` 的「再来一次」在跨进程续跑时把 ASK 降级成 SKIP，
+ *    单测可以直接断言重建出来的请求 `!conflict.needsConflictPrompt()`
+ *    （否则只能是「看代码猜它不弹框」）。
+ *
+ * 2026-12-22 审计 🔵：进程被杀后重跑同一目录复制，上一轮已完成的每个目标都命中
+ * 「目标已存在」，ASK 于是变成 N 次点击 —— 而横幅还写着「从断点接着传」。
+ */
+fun ConflictPolicy.needsConflictPrompt(): Boolean = this == ConflictPolicy.ASK
+
 /** 一次跨窗格操作请求：源（可多个）+ 目标目录（另一窗格当前目录，实时取值）。 */
 data class TransferRequest(
     val sources: List<VfsUri>,

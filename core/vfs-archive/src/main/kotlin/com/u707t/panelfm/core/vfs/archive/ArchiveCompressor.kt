@@ -166,7 +166,8 @@ class ArchiveCompressor(private val locator: VfsLocator) {
         progress: ProgressCallback?,
         traversal: ArchiveTraversal,
     ) = withContext(Dispatchers.IO) {
-        val temp = File.createTempFile("panelfm-store-", ".zip")
+        // 临时产物落 cache/tmp/zipwork（进程被杀时的残留由 AppContainer 按龄回收）
+        val temp = ArchiveTempFiles.createFile("panelfm-store-", ".zip")
         try {
             var done = 0L
             ZipArchiveOutputStream(temp).use { out ->
@@ -201,7 +202,10 @@ class ArchiveCompressor(private val locator: VfsLocator) {
                 withContext(kotlinx.coroutines.NonCancellable) { runCatching { writer.abort() } }
                 throw e
             } finally { writer.close() }
-        } finally { temp.delete() }
+        } finally {
+            ArchiveTempFiles.release(temp)
+            temp.delete()
+        }
     }
 
     /** Refuse implicit replacement and self-containing output before any writer is opened. */
@@ -242,7 +246,7 @@ class ArchiveCompressor(private val locator: VfsLocator) {
         traversal: ArchiveTraversal,
     ) {
         val destVfs = locator.find(destFile) ?: throw VfsException.Unsupported("目标不可用")
-        val tmp = File.createTempFile("panelfm-7z-", ".7z")
+        val tmp = ArchiveTempFiles.createFile("panelfm-7z-", ".7z")
         try {
             withContext(Dispatchers.IO) {
                 val out = if (password != null) {
@@ -285,6 +289,7 @@ class ArchiveCompressor(private val locator: VfsLocator) {
                 throw e
             }
         } finally {
+            ArchiveTempFiles.release(tmp)
             runCatching { tmp.delete() }
         }
     }

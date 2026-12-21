@@ -135,13 +135,15 @@ internal fun BrowserMoreMenu(
             if (!hiddenSub) {
                 MtMenuRow(MtIcon.SYNC, "刷新") { showMoreMenu = false; controller.refresh(focusSide) }
                 MtMenuRow(MtIcon.SEARCH, "搜索") { showMoreMenu = false; showSearch = true }
-                // F13：结果被用户收起后，从这里重新打开（不再被中间结果自动弹回来）
-                if (searchResultsDismissed && searchResults != null) {
-                    // 计数用**派生过滤后**的条数：与打开后对话框里显示的列表一致（审计 🟡2）
-                    MtMenuRow(MtIcon.SEARCH, "搜索结果（${refinedSearchResults(controller)?.size ?: 0}）${if (searching) " · 搜索中" else ""}") {
+                // F13 + 审计 🟡：结果被用户收起、或页面被预览/编辑器顶掉再回来时，都从这里重开。
+                // 结果与「还在不在搜」都在应用级控制器里，所以离开页面后这一行依然出现（旧实现返回后结果已丢，
+                // 这里永远是空的）。计数与结果对话框 / 提示文案同源：controller.search.visible。
+                val searchRows by controller.search.visible.collectAsState()
+                val searchRunning by controller.search.searching.collectAsState()
+                if (searchMenuVisible(hasResults = searchRows != null, dialogOpen = searchResultsOpen)) {
+                    MtMenuRow(MtIcon.SEARCH, searchMenuLabel(searchRows?.size ?: 0, searchRunning)) {
                         showMoreMenu = false
                         searchResultsOpen = true
-                        searchResultsDismissed = false
                     }
                 }
                 MtMenuRow(MtIcon.SELECT_ALL, "全选") { showMoreMenu = false; controller.selectAll(focusSide) }

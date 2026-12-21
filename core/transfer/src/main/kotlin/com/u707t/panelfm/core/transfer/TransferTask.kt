@@ -970,7 +970,7 @@ class TransferTask internal constructor(
         // 显式策略优先（v2.8.10 复核 N7）：用户「全部跳过」或调用方指定 SKIP/OVERWRITE/KEEP_BOTH
         // 时不能被执行细节盖掉 —— 只有默认 ASK 才需要替用户做决定。
         val policy = appliedPolicy ?: request.conflict
-        if (policy != ConflictPolicy.ASK) return policy
+        if (!policy.needsConflictPrompt()) return policy
         // 快路径可能已写过一半的根：目标内容出自本次传输，直接覆盖，不再问一次
         // （否则「移动失败降级」会为引擎自己写的每个文件弹一次确认框，见 [retainedOverwriteRoots]）。
         if (retainedOverwriteRoots.any { isSameOrDescendant(source, it) }) return ConflictPolicy.OVERWRITE

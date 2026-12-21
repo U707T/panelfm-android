@@ -24,6 +24,7 @@ import com.u707t.panelfm.core.transfer.isFinished
 import com.u707t.panelfm.core.vfs.VfsEnv
 import com.u707t.panelfm.core.vfs.VfsRegistry
 import com.u707t.panelfm.core.vfs.copyTo
+import com.u707t.panelfm.core.vfs.deleteTreeNoFollow
 import com.u707t.panelfm.core.vfs.partNameOf
 import com.u707t.panelfm.core.vfs.local.LocalVfs
 import com.u707t.panelfm.core.vfs.ftp.FtpVfsFactory
@@ -68,6 +69,22 @@ class AppContainer(val app: Application) {
     val appDirs: AppDirs = AppDirs(app.filesDir.absolutePath, app.cacheDir.absolutePath).also { it.ensure() }
 
     /**
+     * 本容器构造时刻：启动期清理「上次进程留下的临时件」的唯一分界线。
+     *
+     * 比 `processStartedAt` 更早声明，纯粹是为了**初始化顺序**安全（[init] 里就要用）。
+     * 语义：mtime 早于它 = 上一个进程留下的；本进程正在用的文件由 `keep` 保护，与时间无关。
+     */
+    private val containerStartedAt = System.currentTimeMillis()
+
+    /** 归档长操作（整包重写 / 压缩）的临时目录：`cache/tmp/zipwork` */
+    private val zipWorkDir: java.io.File
+        get() = java.io.File(appDirs.tmpDir, com.u707t.panelfm.core.vfs.archive.ArchiveTempFiles.DIR_NAME)
+
+    /** APK 转换（合并 / 重签）的工作目录：`cache/tmp/apkwork` */
+    private val apkWorkDir: java.io.File
+        get() = java.io.File(appDirs.tmpDir, com.u707t.panelfm.core.apk.ApkTempFiles.DIR_NAME)
+
+    /**
      * 应用级协程作用域。
      *
      * ⚠️ 必须挂 [CoroutineExceptionHandler]：`SupervisorJob` 只保证「一个子作业失败不连坐兄弟」，
@@ -94,6 +111,11 @@ class AppContainer(val app: Application) {
     init {
         // 冷启动也执行一次缓存清理：不能只靠「下次再收文件」触发 7 天 / 512 MB 策略。
         runCatching { incoming.cleanupNow() }
+        // 长操作工作目录（整包重写 / 压缩 / APK 转换）固定到 cache/tmp 下的独立子目录。
+        // ⚠️ 启动阶段（主线程）**只建目录**：残留回收要删 GB 级 `convert-*`，
+        // 必须放在下面那个后台清理协程里（见 sweepWorkDirs 的注释）。
+        runCatching { com.u707t.panelfm.core.vfs.archive.ArchiveTempFiles.setRoot(zipWorkDir) }
+        runCatching { apkWorkDir.mkdirs() }
     }
 
     val env: VfsEnv = VfsEnv(
@@ -233,6 +255,43 @@ class AppContainer(val app: Application) {
     val locator = SessionLocator(this)
 
     /**
+     * 清掉长操作工作目录里**上一次进程留下的**残留（进程被杀时 `finally` 不执行，只能靠启动时收）。
+     *
+     * **必须跑在后台**：残留可能是 GB 级的 `convert-*` 目录，删起来要几秒到几十秒，
+     * 放主线程就是 ANR（调用点只有启动后 5 秒的那个清理协程，一次性）。
+     *
+     * **判据是「本进程启动前」**（`mtime < containerStartedAt`），没有额外的天数额度：
+     * 进程被杀时 `finally` 不执行，留下的就是上一进程的这批；本进程正在用的文件由 `keep` 保护。
+     *
+     * **keep 语义**：传模块自己登记的「本进程正在用」的路径集合
+     * （`ArchiveTempFiles.activePaths()` / `ApkTempFiles.activePaths()`）。命中即跳过 ——
+     * 正在重写的整包副本、正在转换的 `convert-*` 目录绝不能删。
+     * 进程被杀后新进程的 active 集合是空的，那批残留正是要清掉的。
+     *
+     * 为什么不直接调 `sweepStaleFiles`：它只对**顶层条目**做 `delete()`，
+     * 而 APK 转换的工作目录是非空目录（`delete()` 必然失败）；这里用
+     * [com.u707t.panelfm.core.vfs.deleteTreeNoFollow]（**不跟随符号链接**）。
+     */
+    private fun sweepWorkDirs(): Int {
+        val cutoff = containerStartedAt
+        fun sweep(dir: java.io.File, keep: Set<String>): Int {
+            var removed = 0
+            runCatching {
+                dir.listFiles()?.forEach { entry ->
+                    if (entry.absolutePath in keep) return@forEach
+                    if (entry.lastModified() >= cutoff) return@forEach
+                    if (runCatching { entry.deleteTreeNoFollow() }.getOrDefault(false)) removed++
+                }
+            }
+            return removed
+        }
+        val removed = sweep(zipWorkDir, com.u707t.panelfm.core.vfs.archive.ArchiveTempFiles.activePaths()) +
+            sweep(apkWorkDir, com.u707t.panelfm.core.apk.ApkTempFiles.activePaths())
+        if (removed > 0) Logx.i("AppContainer", "swept $removed stale work item(s) in ${zipWorkDir.name}/${apkWorkDir.name}")
+        return removed
+    }
+
+    /**
      * 断点记录删除 / 过期时清理目标目录里的 `.part` 半截文件（v2.7.6，审计 🟡4）。
      *
      * 旧实现删除记录只删数据库行，`.part` 变成无主残片：默认「不显示隐藏文件」下
@@ -341,7 +400,8 @@ class AppContainer(val app: Application) {
      * 既没用也不安全。工作目录放 cache/tmp，转换结束即删。
      */
     val apkConvert = com.u707t.panelfm.core.apk.ApksToApk(
-        workRoot = java.io.File(appDirs.tmpDir),
+        // 中间产物放 cache/tmp/apkwork（独立子目录：进程被杀后的残留能整体识别并回收）
+        workRoot = apkWorkDir,
         signingKeyDir = java.io.File(app.noBackupFilesDir, "apk-signing"),
     )
 
@@ -521,7 +581,8 @@ class AppContainer(val app: Application) {
                 fun sweep(dir: String, vararg prefixes: String) {
                     java.io.File(dir).listFiles()?.forEach { f ->
                         if (prefixes.any { f.name.startsWith(it) } && f.lastModified() < cutoff) {
-                            runCatching { f.deleteRecursively() }
+                            // 不跟随符号链接：残留目录里如果有链接，别顺着删到用户目录去
+                            runCatching { f.deleteTreeNoFollow() }
                         }
                     }
                 }
@@ -529,6 +590,9 @@ class AppContainer(val app: Application) {
                 sweep(appDirs.cacheDir, "panelfm-export-")
                 // 压缩包整包缓存（v2.7.6，审计 🟡12）：单独目录 + 3 天窗口，避免只增不减
                 runCatching { sweepStaleFiles(java.io.File(appDirs.tmpDir, "archives")) }
+                // 长操作工作目录（整包重写 / 压缩 / APK 转换）的残留回收：只清「本进程启动前」的，
+                // keep 跳过正在用的目标。放在这个一次性后台协程里跑（主线程只做过 mkdirs）
+                runCatching { sweepWorkDirs() }
             }
         }
         // 定期回收空闲网络会话

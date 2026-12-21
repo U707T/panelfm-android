@@ -246,3 +246,54 @@ internal fun trashDeleteSummary(
     trashed == 0 -> "已删除 $remoteOnlyCount 项"
     else -> "已删除 $sourceCount 项（其中 $trashed 项移入回收站）"
 }
+
+// ------------------------------------------------------------------------------------------------
+// 搜索的可见性 / 提示文案（审计 🟡「搜索随页面销毁而中断」的配套判定）
+//
+// 这些函数只吃「有没有结果 / 还在搜吗 / 对话框开着吗」，把「返回浏览页后该看到什么」钉死：
+//  - 还在搜 → 提示「搜索继续中（已找到 N 条）」，并且**不再自动弹窗**（用户是被打断离开的）；
+//  - 已完成 → ⋮ 菜单里「搜索结果」必须能重新打开（旧实现返回后结果已丢，那一行根本不出现）。
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * ⋮ 菜单里「搜索结果」这一行要不要出现。
+ *
+ * 有结果就该能重开（不管是不是刚被收起）；结果对话框正开着时不用再给入口。
+ */
+internal fun searchMenuVisible(hasResults: Boolean, dialogOpen: Boolean): Boolean =
+    hasResults && !dialogOpen
+
+/** ⋮ 菜单里那一行的文案：条数与结果对话框 / 提示文案**同源**（都来自细化后的显示列表）。 */
+internal fun searchMenuLabel(count: Int, searching: Boolean): String =
+    "搜索结果（$count）" + if (searching) " · 搜索中" else ""
+
+/** 返回浏览页时提示「还在搜」；条数与菜单 / 对话框同源。 */
+internal fun searchRunningNotice(count: Int): String =
+    "搜索继续中（已找到 $count 条）：可从 ⋮ →「搜索结果」重新打开"
+
+/** 搜索结束（或返回时发现已经结束）且结果对话框没开着时的提示。 */
+internal fun searchFinishedNotice(count: Int): String =
+    "搜索完成：$count 条（可从 ⋮ →「搜索结果」查看）"
+
+/**
+ * 达到上限 / 数量过多时的强制提示；null = 不用提示。
+ *
+ * [count] 用**原始**命中数（这条说的就是「撞到引擎上限」，与「当前显示多少行」无关）。
+ */
+internal fun searchCapNotice(capped: Boolean, stopped: Boolean, count: Int): String? = when {
+    capped -> "搜索结果达到上限（$count 条），请缩小搜索范围"
+    stopped && count >= 300 -> "搜索结果数量过多，已停止搜索"
+    else -> null
+}
+
+
+/**
+ * 搜索作业收尾时能否把结果写回状态。
+ *
+ * [captured] = 作业启动时捕获的代次，[current] = 此刻的代次。
+ *
+ * 每一次「新搜索 / 停止 / 清除搜索」都必须推进代次 —— **清除也要无条件推进**：
+ * 存在一个收尾窗口（作业已把 `searching` 置 false、但结果还没写回），此时点「清除搜索」
+ * 若只在 `searching == true` 时推进代次，这次写回就会把已清除的结果**复活**（审计 R9）。
+ */
+internal fun searchWriteAllowed(captured: Int, current: Int): Boolean = captured == current

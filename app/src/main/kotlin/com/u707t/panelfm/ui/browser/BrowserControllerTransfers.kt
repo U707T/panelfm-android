@@ -379,15 +379,28 @@ fun BrowserController.copyDiffNewer() {
     // 「没有较新的项」有两种原因：真的都同步了，或者时间未知被排除（FTP / 部分 WebDAV 不返回
     // 修改时间 → FolderDiff 不再把 -1 当最旧）。只说「没有较新的项」会让用户以为已经同步完成，
     // 于是再也不去手动处理那几项 —— 因此把未参与的条数直接拼进提示。
-    val unknownNote = if (diff.unknownTimes > 0) "（另有 ${diff.unknownTimes} 项时间未知未参与）" else ""
+    //
+    // 2026-12-22 审计 🔵：这段文案与 `FolderDiff.kt` 面板那句曾经不一致（状态条写「未参与」，
+    // 面板写「需手动确认哪边更新」）。**以面板为准**，这里逐字对齐；计数本身只有 FolderDiff 一处
+    // （`DiffResult.unknownTimes`），没有重复实现。将来若把面板文案抽成共享常量，两处一起换。
+    val unknownNote = if (diff.unknownTimes > 0) {
+        "另有 ${diff.unknownTimes} 项时间未知，未参与「只复制较新」" +
+            "（FTP / 部分 WebDAV 不返回修改时间，需手动确认哪边更新）。"
+    } else {
+        ""
+    }
     if (sources.isEmpty()) {
-        showStatus("没有较新的项$unknownNote")
+        showStatus(if (unknownNote.isEmpty()) "没有较新的项" else "没有较新的项。$unknownNote")
         return
     }
     val enqueued = enqueueDetailed(
         transferRequest(sources, diff.rightDir, TransferOp.COPY, ConflictPolicy.OVERWRITE),
     ) ?: return
-    if (!enqueued.merged) showStatus("已开始同步 ${sources.size} 个较新项$unknownNote")
+    if (!enqueued.merged) {
+        showStatus(
+            "已开始同步 ${sources.size} 个较新项" + if (unknownNote.isEmpty()) "" else "。$unknownNote",
+        )
+    }
 }
 
 // ------------------------------------------------------------------ 剪贴板（MT 每窗格 FAB）
