@@ -66,7 +66,11 @@ import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.local.LocalVolumes
 import com.u707t.panelfm.ui.browser.MessageDialog
+import com.u707t.panelfm.ui.connections.connectionLabel
+import com.u707t.panelfm.ui.connections.deleteConnectionGuarded
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.u707t.panelfm.ui.browser.open
 import com.u707t.panelfm.core.ui.ClaudeDropdownMenu
 import com.u707t.panelfm.core.ui.ClaudeMenuItem
@@ -458,13 +462,26 @@ fun HomeScreen(
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("删除连接") },
-            text = { Text("确定删除「${config.name.ifBlank { config.host }}」？口令也会一并清除。") },
+            // 说清后果：书签 / 路径历史 / 标签页引用会一起删（DAO 同事务级联）；
+            // 主机指纹不级联（属于主机，不属于连接），需要时去编辑页清。
+            text = {
+                Text(
+                    "确定删除「${connectionLabel(config)}」？口令与相关书签会一并移除" +
+                        "（路径历史、标签页引用同样清除）。主机指纹不会随之删除，需要时可在编辑页" +
+                        "「忘记主机指纹」清除。",
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     scope.launch {
-                        container.disconnectConnection(config)
-                        container.connectionDao.delete(config.id)
-                        container.reloadConnections()
+                        // 断开失败不能挡住删除：这一步只是尽量释放会话
+                        runCatching { container.disconnectConnection(config) }
+                        val outcome = withContext(Dispatchers.IO) {
+                            deleteConnectionGuarded(config) { id -> container.connectionDao.delete(id) }
+                        }
+                        runCatching { container.reloadConnections() }
+                        // 唯一宿主的状态提示（成功也给一句：删除后列表会变，确认比沉默好）
+                        container.browser.showStatus(outcome.message)
                     }
                     deleteTarget = null
                 }) { Text("删除") }

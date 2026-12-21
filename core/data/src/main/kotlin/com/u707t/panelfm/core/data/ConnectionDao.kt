@@ -81,9 +81,37 @@ class ConnectionDao(private val db: PanelDb) {
         return db.writableDatabase.update("connection", config.toValues(includeCreatedAt = false), "id = ?", arrayOf(config.id.toString()))
     }
 
-    fun delete(id: Long) {
-        db.writableDatabase.delete("connection", "id = ?", arrayOf(id.toString()))
-        db.writableDatabase.delete("secret", "ref = ?", arrayOf(secretRef(id)))
+    /**
+     * 删除连接及其关联数据：配置、口令、书签、路径历史、标签页引用，**同一事务**。
+     *
+     * 为什么不能再只删两张表（审计 🟡3）：
+     *  - `bookmark.connection_id` / `path_history.connection_id` 留着指向一个不存在的连接：
+     *    书签点开必然失败，路径历史每次进入浏览器都会参与补全；删了重建还会被旧行“认领”。
+     *  - `tab_session.connection_id` 同理：冷启动恢复出来的标签页指向已删连接。
+     *  - 中途失败（磁盘满 / 库损坏）会留下「配置没了、口令还在」或反之的半态，因此收进事务。
+     *
+     * `known_host` **故意不级联**：主机指纹属于主机（host, port），不属于某一条连接；
+     * 两条连接指向同一台 NAS 时删掉一条就把指纹清掉，等于静默降级成重新 TOFU。
+     * 需要清除时由编辑页的「忘记主机指纹」显式执行（`HostKeyDao.forget`）。
+     *
+     * @return true = `connection` 行确实被删掉；false = 记录本就不存在（调用方按「已删除」处理即可）。
+     */
+    fun delete(id: Long): Boolean {
+        val database = db.writableDatabase
+        database.beginTransaction()
+        try {
+            val removed = database.delete("connection", "id = ?", arrayOf(id.toString()))
+            database.delete("secret", "ref = ?", arrayOf(secretRef(id)))
+            database.delete("bookmark", "connection_id = ?", arrayOf(id.toString()))
+            database.delete("path_history", "connection_id = ?", arrayOf(id.toString()))
+            // tab_session 在历史库里可能缺表（v8 迁移自愈失败会降级），缺表不该挡住删除：
+            // 主键是 (pane, tab_index)，与连接只是弱引用。
+            runCatching { database.delete("tab_session", "connection_id = ?", arrayOf(id.toString())) }
+            database.setTransactionSuccessful()
+            return removed > 0
+        } finally {
+            database.endTransaction()
+        }
     }
 
     fun touch(id: Long) {

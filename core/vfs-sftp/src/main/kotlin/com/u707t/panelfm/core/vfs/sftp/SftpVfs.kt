@@ -57,6 +57,7 @@ class SftpVfs(
         rangeWrite = true,
         resumable = Resumability.RANGE,
         permissions = true,
+        specialPermissions = true,     // 协议带完整 u32 mode：SUID/SGID/粘滞位可往返
         space = false,
         symlinks = true,
         recursiveDelete = false,       // 由本实现自己递归
@@ -178,7 +179,7 @@ class SftpVfs(
             size = if (dir) -1L else attrs.size,
             lastModified = mtime,
             mimeType = if (dir) null else MimeTypes.of(name.substringAfterLast('.', "")),
-            permissions = runCatching { attrs.permissions and 0x1FF }.getOrNull()?.takeIf { it != 0 },
+            permissions = sftpPermissionBits(attrs),
             owner = runCatching { attrs.owner }.getOrNull(),
             group = runCatching { attrs.group }.getOrNull(),
         )
@@ -279,7 +280,9 @@ class SftpVfs(
         val client = session.meta()
         withContext(env.dispatchers.vfs) {
             try {
-                client.setStat(uri.path, SftpClient.Attributes().apply { permissions = mode })
+                // 完整 12 位：含 SUID/SGID/粘滞（0o4000/0o2000/0o1000），只剥掉文件类型位。
+                // 旧实现读侧 `and 0x1FF` 会先丢特殊位，用户按「看到的 0755」点确定就静默改坏 4755。
+                client.setStat(uri.path, SftpClient.Attributes().apply { permissions = mode and 0xFFF })
             } catch (e: SftpException) {
                 throw mapSftp(e, uri)
             }
@@ -325,19 +328,26 @@ class SftpVfs(
     // ------------------------------------------------------------------ 错误映射
 
     private fun mapSftp(e: Exception, uri: VfsUri): VfsException {
-        val status = (e as? SftpException)?.status
-        return when (status) {
-            SftpConstants.SSH_FX_NO_SUCH_FILE, SftpConstants.SSH_FX_NO_SUCH_PATH -> VfsException.NotFound(uri)
-            SftpConstants.SSH_FX_PERMISSION_DENIED -> VfsException.Permission("没有权限：${uri.displayPath}")
-            SftpConstants.SSH_FX_FILE_ALREADY_EXISTS -> VfsException.Conflict(uri)
-            SftpConstants.SSH_FX_NO_SPACE_ON_FILESYSTEM, SftpConstants.SSH_FX_QUOTA_EXCEEDED ->
-                VfsException.Quota("服务器空间不足")
-            else -> when (e) {
-                is VfsException -> e
-                is IOException -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, e.message ?: "SFTP 错误", e)
-                else -> VfsException.ProtocolError(e.message ?: "SFTP 错误", e)
-            }
+        // 状态码有明确语义时按协议口径（不存在 / 没权限 / 冲突 / 空间不足）
+        (e as? SftpException)?.let { sftpStatusFailure(it.status, uri)?.let { failure -> return failure } }
+        return when (e) {
+            is VfsException -> e
+            is IOException -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, e.message ?: "SFTP 错误", e)
+            else -> VfsException.ProtocolError(e.message ?: "SFTP 错误", e)
         }
+    }
+
+    /** 读流失败 → 会话 [VfsState.Error]（只对网络类失败；认证 / 配额 / 不存在不动会话状态）。 */
+    private fun publishReadFailure(failure: VfsException) {
+        if (failure !is VfsException.Network) return
+        _state.value = VfsState.Error(
+            failure.message?.takeIf { it.isNotBlank() } ?: failure.userMessage,
+        )
+    }
+
+    /** 读到字节 → 从 Error 恢复 Ready（Idle / Connecting 保持不变）。 */
+    private fun markReadSuccess() {
+        if (_state.value is VfsState.Error) _state.value = VfsState.Ready
     }
 
     /** 随机访问读：独立 channel + handle，按 offset 读（天然支持续传与流媒体）。 */
@@ -358,25 +368,45 @@ class SftpVfs(
         }
 
         override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-            ensureOpen()
-            val n = withContext(env.dispatchers.vfs) {
-                channel!!.read(handle!!, pos, buffer, offset, length)
+            val n = try {
+                ensureOpen()
+                withContext(env.dispatchers.vfs) {
+                    channel!!.read(handle!!, pos, buffer, offset, length)
+                }
+            } catch (e: Exception) {
+                // 原始 channel 异常不能直接抛给 UI：归一成中文文案并同步会话状态
+                throw readFailure(e)
             }
-            if (n > 0) pos += n
+            if (n > 0) {
+                pos += n
+                markReadSuccess()
+            }
             return n
         }
 
-        override suspend fun readFullyAt(position: Long, length: Int): ByteArray = withContext(env.dispatchers.vfs) {
-            ensureOpen()
-            val out = ByteArray(length)
-            var read = 0
-            while (read < length) {
-                val n = channel!!.read(handle!!, position + read, out, read, length - read)
-                if (n <= 0) break
-                read += n
+        override suspend fun readFullyAt(position: Long, length: Int): ByteArray {
+            val bytes = try {
+                withContext(env.dispatchers.vfs) {
+                    ensureOpen()
+                    val out = ByteArray(length)
+                    var read = 0
+                    while (read < length) {
+                        val n = channel!!.read(handle!!, position + read, out, read, length - read)
+                        if (n <= 0) break
+                        read += n
+                    }
+                    if (read == length) out else out.copyOf(read)
+                }
+            } catch (e: Exception) {
+                throw readFailure(e)
             }
-            if (read == length) out else out.copyOf(read)
+            if (bytes.isNotEmpty()) markReadSuccess()
+            return bytes
         }
+
+        /** 读异常归一 + 同步会话状态（状态码语义 / 认证 / 配额等原样保留）。 */
+        private fun readFailure(e: Exception): VfsException =
+            sftpReadFailure(e, uri).also { publishReadFailure(it) }
 
         private suspend fun ensureOpen() {
             if (handle != null) return
@@ -506,3 +536,55 @@ class SftpVfs(
  * 让持锁方先因读超时失败并释放锁，等待方再放弃：同值会在「锁即将释放」的瞬间判定失败。
  */
 private const val META_WAIT_GRACE_MS = 7_000L
+
+/**
+ * SFTP 权限位 → [com.u707t.panelfm.core.vfs.FileMetadata.permissions]。
+ *
+ * **必须保留 12 位**（含 SUID 0o4000 / SGID 0o2000 / 粘滞 0o1000）：旧实现 `and 0x1FF` 只剩 9 位，
+ * 用户在权限对话框看到 0755、直接点确定，`setStat` 就把服务器上的 4755 清成了 0755，
+ * 界面还报「权限已修改」。协议里 mode 是完整 u32，没有任何理由丢位。
+ *
+ * @return 权限位；为 0 或取不到时返回 `null`（调用方据此不显示权限列）
+ */
+internal fun sftpPermissionBits(attrs: SftpClient.Attributes): Int? =
+    runCatching { attrs.permissions and 0xFFF }.getOrNull()?.takeIf { it != 0 }
+
+/**
+ * SFTP 状态码 → 统一异常；状态码没有明确语义时返回 `null`（交给调用方按异常类型判断）。
+ *
+ * 抽成顶层纯函数是为了让「读流失败」与普通操作共用同一套状态口径：不存在的文件不能因为
+ * 发生在 `read()` 里就变成网络错误。
+ */
+internal fun sftpStatusFailure(status: Int, uri: VfsUri): VfsException? = when (status) {
+    SftpConstants.SSH_FX_NO_SUCH_FILE, SftpConstants.SSH_FX_NO_SUCH_PATH -> VfsException.NotFound(uri)
+    SftpConstants.SSH_FX_PERMISSION_DENIED -> VfsException.Permission("没有权限：${uri.displayPath}")
+    SftpConstants.SSH_FX_FILE_ALREADY_EXISTS -> VfsException.Conflict(uri)
+    SftpConstants.SSH_FX_NO_SPACE_ON_FILESYSTEM, SftpConstants.SSH_FX_QUOTA_EXCEEDED ->
+        VfsException.Quota("服务器空间不足")
+    else -> null
+}
+
+/**
+ * 读流异常 → 统一口径（与 WebDAV `DavReader` 一致；S3 / SFTP / SMB / FTP 各有一份，改动请同步）。
+ *
+ * `TransferTask` 用 `(e as? VfsException)?.userMessage ?: e.message` 生成失败原因：
+ * 旧实现把 `channel.read(...)` 的原始 IOException 直接抛出去，用户看到「Connection reset」
+ * 这类英文 socket 文案，顶部会话状态还停在「就绪」。
+ *
+ * 规则：取消原样透传；状态码 / 已是 [VfsException] 的语义先保留；超时 →
+ * [VfsException.Network.Kind.TIMEOUT]，其余 IO → UNREACHABLE，文案「读取中断：…，可重试」；
+ * 非 IO 的意外异常 → 协议错误（不冒充网络问题）。
+ */
+internal fun sftpReadFailure(e: Exception, uri: VfsUri): VfsException {
+    if (e is kotlinx.coroutines.CancellationException) throw e
+    if (e is VfsException) return e
+    if (e is SftpException) sftpStatusFailure(e.status, uri)?.let { return it }
+    val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+    if (e is java.net.SocketTimeoutException || detail.contains("timed out", ignoreCase = true)) {
+        return VfsException.Network(VfsException.Network.Kind.TIMEOUT, "读取中断：$detail，可重试", e)
+    }
+    if (e is IOException) {
+        return VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "读取中断：$detail，可重试", e)
+    }
+    return VfsException.ProtocolError("读取中断：$detail", e)
+}

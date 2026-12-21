@@ -93,6 +93,36 @@ fun TrashScreen(container: AppContainer, onBack: () -> Unit) {
     // 比普通删除（有确认框）还少一道确认，而这两处恰恰不可逆。
     var confirmPurgeAll by remember { mutableStateOf(false) }
     var purgeTarget by remember { mutableStateOf<TrashService.Entry?>(null) }
+    // 审计 🔵：行点击曾**直接还原**（列表里最容易被误触的位置），而同页「彻底删除」反而有确认框。
+    // 现在点击只打开确认框，真正的还原入口在行内按钮上，两处破坏性/不可逆操作的确认语义对齐。
+    var restoreTarget by remember { mutableStateOf<TrashService.Entry?>(null) }
+
+    /** 执行还原并按真实结果提示（结果分支与 [TrashRestoreOutcome] 一一对应）。 */
+    fun performRestore(entry: TrashService.Entry) {
+        scope.launch {
+            // v2.8.10（审计 🟡4）：区分「副本没了」与「原位置不可写」，
+            // 旧实现一律显示后者，用户会一直重试一个永远不会成功的还原。
+            val outcome = container.trash.restoreResult(entry)
+            container.browser.refreshAll()
+            version++
+            container.browser.showStatus(
+                when (outcome) {
+                    TrashRestoreOutcome.RESTORED ->
+                        "已还原「${entry.name}」（原位置重名时自动改为「名称 (1)」）"
+                    // 审计 🟡：文件确实回来了，只是回收站里那份副本没删掉 —— 不能报成「还原失败」，
+                    // 否则用户会反复点击并在原位置堆出「名称 (1)」。
+                    TrashRestoreOutcome.RESTORED_SOURCE_REMAINS ->
+                        "已还原「${entry.name}」，但回收站里的副本未能清理（可稍后彻底删除）"
+                    TrashRestoreOutcome.PAYLOAD_MISSING ->
+                        "还原失败：回收站里的副本已不存在，请彻底删除该条目"
+                    TrashRestoreOutcome.INDEX_FAILED ->
+                        "还原失败：回收站索引写入失败，请重试"
+                    TrashRestoreOutcome.TARGET_UNWRITABLE ->
+                        "还原失败：原位置不可写（已清理未完成的副本，可修复后重试）"
+                },
+            )
+        }
+    }
 
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
         MtScreenTopBar(
@@ -142,27 +172,7 @@ fun TrashScreen(container: AppContainer, onBack: () -> Unit) {
                     items(entries, key = { it.id }) { entry ->
                         TrashRow(
                             entry = entry,
-                            onRestore = {
-                                scope.launch {
-                                    // v2.8.10（审计 🟡4）：区分「副本没了」与「原位置不可写」，
-                                    // 旧实现一律显示后者，用户会一直重试一个永远不会成功的还原。
-                                    val outcome = container.trash.restoreResult(entry)
-                                    container.browser.refreshAll()
-                                    version++
-                                    container.browser.showStatus(
-                                        when (outcome) {
-                                            TrashRestoreOutcome.RESTORED ->
-                                                "已还原「${entry.name}」（原位置重名时自动改为「名称 (1)」）"
-                                            TrashRestoreOutcome.PAYLOAD_MISSING ->
-                                                "还原失败：回收站里的副本已不存在，请彻底删除该条目"
-                                            TrashRestoreOutcome.INDEX_FAILED ->
-                                                "还原失败：回收站索引写入失败，请重试"
-                                            TrashRestoreOutcome.TARGET_UNWRITABLE ->
-                                                "还原失败：原位置不可写"
-                                        }
-                                    )
-                                }
-                            },
+                            onRestore = { restoreTarget = entry },
                             onPurge = { purgeTarget = entry },
                         )
                     }
@@ -218,12 +228,33 @@ fun TrashScreen(container: AppContainer, onBack: () -> Unit) {
             dismissButton = { TextButton(onClick = { purgeTarget = null }) { Text("取消") } },
         )
     }
+    // 还原确认（审计 🔵）：与「彻底删除」同一套二次确认节奏 —— 行点击不再直接搬到原位置。
+    restoreTarget?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { restoreTarget = null },
+            title = { Text("还原这一项？") },
+            text = {
+                Text(
+                    "还原到：${entry.originalPath}\n" +
+                        "原位置已有同名文件时不会覆盖，会改成「名称 (1)」。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    restoreTarget = null
+                    performRestore(entry)
+                }) { Text("还原") }
+            },
+            dismissButton = { TextButton(onClick = { restoreTarget = null }) { Text("取消") } },
+        )
+    }
 }
 
 /** 回收站列表的一行（A6 重构出来：排序 / 分组只是换数据顺序，不改行内动作）。 */
 @Composable
 private fun TrashRow(
     entry: TrashService.Entry,
+    /** 请求还原（打开确认框）；真正的还原在确认后执行。 */
     onRestore: () -> Unit,
     onPurge: () -> Unit,
 ) {
@@ -235,6 +266,10 @@ private fun TrashRow(
         onClick = onRestore,
         trailing = {
             Row {
+                // 行点击只打开确认框；真正的还原入口在这里（与右侧「彻底删除」并列）
+                TextButton(onClick = onRestore) {
+                    Text("还原", style = MaterialTheme.typography.labelSmall)
+                }
                 TextButton(onClick = onPurge) {
                     Text("彻底删除", style = MaterialTheme.typography.labelSmall)
                 }

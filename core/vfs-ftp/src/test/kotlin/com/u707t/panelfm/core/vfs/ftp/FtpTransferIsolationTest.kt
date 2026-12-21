@@ -25,6 +25,8 @@ class FtpTransferIsolationTest {
         var loginAccepted = true
         var connectFailure: Exception? = null
         var beforeLogin: (() -> Unit)? = null
+        /** 下载流工厂：默认 3 字节；断链用例换成第 N 次 read 抛 SocketException 的流。 */
+        var streamFactory: (() -> InputStream)? = null
         override fun connect(hostname: String, port: Int) {
             connected = true
             connectFailure?.let { throw it }
@@ -40,7 +42,8 @@ class FtpTransferIsolationTest {
         override fun logout() = true
         override fun mlistFile(path: String) = FTPFile().apply { size = 3 }
         override fun mlistDir(path: String) = arrayOf(FTPFile().apply { name = "existing"; type = FTPFile.FILE_TYPE })
-        override fun retrieveFileStream(path: String) = ByteArrayInputStream(byteArrayOf(1, 2, 3))
+        override fun retrieveFileStream(path: String): InputStream =
+            streamFactory?.invoke() ?: ByteArrayInputStream(byteArrayOf(1, 2, 3))
         override fun storeFileStream(path: String): java.io.OutputStream { stores++; return ByteArrayOutputStream() }
         override fun storeFile(path: String, input: InputStream): Boolean { stores++; return true }
         override fun completePendingCommand() = true
@@ -183,6 +186,59 @@ class FtpTransferIsolationTest {
             // 超时路径绝不能把锁留在别人手里：传输结束后建连必须照常成功
             vfs.connect()
             assertEquals(VfsState.Ready, vfs.state.value)
+        } finally { vfs.close() }
+    }
+
+    /**
+     * 审计 🟡：读流中断必须归一成 `VfsException.Network`（中文 + 可重试）并置会话 Error。
+     *
+     * 旧实现把 `stream.read()` 的原始 IOException 直接抛出去：`TransferTask` 用 `e.message`
+     * 生成失败原因 → 用户看到「Connection reset」，顶部状态还写着「就绪」。
+     */
+    @Test(timeout = 5000) fun readerMapsSocketResetToChineseNetworkErrorAndRecoversState() = runBlocking {
+        var reads = 0
+        val brokenStream = object : InputStream() {
+            override fun read(): Int = throw UnsupportedOperationException()
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                reads++
+                if (reads == 1) { b[off] = 7; return 1 }
+                throw java.net.SocketException("Connection reset")
+            }
+        }
+        val broken = Client().apply { streamFactory = { brokenStream } }
+        var useBroken = true
+        val vfs = vfs { if (useBroken) broken else Client() }
+        try {
+            vfs.connect()
+            assertEquals(VfsState.Ready, vfs.state.value)
+            val reader = vfs.openRead(VfsUri.of("ftp", "test", "/movie.mp4"))
+            try {
+                assertEquals("首次 read 应成功", 1, reader.read(ByteArray(1), 0, 1))
+                val failure = runCatching { reader.read(ByteArray(1), 0, 1) }.exceptionOrNull()
+                assertTrue("第 2 次 read 断链必须归一到 Network：$failure", failure is VfsException.Network)
+                val network = failure as VfsException.Network
+                assertEquals(VfsException.Network.Kind.UNREACHABLE, network.kind)
+                assertTrue("文案要说明读取中断可重试：${network.message}", network.message.orEmpty().contains("读取中断"))
+                assertFalse(
+                    "UI 文案不能出现英文 socket 原文：${network.userMessage}",
+                    network.userMessage.contains("reset", ignoreCase = true) ||
+                        network.userMessage.contains("Connection", ignoreCase = true),
+                )
+                assertTrue("必须保留 cause：${network.cause}", network.cause is java.net.SocketException)
+                assertTrue("网络失败后会话状态必须是 Error：${vfs.state.value}", vfs.state.value is VfsState.Error)
+            } finally {
+                reader.close()
+            }
+
+            // 网络恢复：新 reader 读到字节后，会话状态回到 Ready
+            useBroken = false
+            val healthy = vfs.openRead(VfsUri.of("ftp", "test", "/movie.mp4"))
+            try {
+                assertEquals(3, healthy.read(ByteArray(3), 0, 3))
+                assertEquals("读到字节后会话状态要回到 Ready", VfsState.Ready, vfs.state.value)
+            } finally {
+                healthy.close()
+            }
         } finally { vfs.close() }
     }
 }

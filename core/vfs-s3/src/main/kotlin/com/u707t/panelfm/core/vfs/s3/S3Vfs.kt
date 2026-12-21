@@ -309,6 +309,19 @@ class S3Vfs(
 
     // ------------------------------------------------------------------ 流
 
+    /** 读流失败 → 会话 [VfsState.Error]（只对网络类失败；认证 / 不存在等不动会话状态）。 */
+    private fun publishReadFailure(failure: VfsException) {
+        if (failure !is VfsException.Network) return
+        _state.value = VfsState.Error(
+            failure.message?.takeIf { it.isNotBlank() } ?: failure.userMessage,
+        )
+    }
+
+    /** 读到字节 → 从 Error 恢复 Ready（Idle / Connecting 保持不变）。 */
+    private fun markReadSuccess() {
+        if (_state.value is VfsState.Error) _state.value = VfsState.Ready
+    }
+
     /** Range 读取：顺序流 + 任意位置读（流媒体验证过的工作方式） */
     private inner class S3Reader(private val bucket: String, private val key: String, start: Long) : VfsReader {
 
@@ -330,14 +343,36 @@ class S3Vfs(
         }
 
         override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int = withContext(env.dispatchers.vfs) {
-            ensureStream()
-            val active = stream!!; val n = readS3Cancellable({ closeStream() }) { active.read(buffer, offset, length) }
-            if (n > 0) pos += n
+            val n = try {
+                ensureStream()
+                val active = stream!!
+                readS3Cancellable({ closeStream() }) { active.read(buffer, offset, length) }
+            } catch (e: Exception) {
+                // 坏流留着也没用：下次 read 重新发 GET；原始 IOException 归一后再抛
+                closeStream()
+                throw readFailure(e)
+            }
+            if (n > 0) {
+                pos += n
+                markReadSuccess()
+            }
             n
         }
 
-        override suspend fun readFullyAt(position: Long, length: Int): ByteArray =
-            client.getBytes(bucket, key, offset = position, length = length.toLong())
+        override suspend fun readFullyAt(position: Long, length: Int): ByteArray {
+            val bytes = try {
+                client.getBytes(bucket, key, offset = position, length = length.toLong())
+            } catch (e: Exception) {
+                // 响应体读到一半断开时 OkHttp 抛的是原始 IOException（getBytes 只包了请求阶段）
+                throw readFailure(e)
+            }
+            if (bytes.isNotEmpty()) markReadSuccess()
+            return bytes
+        }
+
+        /** 读异常归一 + 同步会话状态（认证 / 不存在 / 配额等已有语义原样保留）。 */
+        private fun readFailure(e: Exception): VfsException =
+            s3ReadFailure(e).also { publishReadFailure(it) }
 
         private suspend fun ensureStream() {
             if (stream != null) return
@@ -452,4 +487,30 @@ class S3Vfs(
         /** 自定义下载域名的直链（播放/分享用） */
         fun directUrl(cfg: S3Config, bucket: String, key: String): String = S3Client.downloadUrl(cfg, bucket, key)
     }
+}
+
+/**
+ * 读流异常 → 统一口径（与 WebDAV `DavReader` 一致；S3 / SFTP / SMB / FTP 各有一份，改动请同步）。
+ *
+ * `S3Client` 只在**请求阶段**归一错误（HTTP 状态 / 连接失败）；响应体读到一半断开时
+ * OkHttp 抛的是原始 IOException，旧实现把它直接交给上层 —— `TransferTask` 用 `e.message`
+ * 生成失败原因，用户看到「unexpected end of stream」，顶部会话状态还写着「就绪」。
+ *
+ * 规则：取消原样透传；已是 [VfsException]（认证 / 不存在 / 协议错误）原样返回；
+ * 超时 → [VfsException.Network.Kind.TIMEOUT]，其余 IO → UNREACHABLE，文案「读取中断：…，可重试」；
+ * 非 IO 的意外异常 → 协议错误（不冒充网络问题）。
+ *
+ * 纯函数，无 Android 依赖 —— 可纯 JVM 单测（见 `S3ProtocolRegressionTest`）。
+ */
+internal fun s3ReadFailure(e: Exception): VfsException {
+    if (e is kotlinx.coroutines.CancellationException) throw e
+    if (e is VfsException) return e
+    val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+    if (e is java.net.SocketTimeoutException || detail.contains("timed out", ignoreCase = true)) {
+        return VfsException.Network(VfsException.Network.Kind.TIMEOUT, "读取中断：$detail，可重试", e)
+    }
+    if (e is IOException) {
+        return VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "读取中断：$detail，可重试", e)
+    }
+    return VfsException.ProtocolError("读取中断：$detail", e)
 }

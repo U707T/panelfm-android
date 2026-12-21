@@ -29,6 +29,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -70,7 +71,7 @@ import java.io.ByteArrayInputStream
  */
 private const val EPUB_HOST = "epub.panelfm"
 private const val EPUB_BASE_URL = "https://epub.panelfm/"
-private const val EPUB_MAX_ENTRY_BYTES = 8L * 1024 * 1024
+// 条目上限（正文 8 MB / 图片 12 MB）、mimeOfEntry 与超限文案在 EpubEntry.kt —— 纯函数，有隔离 JVM 单测
 
 /** 字号档 → CSS 百分比（基准 100% = 书的原字号）。 */
 private val EPUB_FONT_SCALE = listOf("85%", "100%", "120%", "145%")
@@ -158,6 +159,18 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
     var chapterProgress by remember(item.uri) { mutableFloatStateOf(0f) }
     // 用户是否已手动改过排版：设置读回来是异步的，读回前用户改了字号不能被旧值覆盖。
     var userAdjusted by remember(item.uri) { mutableStateOf(false) }
+    /** 第一条超限资源的主文案（null = 不占位）；措辞按类型（图片 / 正文）由纯函数给出 */
+    var overflowHint by remember(item.uri) { mutableStateOf<String?>(null) }
+    /**
+     * 本书累计超限资源数（**权威计数**在原子量里）：WebView 的 `shouldInterceptRequest`
+     * 可能并发调用，`overflowCount++` 这种读改写会丢计数；用 [java.util.concurrent.atomic.AtomicInteger]
+     * 递增，再把结果写进 snapshot 状态供界面显示。
+     */
+    val overflowCounter = remember(item.uri) { java.util.concurrent.atomic.AtomicInteger(0) }
+    /** 展示用的累计数：第一个只显示主文案，之后追加「另有 N 个资源超过上限未加载」 */
+    var overflowCount by remember(item.uri) { mutableIntStateOf(0) }
+    /** 用户点过「知道了」→ 不再弹（同一本书只打扰一次），但计数仍然继续 */
+    var overflowDismissed by remember(item.uri) { mutableStateOf(false) }
 
     // 排版偏好独立读取；阅读位置与书籍一起就绪后才显示正文。
     LaunchedEffect(item.uri) {
@@ -180,8 +193,9 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
                     withContext(Dispatchers.IO) {
                         val mounted = container.openArchive(item.uri)
                         val host = item.uri
-                        fun readText(path: String): String? = readArchiveEntry(mounted, host, path, EPUB_MAX_ENTRY_BYTES)
-                            ?.let { TextEncodings.decode(it).text }
+                        fun readText(path: String): String? =
+                            (readArchiveEntry(mounted, host, path) as? EntryRead.Read)
+                                ?.let { TextEncodings.decode(it.bytes).text }
 
                         val containerXml = readText("META-INF/container.xml")
                             ?: throw IllegalStateException("不是有效的 EPUB（缺少 META-INF/container.xml）")
@@ -272,6 +286,31 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
                 // 紧随其后的 EpubBottomBar 只能分到 maxHeight = 0 ——
                 // 字号 / 行距 / 主题三个按钮完全不可见、不可点（本版主打的排版功能整条不可达）。
                 // 对照：PdfScreen 的滚动区就用了 weight(1f)。
+                // 超限提示：压在正文上方而不是替换整页（资源没了但书还能读），同一本书只打扰一次。
+                // 计数而不是只报第一个：后面的超限图否则就是静默破图。
+                val hint = if (overflowDismissed) null else overflowHint
+                hint?.let { message ->
+                    val suffix = entryOverLimitSuffix(overflowCount)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (suffix == null) message else "$message（$suffix）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { overflowDismissed = true }) {
+                            Text("知道了", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
                 key(index, style) {
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         EpubWebView(
@@ -282,6 +321,13 @@ fun EpubScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit) 
                             initialProgress = chapterProgress,
                             onPageError = { pageError = it },
                             onProgress = { chapterProgress = it },
+                            onEntryTooLarge = { path ->
+                                // 回调来自 WebView 的 IO 线程：只写 snapshot 状态，读在组合线程，线程安全。
+                                // 计数走原子量：并发请求下「谁是第一个」也要唯一。
+                                val count = overflowCounter.incrementAndGet()
+                                overflowCount = count
+                                if (count == 1) overflowHint = entryOverLimitMessage(path)
+                            },
                         )
                     }
                 }
@@ -378,6 +424,8 @@ private fun EpubWebView(
     initialProgress: Float,
     onPageError: (String) -> Unit,
     onProgress: (Float) -> Unit,
+    /** 条目超限（大图被省略）→ 页面提示一次 */
+    onEntryTooLarge: (String) -> Unit = {},
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     // 页面是否已加载完成。加载前 contentHeight 还是 0/很小，
@@ -417,6 +465,7 @@ private fun EpubWebView(
                     host = host,
                     style = style,
                     onPageError = onPageError,
+                    onEntryTooLarge = onEntryTooLarge,
                     onPageFinished = {
                         pageLoaded = true
                         // 加载完成后恢复章内位置：改字号/行距/主题会重建 WebView，
@@ -454,6 +503,8 @@ private class EpubWebViewClient(
     private val style: PrefsStore.EpubStyle,
     private val onPageError: (String) -> Unit,
     private val onPageFinished: () -> Unit,
+    /** 条目超过上限（大图被省略）→ 页面给一次可见提示；旧实现当 404 静默丢掉 */
+    private val onEntryTooLarge: (String) -> Unit = {},
 ) : WebViewClient() {
 
     override fun onPageFinished(view: WebView, url: String?) {
@@ -471,20 +522,32 @@ private class EpubWebViewClient(
         val path = url.path.orEmpty().trimStart('/')
         if (path.isEmpty()) return notFound()
         return runCatching {
-            val bytes = readArchiveEntry(archive, host, path, EPUB_MAX_ENTRY_BYTES) ?: return notFound()
-            val mime = mimeOfEntry(path)
-            val textLike = mime.startsWith("text/") || mime == "application/xml" || mime == "image/svg+xml"
-            val body = if (textLike) {
-                // 编码识别 → 统一 UTF-8（中文 GBK 电子书不乱码）；页面里没有 JS，转码只做一次
-                var text = TextEncodings.decode(bytes).text
-                // 只给 HTML 注入排版 CSS（CSS / XML / SVG 注入会破坏其语法）
-                if (mime == "text/html") text = injectStyle(text, epubStyleCss(style))
-                text.toByteArray(Charsets.UTF_8)
-            } else {
-                bytes
+            when (val entry = readArchiveEntry(archive, host, path)) {
+                // 超限 ≠ 不存在：先告诉用户（本书累计一次 + 计数，见 EpubScreen 的 overflowCount），再给 413。
+                EntryRead.TooLarge -> {
+                    onEntryTooLarge(path)
+                    tooLarge(path)
+                }
+                EntryRead.Missing -> notFound()
+                is EntryRead.Read -> respond(path, entry.bytes)
             }
-            WebResourceResponse(mime, if (textLike) "utf-8" else null, 200, "OK", NO_STORE, ByteArrayInputStream(body))
         }.getOrElse { notFound() }
+    }
+
+    /** 正常响应：文本类先识别编码再转 UTF-8（中文 GBK 不乱码），HTML 额外注入排版 CSS */
+    private fun respond(path: String, bytes: ByteArray): WebResourceResponse {
+        val mime = mimeOfEntry(path)
+        val textLike = mime.startsWith("text/") || mime == "application/xml" || mime == "image/svg+xml"
+        val body = if (textLike) {
+            // 页面里没有 JS，转码只做一次
+            var text = TextEncodings.decode(bytes).text
+            // 只给 HTML 注入排版 CSS（CSS / XML / SVG 注入会破坏其语法）
+            if (mime == "text/html") text = injectStyle(text, epubStyleCss(style))
+            text.toByteArray(Charsets.UTF_8)
+        } else {
+            bytes
+        }
+        return WebResourceResponse(mime, if (textLike) "utf-8" else null, 200, "OK", NO_STORE, ByteArrayInputStream(body))
     }
 
     /** 书内锚点可跳；外链一律拦下（预览页不联网）。 */
@@ -504,6 +567,10 @@ private class EpubWebViewClient(
     private fun notFound(): WebResourceResponse =
         WebResourceResponse("text/plain", "utf-8", 404, "Not Found", NO_STORE, ByteArrayInputStream(ByteArray(0)))
 
+    /** 超过上限：413 + 空体（不给半张图，浏览器把它当加载失败 → 该处留空，正文照常） */
+    private fun tooLarge(path: String): WebResourceResponse =
+        WebResourceResponse(mimeOfEntry(path), null, 413, "Payload Too Large", NO_STORE, ByteArrayInputStream(ByteArray(0)))
+
     private companion object {
         val NO_STORE = mapOf(
             "Cache-Control" to "no-store, no-cache, must-revalidate",
@@ -513,39 +580,29 @@ private class EpubWebViewClient(
 }
 
 /**
- * 读压缩包内条目（顺序读，带上限与目录判断）；不存在 / 超限 / 是目录 → null。
+ * 读压缩包内条目（顺序读，带上限与目录判断），结果分**三态**：
+ * [EntryRead.Read] / [EntryRead.Missing] / [EntryRead.TooLarge]。
  *
- * 上限判定同样走 `readBounded`：压缩包条目（尤其 gz）的 size 常为 -1，
- * 旧实现只比 `meta.size > max`，等于对这类条目**完全不做上限检查**。
+ * 旧实现把「超限」也返回 null（= 404）：一张 9 MB 的扫描图在 WebView 里静默消失，
+ * 用户只知道「图没了」，没有任何提示。现在超限单独成态，由调用方给一次可见提示。
+ *
+ * 上限：图片走 [EPUB_MAX_IMAGE_BYTES]，其余 [EPUB_MAX_ENTRY_BYTES]（见 [entryReadLimit]）；
+ * 运行时仍由 `readBounded` 兜底 —— 压缩包条目（尤其 gz）的 size 常为 -1，
+ * 光比 `meta.size` 等于对这类条目完全不设限。
  */
-internal fun readArchiveEntry(archive: ArchiveVfs, host: VfsUri, path: String, max: Long): ByteArray? = runBlocking {
+internal fun readArchiveEntry(archive: ArchiveVfs, host: VfsUri, path: String): EntryRead = runBlocking {
     val uri = ArchiveVfs.uriFor(host, archive.kind, path)
-    val meta = runCatching { archive.stat(uri) }.getOrNull() ?: return@runBlocking null
-    if (meta.isDirectory || com.u707t.panelfm.core.common.definitelyExceeds(meta.size, max)) {
-        return@runBlocking null
-    }
+    val meta = runCatching { archive.stat(uri) }.getOrNull() ?: return@runBlocking EntryRead.Missing
+    if (meta.isDirectory) return@runBlocking EntryRead.Missing
+    // 已知大小就能当场判定超限（图片有单独的更大上限）
+    if (entryTooLarge(path, meta.size)) return@runBlocking EntryRead.TooLarge
+    val limit = entryReadLimit(path)
     val reader = archive.openRead(uri)
-    try {
-        com.u707t.panelfm.core.common.readBounded(max) { buf, off, len -> reader.read(buf, off, len) }
+    val bytes = try {
+        com.u707t.panelfm.core.common.readBounded(limit) { buf, off, len -> reader.read(buf, off, len) }
     } finally {
         runCatching { reader.close() }
     }
-}
-
-/** 书本内文件 → MIME（够用即可；渲染主要靠 WebView 自己按扩展名/内容判定） */
-internal fun mimeOfEntry(path: String): String = when (path.substringAfterLast('.', "").lowercase()) {
-    "xhtml", "html", "htm" -> "text/html"
-    "css" -> "text/css"
-    "xml", "ncx", "opf" -> "application/xml"
-    "svg" -> "image/svg+xml"
-    "png" -> "image/png"
-    "jpg", "jpeg" -> "image/jpeg"
-    "gif" -> "image/gif"
-    "webp" -> "image/webp"
-    "bmp" -> "image/bmp"
-    "ttf" -> "font/ttf"
-    "otf" -> "font/otf"
-    "woff" -> "font/woff"
-    "woff2" -> "font/woff2"
-    else -> "application/octet-stream"
+    // readBounded 返回 null = 运行时真的超过了上限（size 未知的条目走这里）
+    if (bytes == null) EntryRead.TooLarge else EntryRead.Read(bytes)
 }

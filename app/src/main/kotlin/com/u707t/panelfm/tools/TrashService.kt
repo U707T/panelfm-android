@@ -7,8 +7,10 @@ import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.copyTreeNoFollow
 import com.u707t.panelfm.core.vfs.deleteTreeNoFollow
 import com.u707t.panelfm.core.vfs.isSymlinkNoFollow
-import com.u707t.panelfm.core.vfs.local.LocalVfs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -18,19 +20,40 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
-/** A copied payload is recoverable before source cleanup starts. */
-internal enum class TrashCopyFinish { NOT_PUBLISHED, SOURCE_REMOVED, SOURCE_CLEANUP_FAILED }
-
 /**
  * @param recoverable 已进回收站、可还原的项数
  * @param sourceCleanupFailed 副本已保留但源清理不完整的项数
  * @param rejected 归属校验拒绝的项数（回收站目录本身 / 它的祖先 / 它内部的一项），这些项**没有被搬走**
+ * @param skippedNoSpace 因回收站所在卷空间不足而没搬的项数（源在不同卷时只能复制）
+ * @param firstFailureReason 第一处「没搬走」的原因（含条目名），供 UI 拼进提示；null = 没有可解释的失败
  */
 internal data class TrashMoveResult(
     val recoverable: Int,
     val sourceCleanupFailed: Int,
     val rejected: Int = 0,
+    val skippedNoSpace: Int = 0,
+    val firstFailureReason: String? = null,
 )
+
+/**
+ * 跨卷搬入回收站前预留的余量：不把目标卷写到最后 1 字节。
+ *
+ * 64 MB 量级：回收站自己的索引 / sidecar 与并发写入都要空间；预留越小越容易在复制途中撞
+ * ENOSPC，那时只能删掉半截副本，用户白等一场还看不到原因。
+ */
+internal const val TrashMinFreeReserveBytes: Long = 64L * 1024 * 1024
+
+/**
+ * 跨卷搬入回收站前的空间预检（纯函数，单测钉住）：`need + reserve > free` → true（跳过这条）。
+ *
+ * 拿不到可信可用空间（`freeBytes <= 0`；`File.usableSpace` 出错时返回 0）时**不拦**：
+ * 宁可试一次，也不要「因为读不到空间就永远删不掉」。与传输引擎的 `spaceCheckOutcome` 同口径。
+ */
+internal fun trashCopyLacksSpace(
+    needBytes: Long,
+    freeBytes: Long,
+    reserveBytes: Long = TrashMinFreeReserveBytes,
+): Boolean = needBytes > 0L && freeBytes > 0L && needBytes + reserveBytes > freeBytes
 
 /** 还原的真实结果：UI 需要区分「副本已经没了」和「原位置写不进去」。 */
 internal enum class TrashRestoreOutcome {
@@ -41,23 +64,32 @@ internal enum class TrashRestoreOutcome {
     TARGET_UNWRITABLE,
     /** 文件已还原，但索引写失败且已回滚。 */
     INDEX_FAILED,
+    /**
+     * 文件已还原到原位置，但**回收站里的副本没能删掉**（跨卷复制成功、删源失败）。
+     *
+     * 与 [TARGET_UNWRITABLE] 严格分开：文件确实回来了，只是回收站里多留了一份；
+     * 混用会让用户以为还原失败、反复点击，反而在原位置堆出「名称 (1)」（审计 🟡）。
+     */
+    RESTORED_SOURCE_REMAINS,
 }
 
-internal fun finishCompletedTrashCopy(
-    publishRecoverablePayload: () -> Boolean,
-    deleteSource: () -> Boolean,
-): TrashCopyFinish {
-    if (!publishRecoverablePayload()) return TrashCopyFinish.NOT_PUBLISHED
-    return if (deleteSource()) TrashCopyFinish.SOURCE_REMOVED else TrashCopyFinish.SOURCE_CLEANUP_FAILED
-}
-
+// 注：跨卷搬入回收站的「先发布可还原副本、再删源」顺序原先由一个小工具函数表达；
+// 现在它内联在 moveToTrashDetailed 里（删源那半必须逐条目可取消，见 deleteTreeProgress）。
+// 语义不变：发布失败 → 删掉半截副本、绝不删源。
 /**
- * 本地回收站：删除的本地文件/目录先进 `files/trash/`，可还原或彻底删除。
- * 索引是 `files/trash/index.json`（不依赖数据库，避免破坏性迁移）。
- */
+* 本地回收站：删除的本地文件/目录先进 `files/trash/`，可还原或彻底删除。
+* 索引是 `files/trash/index.json`（不依赖数据库，避免破坏性迁移）。
+*/
 class TrashService(
     private val appDirs: AppDirs,
-    private val localVfs: LocalVfs,
+    /**
+     * 把 `local://` URI 映射成文件系统绝对路径。
+     *
+     * 生产传 `LocalVfs::absolutePath`（见 `AppContainer`）；这里收成函数是为了让本类不依赖
+     * Android 版 `LocalVfs`（它 import `android.os.StatFs` / `android.system.Os`，纯 JVM 单测
+     * 构造不出来）—— 于是回收站的进度 / 取消 / 回滚语义可以在本机用真实文件系统跑用例。
+     */
+    private val absolutePathOf: (VfsUri) -> String,
 ) {
 
     data class Entry(
@@ -220,7 +252,23 @@ class TrashService(
     /** Compatibility count API: counts complete, recoverable trash payloads. */
     suspend fun moveToTrash(uris: List<VfsUri>): Int = moveToTrashDetailed(uris).recoverable
 
-    internal suspend fun moveToTrashDetailed(uris: List<VfsUri>): TrashMoveResult = withContext(Dispatchers.IO) {
+    /**
+     * 把选中项移入回收站（跨卷时复制 + 删源）。
+     *
+     * @param onProgress 逐条目进度：`done` = 已处理条目数（文件 / 目录 / 链接各算 1），
+     *   `total` = 开始前预枚举的条目总数（枚举失败时为 **-1**，调用方退化成「已处理 N 项」），
+     *   `name` = 当前条目名。回调在 IO 线程上、每个条目最多一次；它**不是**取消点
+     *   （真正的取消检查在下面每个条目前的 `ensureActive()`），但调用方在里面抛
+     *   `CancellationException`（例如 `BusyReporter.report` 的 `ensureActive`）也会安全地取消整批。
+     *
+     * 取消语义（审计 🟡）：已完成（同卷 rename 成功 / 跨卷副本已发布）的条目会在抛出前
+     * **先把索引落盘**，避免「文件既不在原处、也不在回收站列表里」；正在复制中的那一条
+     * （尚未发布）会把半截副本与 pending sidecar 一起清掉（源文件未动 = 这次删除没发生）。
+     */
+    internal suspend fun moveToTrashDetailed(
+        uris: List<VfsUri>,
+        onProgress: (done: Int, total: Int, name: String) -> Unit = { _, _, _ -> },
+    ): TrashMoveResult = withContext(Dispatchers.IO) {
         indexMutex.withLock {
             val entries = list().toMutableList()
             val pending = ArrayList<Entry>()
@@ -228,69 +276,155 @@ class TrashService(
             val copiedEntries = ArrayList<Entry>()
             var cleanupFailed = 0
             var rejected = 0
-
-            uris.forEach { uri ->
-                if (uri.scheme != "local") return@forEach
-                val originalPath = localVfs.absolutePath(uri)
-                val src = File(originalPath)
-                if (!src.exists() && !src.isSymlinkNoFollow()) return@forEach
-                // 归属校验（审计 🔴1）：删回收站目录本身、它的祖先、或它内部的一项时不能搬。
-                // 旧实现直接往下走：`renameTo` 把目录搬进自己的子树必然失败，于是退化成
-                // copyTreeNoFollow（FileTrees 里**没有**包含性护栏，只有 copyThenDeleteNoFollow 有），
-                // 逐层把副本拷进副本直到路径超长/分区写满；万一"成功"，
-                // deleteTreeNoFollow(src) 又会把刚写出的 src/trash/<uuid> 一起删掉，
-                // 索引里留下指向已不存在 payload 的条目。护栏放在这里，不动 vfs-api。
-                if (isInTrashScope(src)) {
-                    rejected++
-                    Logx.w("TrashService", "refused to trash an entry that contains or is inside the trash directory")
-                    return@forEach
-                }
-                val trashName = "${System.currentTimeMillis()}-${java.util.UUID.randomUUID()}"
-                val dest = File(dir, trashName)
-                val entry = Entry(
-                    id = trashName, name = src.name, originalPath = originalPath, trashName = trashName,
-                    // 量容量失败不该中断整批（审计 🟡3）：旧实现裸调 diskBytes，遍历中遇到并发删除
-                    // 或不可读目录会抛异常穿出 withLock，排在后面的选中项全部不处理。
-                    size = runCatching { diskBytes(src) }
-                        .onFailure { Logx.w("TrashService", "size probe failed: ${it.javaClass.simpleName}") }
-                        .getOrDefault(0L),
-                    deletedAt = System.currentTimeMillis(),
-                    // 不跟随链接：链接本身按文件处理（v2.7.6，审计 🔵2）
-                    isDirectory = src.isDirectory && !src.isSymlinkNoFollow(),
-                )
-                if (!saveMetadata(entry, pending = true)) return@forEach
-
-                if (runCatching { src.renameTo(dest) }.getOrDefault(false)) {
-                    // Source is already gone, so the pending marker itself is sufficient crash recovery.
-                    saveMetadata(entry, pending = false)
-                    pending += entry
-                    renamedPairs += src to dest
-                    return@forEach
-                }
-
-                val copied = runCatching { src.copyTreeNoFollow(dest, overwrite = false) }.getOrDefault(false)
-                if (!copied) {
-                    runCatching { dest.deleteTreeNoFollow() }
-                    return@forEach
-                }
-                // Publish the complete copy before deleting any source child. If deletion is partial,
-                // the intact payload remains visible and can be restored without overwriting the source.
-                val finish = finishCompletedTrashCopy(
-                    publishRecoverablePayload = { saveMetadata(entry, pending = false) },
-                    deleteSource = { runCatching { src.deleteTreeNoFollow() }.getOrDefault(false) },
-                )
-                if (finish == TrashCopyFinish.NOT_PUBLISHED) {
-                    runCatching { dest.deleteTreeNoFollow() }
-                    return@forEach
-                }
-                pending += entry
-                copiedEntries += entry
-                if (finish == TrashCopyFinish.SOURCE_CLEANUP_FAILED) cleanupFailed++
+            var skippedNoSpace = 0
+            var firstFailureReason: String? = null
+            fun noteFailure(reason: String) {
+                if (firstFailureReason == null) firstFailureReason = reason
+                Logx.w("TrashService", reason)
             }
-            if (pending.isEmpty()) return@withLock TrashMoveResult(0, cleanupFailed, rejected)
+
+            // 逐条目进度：先按选中项预枚举条目数（几万条目的跨卷删除以前进度条完全不动）。
+            // 任一枚举失败 → 整批 total = -1（只报「已处理 N 项」，不假装知道总量）。
+            val counts = uris.map { uri ->
+                runCatching { countEntriesNoFollow(File(absolutePathOf(uri))) }.getOrNull()
+            }
+            val total = if (counts.all { it != null }) counts.sumOf { it ?: 0 } else -1
+            var done = 0
+            var itemCount = 0
+            fun report(name: String) = onProgress(done, total, name)
+            // 首帧就报一次（慢速枚举 / 大目录的第一个条目可能好几秒），名字取第一个选中项
+            report(uris.firstOrNull()?.name ?: "")
+
+            try {
+                uris.forEachIndexed { index, uri ->
+                    // 取消点③：每个选中项开始前（① 在复制/删除的逐条目循环里，② 在 indexMutex 之外由调用方保证）
+                    currentCoroutineContext().ensureActive()
+                    itemCount = counts[index] ?: 0
+                    // 这一条最终没能搬（跳过 / 拒绝 / 失败）时，也要把它的条目数记进 done，
+                    // 否则进度条永远差一截，看起来像卡住。
+                    fun advanceAll(name: String) {
+                        // itemCount = 0 只在「枚举失败（total=-1）」或空目录时出现：
+                        // 至少推进 1，让 UI 的「已处理 N 项」还在动。
+                        done += if (itemCount > 0) itemCount else 1
+                        report(name)
+                    }
+                    if (uri.scheme != "local") return@forEachIndexed advanceAll(uri.name)
+                    val originalPath = absolutePathOf(uri)
+                    val src = File(originalPath)
+                    if (!src.exists() && !src.isSymlinkNoFollow()) return@forEachIndexed advanceAll(src.name)
+                    // 归属校验（审计 🔴1）：删回收站目录本身、它的祖先、或它内部的一项时不能搬。
+                    // 旧实现直接往下走：`renameTo` 把目录搬进自己的子树必然失败，于是退化成
+                    // copyTreeNoFollow（FileTrees 里**没有**包含性护栏，只有 copyThenDeleteNoFollow 有），
+                    // 逐层把副本拷进副本直到路径超长/分区写满；万一"成功"，
+                    // deleteTreeNoFollow(src) 又会把刚写出的 src/trash/<uuid> 一起删掉，
+                    // 索引里留下指向已不存在 payload 的条目。护栏放在这里，不动 vfs-api。
+                    if (isInTrashScope(src)) {
+                        rejected++
+                        Logx.w("TrashService", "refused to trash an entry that contains or is inside the trash directory")
+                        return@forEachIndexed advanceAll(src.name)
+                    }
+                    val trashName = "${System.currentTimeMillis()}-${java.util.UUID.randomUUID()}"
+                    val dest = File(dir, trashName)
+                    val entry = Entry(
+                        id = trashName, name = src.name, originalPath = originalPath, trashName = trashName,
+                        // 量容量失败不该中断整批（审计 🟡3）：旧实现裸调 diskBytes，遍历中遇到并发删除
+                        // 或不可读目录会抛异常穿出 withLock，排在后面的选中项全部不处理。
+                        size = runCatching { diskBytes(src) }
+                            .onFailure { Logx.w("TrashService", "size probe failed: ${it.javaClass.simpleName}") }
+                            .getOrDefault(0L),
+                        deletedAt = System.currentTimeMillis(),
+                        // 不跟随链接：链接本身按文件处理（v2.7.6，审计 🔵2）
+                        isDirectory = src.isDirectory && !src.isSymlinkNoFollow(),
+                    )
+                    // 已发布 = 源文件已经不在了（rename 成功）或副本已完整落盘（pending=false）。
+                    // 取消时据此决定「保留可还原副本」还是「丢掉半截副本」。
+                    var published = false
+                    try {
+                        if (!saveMetadata(entry, pending = true)) return@forEachIndexed advanceAll(src.name)
+
+                        if (runCatching { src.renameTo(dest) }.getOrDefault(false)) {
+                            // Source is already gone, so the pending marker itself is sufficient crash recovery.
+                            saveMetadata(entry, pending = false)
+                            published = true
+                            pending += entry
+                            renamedPairs += src to dest
+                            return@forEachIndexed advanceAll(src.name)
+                        }
+
+                        // 跨卷只能复制（`/sdcard` → `files/trash` 基本必走这条）：先看回收站所在卷还有没有
+                        // 空间。旧实现直接开拷 → 把 /data 写到 ENOSPC，最后只报「已移入回收站 0 项」，
+                        // 用户既不知道原因、也不知道是哪一项（审计 🟡）。
+                        if (trashCopyLacksSpace(entry.size, dir.usableSpace)) {
+                            // 还没写出任何 payload：把刚建的 pending sidecar 一起收掉，语义 = 这条没删
+                            runCatching { File(metadataDir, "$trashName.json").delete() }
+                            skippedNoSpace++
+                            noteFailure(
+                                "空间不足：${src.name}（需要 ${Fmt.size(entry.size)}，回收站所在卷剩余 ${Fmt.size(dir.usableSpace)}）",
+                            )
+                            return@forEachIndexed advanceAll(src.name)
+                        }
+
+                        val copied = copyTreeProgress(src, dest) { copiedEntry ->
+                            done++
+                            report(copiedEntry.name)
+                        }
+                        if (!copied) {
+                            runCatching { dest.deleteTreeNoFollow() }
+                            runCatching { File(metadataDir, "$trashName.json").delete() }
+                            noteFailure("移入回收站失败：${src.name}（复制未完成，源文件未改动）")
+                            return@forEachIndexed advanceAll(src.name)
+                        }
+                        // Publish the complete copy before deleting any source child. If deletion is partial,
+                        // the intact payload remains visible and can be restored without overwriting the source.
+                        //
+                        // 顺序必须是「先发布、再删源」（旧实现抽成小工具函数，这里内联），因为删源那段
+                        // 也必须逐条目可取消：跨卷移动的第二遍（删源）同样可能扫几万条目，
+                        // 用不可取消的 deleteTreeNoFollow 会让「取消」干等这一阶段跑完。
+                        if (!saveMetadata(entry, pending = false)) {
+                            runCatching { dest.deleteTreeNoFollow() }
+                            runCatching { File(metadataDir, "$trashName.json").delete() }
+                            noteFailure("移入回收站失败：${src.name}（索引标记写入失败，源文件未改动）")
+                            return@forEachIndexed advanceAll(src.name)
+                        }
+                        // ⚠️ 顺序关键：sidecar 一旦标成 pending=false，副本就是**可还原的完整副本**。
+                        // 从这里开始即使被取消也绝不能删副本（否则「源已删一半 + 副本被我删掉」= 数据丢失）。
+                        // 所以先记进 pending / copiedEntries，再去做可取消的删源。
+                        published = true
+                        pending += entry
+                        copiedEntries += entry
+                        if (!deleteTreeProgress(src)) {
+                            // 副本完整可还原，只是原处可能留了残余：计数给 UI，不删副本
+                            cleanupFailed++
+                        }
+                        report(src.name)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        if (!published) {
+                            // 未发布：源文件没动过，把半截副本与 pending sidecar 一起丢掉，
+                            // 等价于「这次删除没发生」（清理本身不可取消，否则会留半截）。
+                            withContext(NonCancellable) {
+                                runCatching { dest.deleteTreeNoFollow() }
+                                runCatching { File(metadataDir, "$trashName.json").delete() }
+                            }
+                        }
+                        throw e
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // 取消前必须先把「已完成」的条目写进索引：它们的源文件已经不在了，
+                // 只靠 sidecar 恢复虽然可行，但用户此刻打开回收站会看不到它们（列表走索引+sidecar 合并，
+                // 而 save() 一旦在别处发生就会按索引重写）。先落盘再抛，界限最小。
+                if (pending.isNotEmpty() && !save(entries + pending)) {
+                    Logx.w("TrashService", "cancel: index save failed; ${pending.size} payload(s) rely on sidecars")
+                }
+                throw e
+            }
+
+            if (pending.isEmpty()) {
+                return@withLock TrashMoveResult(0, cleanupFailed, rejected, skippedNoSpace, firstFailureReason)
+            }
 
             if (save(entries + pending)) {
-                TrashMoveResult(pending.size, cleanupFailed, rejected)
+                TrashMoveResult(pending.size, cleanupFailed, rejected, skippedNoSpace, firstFailureReason)
             } else {
                 // Keep copied complete payloads: their completed sidecars make them recoverable even
                 // when index.json cannot be written. Only roll back same-volume renames.
@@ -300,9 +434,59 @@ class TrashService(
                     if (!restored) renameRollbackFailed++
                 }
                 Logx.e("TrashService", "index save failed; retained ${copiedEntries.size} recoverable copied payload(s)")
-                TrashMoveResult(copiedEntries.size + renameRollbackFailed, cleanupFailed, rejected)
+                TrashMoveResult(
+                    copiedEntries.size + renameRollbackFailed,
+                    cleanupFailed,
+                    rejected,
+                    skippedNoSpace,
+                    firstFailureReason ?: "索引写入失败，已回滚同卷移动",
+                )
             }
         }
+    }
+
+    /**
+     * 预枚举条目数（含自身，**不跟随**链接）；失败 → null（调用方按「总量未知」处理）。
+     *
+     * 用一遍 `Files.walk` 换一个可信的进度分母：目录里的条目数只有真的走一遍才知道，
+     * 而几万条目的删除**没有分母**时进度条只能一直转圈。
+     */
+    private fun countEntriesNoFollow(root: File): Int? = runCatching {
+        Files.walk(root.toPath()).use { paths -> paths.count().toInt() }
+    }.getOrNull()
+
+    /**
+     * 不跟随链接的递归复制 + 逐条目进度 / 取消点。
+     *
+     * 语义与 [copyTreeNoFollow] 完全一致（链接按链接复制、目录合并、普通文件校验字节数）：
+     * 叶子仍交给 FileTrees 那一份实现，避免两处语义分叉；这里只把**递归**搬出来，
+     * 因为跨卷搬运几万条目需要在每个条目上响应取消并上报进度。
+     */
+    private suspend fun copyTreeProgress(src: File, dest: File, onEntry: suspend (File) -> Unit): Boolean {
+        // 取消点①：逐条目（不是逐块）—— 用户点「取消」后最迟一个条目就停
+        currentCoroutineContext().ensureActive()
+        if (src.isSymlinkNoFollow() || !src.isDirectory) {
+            if (!src.copyTreeNoFollow(dest, overwrite = false)) return false
+            onEntry(src)
+            return true
+        }
+        if (!dest.isDirectory && !dest.mkdirs()) return false
+        onEntry(src)
+        val children = src.listFiles() ?: return false
+        for (child in children) {
+            if (!copyTreeProgress(child, File(dest, child.name), onEntry)) return false
+        }
+        return true
+    }
+
+    /** 不跟随链接的递归删除 + 逐条目取消点（语义同 [deleteTreeNoFollow]）。 */
+    private suspend fun deleteTreeProgress(root: File): Boolean {
+        currentCoroutineContext().ensureActive()
+        if (!root.isSymlinkNoFollow() && root.isDirectory) {
+            val children = root.listFiles() ?: return false
+            for (child in children) if (!deleteTreeProgress(child)) return false
+        }
+        return root.delete() || (!root.exists() && !root.isSymlinkNoFollow())
     }
 
     /**
@@ -331,16 +515,70 @@ class TrashService(
     /**
      * 同卷 rename / 跨卷复制+删除的通用移动（第 8 批 🟡1：正反向共用，
      * 旧实现的回滚路径只有 renameTo，跨卷时静默失败）。
+     *
+     * 只关心「成没成」的调用点（索引回滚）用它；需要区分「复制成功但源没删掉」的调用点
+     * 用 [moveFileDetailed]（还原路径必须能报出这件事，见 [TrashRestoreOutcome.RESTORED_SOURCE_REMAINS]）。
      */
     private fun moveFile(from: File, to: File): Boolean =
-        runCatching { from.renameTo(to) }.getOrDefault(false) ||
-            runCatching {
-                com.u707t.panelfm.core.vfs.copyThenDeleteNoFollow(from, to) ==
-                    com.u707t.panelfm.core.vfs.CopyMoveResult.SOURCE_REMOVED
-            }.getOrDefault(false)
+        moveFileDetailed(from, to).let { it != MoveOutcome.FAILED && it != MoveOutcome.COPIED_SOURCE_REMAINS }
 
-    /** 兼容布尔接口：[restoreResult] 的 `RESTORED` 才是 true。 */
-    suspend fun restore(entry: Entry): Boolean = restoreResult(entry) == TrashRestoreOutcome.RESTORED
+    /** 一次移动的真实结局。 */
+    private enum class MoveOutcome {
+        /** 同卷 rename：源已消失。 */
+        RENAMED,
+
+        /** 跨卷复制 + 删源都成功。 */
+        COPIED_SOURCE_REMOVED,
+
+        /** 跨卷复制成功，但源（回收站里的副本）没能删掉 —— 目标可用、源仍在。 */
+        COPIED_SOURCE_REMAINS,
+
+        /** 复制失败（可能已写出半截目标）：源未动。 */
+        FAILED,
+    }
+
+    private fun moveFileDetailed(from: File, to: File): MoveOutcome {
+        if (runCatching { from.renameTo(to) }.getOrDefault(false)) return MoveOutcome.RENAMED
+        return when (
+            runCatching { com.u707t.panelfm.core.vfs.copyThenDeleteNoFollow(from, to) }
+                .getOrDefault(com.u707t.panelfm.core.vfs.CopyMoveResult.NOT_COPIED)
+        ) {
+            com.u707t.panelfm.core.vfs.CopyMoveResult.NOT_COPIED -> MoveOutcome.FAILED
+            com.u707t.panelfm.core.vfs.CopyMoveResult.SOURCE_REMOVED -> MoveOutcome.COPIED_SOURCE_REMOVED
+            com.u707t.panelfm.core.vfs.CopyMoveResult.SOURCE_REMAINS -> MoveOutcome.COPIED_SOURCE_REMAINS
+        }
+    }
+
+    /**
+     * 复制失败后清掉**已经写出的半截目标**（审计 🟡）。
+     *
+     * 旧实现失败就直接返回 false：原位置留下一个不完整的同名文件，用户再点「还原」只能
+     * 生成「名称 (1)」，两份都不完整。
+     *
+     * 安全护栏：目标等于源、或位于源内部时**绝不删**（`copyThenDeleteNoFollow` 也会以
+     * NOT_COPIED 拒绝这种输入；误删源等于把回收站里唯一一份删掉）。
+     */
+    private fun cleanupFailedTarget(from: File, to: File) {
+        val srcPath = runCatching { from.canonicalFile.toPath() }.getOrNull() ?: return
+        val dstPath = runCatching { to.canonicalFile.toPath() }.getOrNull() ?: return
+        if (dstPath == srcPath || dstPath.startsWith(srcPath)) {
+            Logx.w("TrashService", "restore copy failed; refusing to clean a target inside the source")
+            return
+        }
+        runCatching { to.deleteTreeNoFollow() }
+            .onFailure { Logx.w("TrashService", "restore cleanup failed: ${it.javaClass.simpleName}") }
+    }
+
+    /**
+     * 兼容布尔接口：文件**回到原位置**即为 true。
+     *
+     * 包含 [TrashRestoreOutcome.RESTORED_SOURCE_REMAINS]（还原成功，但回收站里的副本没删掉）——
+     * 那是清理问题，不是还原失败。需要区分时用 [restoreResult]。
+     */
+    suspend fun restore(entry: Entry): Boolean = when (restoreResult(entry)) {
+        TrashRestoreOutcome.RESTORED, TrashRestoreOutcome.RESTORED_SOURCE_REMAINS -> true
+        else -> false
+    }
 
     /**
      * 还原一条回收站条目，并返回真实结果。
@@ -359,12 +597,28 @@ class TrashService(
             // 原位置已有同名文件时**不要覆盖**（旧实现会先删掉再还原，等于静默销毁用户数据）；
             // 改为还原成「name (1).ext」保留两者
             if (dest.exists() || dest.isSymlinkNoFollow()) dest = uniqueSibling(dest)
-            if (!moveFile(src, dest)) return@withLock TrashRestoreOutcome.TARGET_UNWRITABLE
+            val moved = moveFileDetailed(src, dest)
+            if (moved == MoveOutcome.FAILED) {
+                // 复制分支失败时可能已经写出半截目标：必须先清掉再报错，
+                // 否则原位置留着不完整的同名文件，用户重试只能得到「名称 (1)」（审计 🟡）。
+                cleanupFailedTarget(src, dest)
+                return@withLock TrashRestoreOutcome.TARGET_UNWRITABLE
+            }
             val remaining = list().filterNot { it.id == entry.id }
-            if (save(remaining)) return@withLock TrashRestoreOutcome.RESTORED
+            if (save(remaining)) {
+                return@withLock when (moved) {
+                    // 副本仍在回收站：文件已回来，但那份多余副本要如实告诉用户
+                    MoveOutcome.COPIED_SOURCE_REMAINS -> TrashRestoreOutcome.RESTORED_SOURCE_REMAINS
+                    else -> TrashRestoreOutcome.RESTORED
+                }
+            }
             // 索引落盘失败：把已还原的文件放回回收站，避免出现「文件已离开但索引仍指向旧位置」。
-            val rolledBack = moveFile(dest, src)
-            if (!rolledBack) Logx.e("TrashService", "restore index failed and rollback failed: ${entry.name}")
+            // 副本仍在回收站时无需回滚：索引与磁盘本来就一致（两处都有这份内容）。
+            if (moved == MoveOutcome.COPIED_SOURCE_REMAINS) {
+                Logx.w("TrashService", "restore index failed; trash copy still present: ${entry.name}")
+            } else if (!moveFile(dest, src)) {
+                Logx.e("TrashService", "restore index failed and rollback failed: ${entry.name}")
+            }
             TrashRestoreOutcome.INDEX_FAILED
         }
     }

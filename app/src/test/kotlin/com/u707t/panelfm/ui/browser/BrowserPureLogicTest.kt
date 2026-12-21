@@ -236,4 +236,60 @@ class BrowserPureLogicTest {
         assertFalse(shouldWriteScrollMemory(filtered = true))
         assertTrue(shouldWriteScrollMemory(filtered = false))
     }
+
+    // ---------------------------------------------------------------- 删除结果文案（回收站 / 直删）
+
+    private fun summary(
+        trashed: Int = 0,
+        rejected: Int = 0,
+        cleanupFailed: Int = 0,
+        noSpace: Int = 0,
+        reason: String? = null,
+        fastDelete: Boolean = false,
+        remoteOnlyCount: Int = 0,
+        sourceCount: Int = trashed + remoteOnlyCount,
+    ) = trashDeleteSummary(
+        trashed = trashed,
+        trashRejected = rejected,
+        trashCleanupFailed = cleanupFailed,
+        trashNoSpace = noSpace,
+        noSpaceReason = reason,
+        fastDelete = fastDelete,
+        remoteOnlyCount = remoteOnlyCount,
+        sourceCount = sourceCount,
+    )
+
+    @Test
+    fun `空间不足要报出原因而不是「已移入回收站 0 项」`() {
+        // 审计 🟡：旧实现落在「已移入回收站 0 项（可还原）」，用户既不知原因也不知是哪一项
+        val msg = summary(trashed = 0, noSpace = 1, reason = "空间不足：movie.iso（需要 3.0 GB，剩余 12 MB）")
+        assertTrue(msg, msg.contains("未能移动"))
+        assertTrue(msg, msg.contains("movie.iso"))
+        assertFalse("不能只说『0 项』", msg == "已移入回收站 0 项（可还原）")
+        // 没有具体原因时也要给出可读的兜底
+        assertEquals(
+            "已移入回收站 2 项（1 项未能移动：回收站所在卷空间不足）",
+            summary(trashed = 2, noSpace = 1),
+        )
+    }
+
+    @Test
+    fun `归属拒绝与源清理不完整的优先级高于空间不足`() {
+        // 拒绝最危险，必须先说明；空间不足的计数这时让位（不丢，只是不抢话）
+        val rejected = summary(trashed = 1, rejected = 2, noSpace = 3, reason = "x")
+        assertTrue(rejected, rejected.contains("包含回收站目录"))
+        val cleanup = summary(trashed = 1, cleanupFailed = 1, noSpace = 3, reason = "x")
+        assertTrue(cleanup, cleanup.contains("源清理不完整"))
+    }
+
+    @Test
+    fun `日常成功路径的文案保持不变`() {
+        assertEquals("已移入回收站 3 项（可还原）", summary(trashed = 3, remoteOnlyCount = 0))
+        assertEquals("已极速删除 4 项", summary(fastDelete = true, sourceCount = 4))
+        assertEquals("已删除 2 项", summary(trashed = 0, remoteOnlyCount = 2))
+        assertEquals(
+            "已删除 5 项（其中 2 项移入回收站）",
+            summary(trashed = 2, remoteOnlyCount = 3, sourceCount = 5),
+        )
+    }
 }

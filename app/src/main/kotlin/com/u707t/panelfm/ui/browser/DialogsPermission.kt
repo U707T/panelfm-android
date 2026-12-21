@@ -30,6 +30,33 @@ import com.u707t.panelfm.core.common.Fmt
 // 旧实现只有一个八进制输入框（用户必须自己算位），这里换成勾选式。
 // ---------------------------------------------------------------------------
 
+/**
+ * 权限读数：**12 位**（4 位八进制），含 SUID(0o4000) / SGID(0o2000) / 粘滞(0o1000)。
+ *
+ * 旧读数 `toOctalString(mode and 0xFFF)` 对 0644 只显示 "644"、对 4755 显示 "4755"，
+ * 位数不固定，用户没法直接和 `ls -l` / 服务器返回的值对数；这里统一补到 4 位。
+ * 掩码只取 12 位（`and 0xFFF`）：再高的位不是 POSIX mode，展示出来只会让人误会。
+ */
+internal fun permissionOctal(mode: Int): String =
+    Integer.toOctalString(mode and 0xFFF).padStart(4, '0')
+
+/**
+ * 修改权限的结果文案。
+ *
+ * 语义是「已提交」而不是「已生效」：值先交给 VFS，能不能真正落到服务器（尤其 SUID / SGID /
+ * 粘滞这类特殊位，SFTP 读与 FTP 写各有取舍）由服务器返回决定。旧文案「权限已修改为 4755」
+ * 在服务器悄悄丢掉特殊位时是错的 —— 界面报了成功，权限其实没变。
+ *
+ * 调用点在 `BrowserControllerFileOps.changePermissions`（`showStatus(permissionSubmittedText(...))`）。
+ * 那个文件归另一个修复单元，本单元的写入范围不含它，所以这里先把文案与语义钉住并单测。
+ */
+internal fun permissionSubmittedText(octal: String, ok: Int, failed: Int): String =
+    if (failed == 0) {
+        "权限已提交 $octal（$ok 项；实际以服务器返回为准）"
+    } else {
+        "权限已提交 $octal：成功 $ok 项，失败 $failed 项（实际以服务器返回为准）"
+    }
+
 @Composable
 fun MtPermissionDialog(
     fileName: String,
@@ -107,10 +134,16 @@ fun MtPermissionDialog(
                     }
                 }
                 Text(
-                    "当前：" + Fmt.modeLong(mode, isDirectory, false) + "(" + Integer.toOctalString(mode and 0xFFF) + ")",
+                    "当前：" + Fmt.modeLong(mode, isDirectory, false) + "（" + permissionOctal(mode) + "）",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 6.dp),
+                )
+                // 特殊位是「提交了不一定生效」的典型：协议层尽力写，最终以服务器返回为准。
+                Text(
+                    "特殊位（SUID / SGID / 粘滞）能否生效取决于服务器，提交后以服务器返回的权限为准。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         },

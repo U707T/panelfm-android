@@ -38,11 +38,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.Fmt
@@ -52,6 +50,10 @@ import com.u707t.panelfm.core.model.ConnectionType
 import com.u707t.panelfm.core.transfer.TaskState
 import com.u707t.panelfm.core.transfer.isActive
 import com.u707t.panelfm.core.transfer.overallProgress
+import com.u707t.panelfm.ui.connections.connectionLabel
+import com.u707t.panelfm.ui.connections.deleteConnectionGuarded
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.u707t.panelfm.core.ui.HSeparator
 import com.u707t.panelfm.core.ui.DividerPx
 import com.u707t.panelfm.core.ui.IconTextButton
@@ -71,7 +73,6 @@ import com.u707t.panelfm.core.ui.UsageBar
 import com.u707t.panelfm.core.vfs.SpaceInfo
 import com.u707t.panelfm.core.vfs.local.LocalVolume
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import com.u707t.panelfm.core.ui.ClaudeDropdownMenu
 import com.u707t.panelfm.core.ui.ClaudeMenuItem
 
@@ -453,13 +454,26 @@ fun MtSideDrawer(
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("删除连接") },
-            text = { Text("确定删除「${config.name.ifBlank { config.host }}」？口令也会一并清除。") },
+            // 说清后果：书签 / 路径历史 / 标签页引用会一起删（DAO 同事务级联）；
+            // 主机指纹不级联（属于主机，不属于连接），需要时去编辑页清。
+            text = {
+                Text(
+                    "确定删除「${connectionLabel(config)}」？口令与相关书签会一并移除" +
+                        "（路径历史、标签页引用同样清除）。主机指纹不会随之删除，需要时可在编辑页" +
+                        "「忘记主机指纹」清除。",
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     scope.launch {
-                        container.disconnectConnection(config)
-                        container.connectionDao.delete(config.id)
-                        container.reloadConnections()
+                        // 断开失败不能挡住删除：这一步只是尽量释放会话
+                        runCatching { container.disconnectConnection(config) }
+                        // 删除失败必须让用户看见（旧实现异常会冒进协程，连接看起来还在）
+                        val outcome = withContext(Dispatchers.IO) {
+                            deleteConnectionGuarded(config) { id -> container.connectionDao.delete(id) }
+                        }
+                        runCatching { container.reloadConnections() }
+                        showStatus(outcome.message)
                     }
                     deleteTarget = null
                 }) { Text("删除") }

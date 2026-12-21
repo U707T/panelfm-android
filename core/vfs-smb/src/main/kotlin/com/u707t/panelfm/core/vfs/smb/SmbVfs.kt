@@ -460,6 +460,21 @@ class SmbVfs(
     /** 路径未知时兜底用的共享根（仅用于让文案不为空）。 */
     private fun unknownPathUri(): VfsUri = VfsUri.of("smb", cfg.host, "/")
 
+    // ------------------------------------------------------------------ 读流错误口径
+
+    /** 读流失败 → 会话 [VfsState.Error]（只对网络类失败；认证 / 配额 / 锁定不动会话状态）。 */
+    private fun publishReadFailure(failure: VfsException) {
+        if (failure !is VfsException.Network) return
+        _state.value = VfsState.Error(
+            failure.message?.takeIf { it.isNotBlank() } ?: failure.userMessage,
+        )
+    }
+
+    /** 读到字节 → 从 Error 恢复 Ready（Idle / Connecting 保持不变）。 */
+    private fun markReadSuccess() {
+        if (_state.value is VfsState.Error) _state.value = VfsState.Ready
+    }
+
     /** 偏移读：独立 handle，可 seek（流媒体 / 断点续传） */
     private inner class SmbReader(private val uri: VfsUri, startOffset: Long) : VfsReader {
 
@@ -477,30 +492,50 @@ class SmbVfs(
         }
 
         override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-            ensureOpen()
-            val n = withContext(env.dispatchers.vfs) {
-                val tmp = ByteArray(length)
-                val read = file!!.read(tmp, pos)
-                if (read > 0) System.arraycopy(tmp, 0, buffer, offset, read)
-                read
+            val n = try {
+                ensureOpen()
+                withContext(env.dispatchers.vfs) {
+                    val tmp = ByteArray(length)
+                    val read = file!!.read(tmp, pos)
+                    if (read > 0) System.arraycopy(tmp, 0, buffer, offset, read)
+                    read
+                }
+            } catch (e: Exception) {
+                // 原始 IOException / NtStatus 不能直接抛给 UI：归一成中文文案并同步会话状态
+                throw readFailure(e)
             }
-            if (n > 0) pos += n
+            if (n > 0) {
+                pos += n
+                markReadSuccess()
+            }
             return n
         }
 
-        override suspend fun readFullyAt(position: Long, length: Int): ByteArray = withContext(env.dispatchers.vfs) {
-            ensureOpen()
-            val out = ByteArray(length)
-            var read = 0
-            while (read < length) {
-                val chunk = ByteArray(length - read)
-                val n = file!!.read(chunk, position + read)
-                if (n <= 0) break
-                System.arraycopy(chunk, 0, out, read, n)
-                read += n
+        override suspend fun readFullyAt(position: Long, length: Int): ByteArray {
+            val bytes = try {
+                withContext(env.dispatchers.vfs) {
+                    ensureOpen()
+                    val out = ByteArray(length)
+                    var read = 0
+                    while (read < length) {
+                        val chunk = ByteArray(length - read)
+                        val n = file!!.read(chunk, position + read)
+                        if (n <= 0) break
+                        System.arraycopy(chunk, 0, out, read, n)
+                        read += n
+                    }
+                    if (read == length) out else out.copyOf(read)
+                }
+            } catch (e: Exception) {
+                throw readFailure(e)
             }
-            if (read == length) out else out.copyOf(read)
+            if (bytes.isNotEmpty()) markReadSuccess()
+            return bytes
         }
+
+        /** 读异常归一 + 同步会话状态（认证 / 配额 / 锁定等已有语义原样保留）。 */
+        private fun readFailure(e: Throwable): VfsException =
+            smbReadFailure(e, uri, unknownPathUri()).also { publishReadFailure(it) }
 
         private suspend fun ensureOpen() {
             if (file != null) return
@@ -646,6 +681,36 @@ internal fun smbStatusFailure(
     NtStatus.STATUS_OBJECT_NAME_COLLISION -> VfsException.Conflict(uri ?: fallback)
     NtStatus.STATUS_DISK_FULL -> VfsException.Quota("共享空间不足")
     else -> VfsException.ProtocolError("$prefix：$status")
+}
+
+/**
+ * 读流异常 → 统一口径（与 WebDAV `DavReader` 一致；S3 / SFTP / SMB / FTP 各有一份，改动请同步）。
+ *
+ * `TransferTask` 用 `(e as? VfsException)?.userMessage ?: e.message` 生成失败原因：
+ * 旧实现把 `file.read(...)` 的原始 IOException / smbj 异常直接抛出去，用户看到的是
+ * 「Connection reset」这类英文 socket 文案，顶部会话状态还停在「就绪」。
+ *
+ * 规则：取消原样透传；已是 [VfsException]（认证 / 配额 / 锁定 / 不存在）原样返回；
+ * 超时 → [VfsException.Network.Kind.TIMEOUT]，其余 IO → UNREACHABLE，文案「读取中断：…，可重试」；
+ * 非 IO 的意外异常 → 协议错误（不冒充网络问题）。
+ *
+ * 纯函数，无 Android 依赖 —— 可纯 JVM 单测（见 `SmbErrorMappingTest`）。
+ */
+internal fun smbReadFailure(e: Throwable, uri: VfsUri, fallback: VfsUri): VfsException {
+    if (e is kotlinx.coroutines.CancellationException) throw e
+    if (e is VfsException) return e
+    // NtStatus 有明确语义（没权限 / 锁定 / 空间不足 / 不存在）：按协议口径，绝不归成网络错误
+    if (e is com.hierynomus.mssmb2.SMBApiException) {
+        return smbStatusFailure(e.status, "读取失败", uri, fallback)
+    }
+    val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+    if (e is java.net.SocketTimeoutException || detail.contains("timed out", ignoreCase = true)) {
+        return VfsException.Network(VfsException.Network.Kind.TIMEOUT, "读取中断：$detail，可重试", e)
+    }
+    if (e is IOException) {
+        return VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "读取中断：$detail，可重试", e)
+    }
+    return VfsException.ProtocolError("读取中断：$detail", e)
 }
 
 internal fun smbAccess(write: Boolean, forRename: Boolean): EnumSet<AccessMask> =

@@ -256,7 +256,16 @@ class VfsDataSource(
      */
     private var started = false
 
+    /** 连续 0 字节读的次数（见 [zeroReadStreak]）：到 [ZeroReadLimit] 就转成 IO 错误 */
+    private var zeroReads = 0
+
+    /** 本次 open 已经交给 Media3 的字节数（「读取无进展」文案里要报「已读 N 字节」） */
+    private var bytesServed = 0L
+
     override fun open(dataSpec: DataSpec): Long {
+        // 重复 open（Media3 换源 / 重试 / 退页面时可能先 open 再 close）时，上一轮的 reader
+        // 必须先关掉 —— 旧实现直接覆盖字段，远端连接与句柄就此泄漏。
+        releaseTransfer()
         // 用纯函数解回（与 mediaUriString 成对，规则写在一处，避免编码/解码不对称）
         val vfsUri = vfsUriFromMediaUri(dataSpec.uri.toString())
         if (vfsUri == null) {
@@ -283,6 +292,8 @@ class VfsDataSource(
         reader = r
         target = vfsUri
         remaining = computeRemaining(dataSpec.length, r.size, dataSpec.position)
+        zeroReads = 0
+        bytesServed = 0L
         transferStarted(dataSpec)
         started = true
         return remaining
@@ -290,14 +301,26 @@ class VfsDataSource(
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (delegated) return delegate!!.read(buffer, offset, length)
-        if (length == 0) return 0
+        if (length == 0) {
+            // InputStream 契约要求这里返回 0，但「0 字节」同样是没有进展 —— 也要过一遍守卫，
+            // 否则反复的空读会绕过「连续 3 次就报错」而一直悬在缓冲态。
+            zeroReads = zeroReadStreak(zeroReads, 0)
+            if (shouldFailOnZeroRead(zeroReads)) throw noProgressException(bytesServed)
+            return 0
+        }
         if (remaining == 0L) return -1
         val r = reader ?: return -1
         val want = if (remaining > 0) minOf(length.toLong(), remaining).toInt() else length
         // runBlocking：InputStream 的契约是阻塞式读，调用方（Media3 加载线程）已在非主线程
         val n = runBlocking { r.read(buffer, offset, want) }
+        // 0 字节读不能原样透传：Media3 收到 0 只会继续等 —— 播放器停在缓冲态，
+        // 既没有错误也没有文案，用户看到的是「一直在转圈」。
+        // 连续 3 次 = 源已停止响应 → IO 错误，走现有「存储可能已断开」那条文案。
+        zeroReads = zeroReadStreak(zeroReads, n)
+        if (shouldFailOnZeroRead(zeroReads)) throw noProgressException(bytesServed)
         if (n > 0) {
             if (remaining > 0) remaining -= n
+            bytesServed += n
             bytesTransferred(n)
         }
         return n
@@ -306,16 +329,26 @@ class VfsDataSource(
     override fun getUri(): Uri? = target?.let { mediaUriFor(it) }
 
     override fun close() {
-        if (delegated) {
-            delegated = false
-            runCatching { delegate?.close() }
-            return
-        }
+        val d = if (delegated) delegate else null
+        releaseTransfer()
+        if (d != null) runCatching { d.close() }
+    }
+
+    /**
+     * 结束本轮传输：关 reader + 复位字段 + 补发 `transferEnded`。
+     *
+     * `open()` / `close()` 共用，保证「事件成对」（没有 `transferStarted` 就不能发
+     * `transferEnded`，否则 [BaseDataSource] 的监听器会记出负数进度）与「句柄不泄漏」
+     * 两条都只有一处实现。
+     */
+    private fun releaseTransfer() {
         runBlocking { runCatching { reader?.close() } }
         reader = null
         target = null
         remaining = -1L
-        // 只有真正开始过才结束（保证与 transferStarted 成对）
+        delegated = false
+        zeroReads = 0
+        bytesServed = 0L
         if (started) {
             started = false
             transferEnded()

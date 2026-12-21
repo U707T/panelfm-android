@@ -211,4 +211,48 @@ class BatchRenameTest {
         // 不与普通文件名撞车（隐藏文件不会被列表展示，也就不会闪一下）
         assertTrue(names.all { it.startsWith(".") })
     }
+
+    // ---- 原名里的花括号不能被当成模板（审计 fix-browser2 🟡1） -------------------
+    //
+    // 旧实现先在表达式上替换 {P}/{S}/{T}，再对**整串（已含原名）**跑序号扫描，
+    // 于是 `报告{1}.txt` + `{P}{S}` 在 index=1 时会变成 `报告2.txt`（序号吞掉了名字里的 {1}）。
+
+    @Test
+    fun `原名里的序号占位符不会被替换（表达式 P S 必须原样保留）`() {
+        val target = item("报告{1}.txt")
+        assertEquals("报告{1}.txt", BatchRename.newName("{P}{S}", target, 0))
+        // index 参与时也一样：名字里的 {1} 不是模板，不会变成 2 / 3
+        assertEquals("报告{1}.txt", BatchRename.newName("{P}{S}", target, 1))
+        val plan = BatchRename.plan(listOf(target), "{P}{S}", "", "", false)
+        assertTrue("原名里的 {1} 被当成模板消费了：${plan.entries.map { it.newName }}", plan.isEmpty)
+        assertEquals(1, plan.unchanged)
+        assertEquals(0, plan.invalid.size)
+    }
+
+    @Test
+    fun `原名里的时间占位符不会被替换成时间戳`() {
+        assertEquals("a{T}.jpg", BatchRename.newName("{P}{S}", item("a{T}.jpg"), 0))
+        val plan = BatchRename.plan(listOf(item("a{T}.jpg")), "{P}{S}", "", "", false)
+        assertTrue(plan.isEmpty)
+        assertEquals(1, plan.unchanged)
+    }
+
+    @Test
+    fun `原名里的序号占位符不会被替换（含补零形式）`() {
+        assertEquals("x{z8}y.txt", BatchRename.newName("{P}{S}", item("x{z8}y.txt"), 7))
+        assertEquals("x{8}y.txt", BatchRename.newName("{P}{S}", item("x{8}y.txt"), 7))
+    }
+
+    @Test
+    fun `表达式模板与原名里的花括号互不干扰`() {
+        // 表达式侧 {P}/{S} 正常展开，原名里的 {1} 仍是字面量
+        assertEquals("报告{1}_备份.txt", BatchRename.newName("{P}_备份{S}", item("报告{1}.txt"), 0))
+        // 回归：单遍扫描不能把表达式里的序号一起变成字面量
+        assertEquals("报告{1}3.txt", BatchRename.newName("{P}{1}{S}", item("报告{1}.txt"), 2))
+        // {1} → 1（下标 0），{z8} → 08（补零到 2 位）
+        assertEquals("108", BatchRename.newName("{1}{z8}", item("x.txt"), 0))
+        // 混合场景：名字里的 {T} + 表达式里的 {T} —— 只有表达式那个展开
+        val stamp = BatchRename.newName("{T}", item("a{T}.txt"), 0)
+        assertEquals("a{T}_$stamp.txt", BatchRename.newName("{P}_{T}{S}", item("a{T}.txt"), 0))
+    }
 }

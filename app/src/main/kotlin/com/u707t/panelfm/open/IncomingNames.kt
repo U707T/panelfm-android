@@ -15,6 +15,12 @@ import java.io.File
 private const val MAX_NAME_BYTES = 200
 private const val MAX_EXTENSION_BYTES = 32
 
+/**
+ * 写入中的中间文件后缀。文件名格式固定为 `<目标名>.<代际号>.part`（见 `IncomingFileReceiver`），
+ * 常量放在这里是为了让「识别某个 `.part` 属于哪个目标」的纯函数与写方共用同一份口径。
+ */
+internal const val INCOMING_PART_SUFFIX = ".part"
+
 internal fun sanitizeIncomingName(raw: String): String {
     // 只取最后一段：既处理 `/` 也处理 Windows 的 `\`，再清洗非法字符。
     val base = raw.substringAfterLast('/').substringAfterLast('\\')
@@ -67,4 +73,28 @@ internal fun uniqueIncomingTarget(dir: File, name: String): File {
         if (!candidate.exists()) return candidate
         i++
     }
+}
+
+/**
+ * [fileName] 是不是「目标名为 [targetName] 的那次接收」留下的 `.part` 中间文件。
+ *
+ * ## 为什么不能只按前缀判断（2026-12-22 审计复核 🔵4）
+ *
+ * 旧实现在崩溃恢复里用 `name.startsWith(target.name + ".") && name.endsWith(".part")`，
+ * 于是目标 `a` 会命中**别的接收**留下的 `a.pdf.3.part`：一次崩溃恢复被误判成
+ * 「还有 .part 没写完」→ 已完成的副本被当成半成品，恢复直接放弃（用户看到「接收失败」）。
+ *
+ * 中间名的形状是固定的 `<目标名>.<代际号>.part`，所以精确解析即可：
+ * 去掉 `.part` 后取**最后一个** `.` 之前的部分作为目标名、之后的部分作为代际号
+ * （代际号必须是纯数字）。目标名自己带点（`a.pdf`）也不是问题，因为取的最后一个点。
+ */
+internal fun isPartArtifactOf(fileName: String, targetName: String): Boolean {
+    if (!fileName.endsWith(INCOMING_PART_SUFFIX)) return false
+    val stem = fileName.removeSuffix(INCOMING_PART_SUFFIX)
+    val dot = stem.lastIndexOf('.')
+    if (dot <= 0 || dot == stem.length - 1) return false
+    val base = stem.substring(0, dot)
+    val generation = stem.substring(dot + 1)
+    if (generation.isEmpty() || generation.any { it !in '0'..'9' }) return false
+    return base == targetName
 }

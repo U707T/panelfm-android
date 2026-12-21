@@ -266,7 +266,7 @@ class ZipEditorTest {
      * 加包到归档时的源读循环必须有 0 读保护：远端偶发 0 读是正常的，
      * 但「连续多次没有进展」必须判失败，否则整包改写会永远卡在本地重写阶段。
      */
-    @Test
+    @Test(timeout = 15_000) // R5：旧实现的手写读循环空转不返回，靠超时变红
     fun `源读恒返回 0：加包失败而不是空转`() = runBlocking {
         val dir = Files.createTempDirectory("zipedit-stuck").toFile()
         val zip = File(dir, "stuck.zip")

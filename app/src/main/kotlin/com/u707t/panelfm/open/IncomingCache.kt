@@ -33,7 +33,7 @@ internal object IncomingCache {
                 return@forEachIndexed
             }
             val age = now - f.lastModified()
-            if (f.name.endsWith(".part") && age > partMaxAgeMs) {
+            if (f.name.endsWith(INCOMING_PART_SUFFIX) && age > partMaxAgeMs) {
                 if (f.delete()) deleted++
                 return@forEachIndexed
             }
@@ -55,7 +55,7 @@ internal object IncomingCache {
 
     /**
      * 本次清理要保护的文件名：**正在写**的名字 + 当前 [IncomingState.Ready] / [IncomingState.Batch]
-     * 引用的副本名。
+     * 引用的副本名 + **正在被预览 / 编辑器打开**的副本名（[leased]，审计 🔵3）。
      *
      * 旧实现把每个成功接收的 `target.name` 永久塞进保护集合，`cleanup` 命中就直接
      * `return@forEachIndexed`，连年龄和容量两条规则一起跳过。于是「用其他应用打开」同一文件
@@ -63,9 +63,16 @@ internal object IncomingCache {
      * （1.5 GB 视频 ≈ 4.5 GB），与 `docs/OPEN-WITH.md` 承诺的 512 MB 上限矛盾。
      * 保护只应覆盖「正在写的临时文件」和「用户当前正要打开/正在看的那一份」。
      */
-    fun protectionNames(state: IncomingState, writing: Set<String>): Set<String> {
-        val out = HashSet<String>(writing.size + 4)
+    fun protectionNames(
+        state: IncomingState,
+        writing: Set<String>,
+        leased: Set<String> = emptySet(),
+    ): Set<String> {
+        val out = HashSet<String>(writing.size + leased.size + 4)
         out += writing
+        // 已被预览 / 编辑器打开的副本（审计 🔵3）：状态离开 Ready 之后它们只是普通缓存文件，
+        // 没有这份租约就会被下一次容量清理删掉 —— 正在看的东西不该被后台清理动。
+        out += leased
         when (state) {
             is IncomingState.Ready -> out += state.name
             // 只有落在接收目录里的副本需要保护；[IncomingState.BatchItem.isCopy] = false 的是原文件。

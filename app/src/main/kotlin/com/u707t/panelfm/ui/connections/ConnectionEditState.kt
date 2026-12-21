@@ -28,6 +28,15 @@ internal class ConnectionEditState(
     prefillHost: String?,
     prefillPort: Int?,
     initialType: ConnectionType?,
+    /**
+     * 全局「信任自签证书」开关（设置页）的值。
+     *
+     * 只在**新建连接**时用作初值：`buildOptions()` 会无条件写 `trustSelfSigned` 键，
+     * 初值恒为 false 时那个键恒为 `"false"`，于是协议层 `option(...) ?: trustSelfSignedDefault`
+     * 的兜底永远轮不到 —— 设置页写着「对之后新建的连接生效」却完全无效。
+     * 编辑既有连接仍以连接自己的值优先（连接级 false 必须能覆盖全局 true）。
+     */
+    trustSelfSignedDefault: Boolean = false,
 ) {
 
     private val storedSecrets = SftpSecrets.parse(rawSecret)
@@ -54,9 +63,11 @@ internal class ConnectionEditState(
     )
 
     // 与 DavConfig / S3Config 的同款 fallback 对齐（键缺失按端口推：443 = HTTPS）
-    var secure by mutableStateOf(existing?.option("secure")?.toBoolean() ?: (port.toIntOrNull() == 443))
+    var secure by mutableStateOf(
+        existing?.option("secure")?.toBoolean() ?: secureForPort(port.toIntOrNull() ?: type.defaultPort)
+    )
     var trustSelfSigned by mutableStateOf(
-        existing?.option(ConnectionConfig.OPT_TRUST_SELF_SIGNED)?.toBoolean() ?: false
+        existing?.option(ConnectionConfig.OPT_TRUST_SELF_SIGNED)?.toBoolean() ?: trustSelfSignedDefault
     )
     var implicitTls by mutableStateOf(
         existing?.option(ConnectionConfig.OPT_IMPLICIT_TLS)?.toBoolean() ?: false
@@ -78,7 +89,14 @@ internal class ConnectionEditState(
             existingDav != null ->
                 WebDavUrl.build(existingDav.host, existingDav.port, secure, existingDav.basePath)
             initialType == ConnectionType.WEBDAV && !prefillHost.isNullOrBlank() ->
-                WebDavUrl.build(prefillHost, prefillPort ?: 80, false, "/")
+                // 扫描到 443 / 8443 时预选 WebDAV，预填 URL 也必须跟着走 https：
+                // 硬编码 false 会让 443 恒成 `http://host:443/`（明文打到 TLS 端口，报错与真因无关）
+                WebDavUrl.build(
+                    prefillHost,
+                    prefillPort ?: 80,
+                    secureForPort(prefillPort ?: 80),
+                    "/",
+                )
             else -> ""
         }
     )

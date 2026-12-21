@@ -81,6 +81,9 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
     var sheet by remember { mutableStateOf<SettingsSheet?>(null) }
     var showAbout by remember { mutableStateOf(false) }
     var showCrashLog by remember { mutableStateOf(false) }
+    // 「清空崩溃日志」是破坏性且不可撤销的动作：先二次确认，清完给一句回执
+    var confirmClearCrash by remember { mutableStateOf(false) }
+    var crashClearedCount by remember { mutableStateOf(-1) }
     var editUserAgent by remember { mutableStateOf(false) }
 
     // 写设置失败的可见出口（审计 🟡2）：`PrefsStore` 的 set* 现在返回 Boolean，失败会广播一条
@@ -234,7 +237,9 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
             SettingsGroup("传输") {
                 SettingsSwitchRow(
                     title = "信任自签证书",
-                    subtitle = "对之后新建的连接生效",
+                    // 文案必须与真实行为一致：新建连接按这个值取初值并落库；
+                    // 已有连接各自带着自己的 trustSelfSigned 值，不受这里影响
+                    subtitle = "新建连接默认生效，已有连接按各自开关",
                     checked = settings.trustSelfSigned,
                     onCheckedChange = { on -> scope.launch { container.prefs.setTrustSelfSigned(on) } },
                 )
@@ -525,11 +530,47 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
             message = text,
             extraAction = if (files.isEmpty()) null else (
                 "清空全部" to {
-                    com.u707t.panelfm.core.common.CrashLog.clear()
-                    showCrashLog = false
+                    // 不再一键清空：日志是 release 下唯一的闪退取证手段，误触就找不回来了
+                    confirmClearCrash = true
                 }
             ),
             onDismiss = { showCrashLog = false },
+        )
+    }
+
+    // 「清空全部」的二次确认（清完给回执，不再静默关窗）
+    if (confirmClearCrash) {
+        AlertDialog(
+            onDismissRequest = { confirmClearCrash = false },
+            title = { Text("清空崩溃日志？") },
+            text = {
+                Text(
+                    "将删除全部崩溃日志，无法恢复。\n" +
+                        "崩溃日志是排查闪退的唯一线索——需要留档请先返回上一框点「复制」。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cleared = com.u707t.panelfm.core.common.CrashLog.list().size
+                    com.u707t.panelfm.core.common.CrashLog.clear()
+                    confirmClearCrash = false
+                    showCrashLog = false
+                    crashClearedCount = cleared
+                }) { Text("清空") }
+            },
+            dismissButton = { TextButton(onClick = { confirmClearCrash = false }) { Text("取消") } },
+        )
+    }
+
+    if (crashClearedCount >= 0) {
+        MessageDialog(
+            title = "已清空崩溃日志",
+            message = if (crashClearedCount == 0) {
+                "没有可清空的记录。"
+            } else {
+                "已清空 $crashClearedCount 条崩溃日志。之后再出现闪退会重新记录。"
+            },
+            onDismiss = { crashClearedCount = -1 },
         )
     }
 

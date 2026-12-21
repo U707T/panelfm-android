@@ -159,12 +159,23 @@ internal fun ConnectionCommonFields(
     )
 }
 
-/** SFTP：认证方式、私钥、口令、跳板机、TOFU 提示。 */
+/**
+ * SFTP：认证方式、私钥、口令、跳板机、TOFU 提示、主机指纹清理。
+ *
+ * @param onForgetHostKey 删除 `known_host` 里的 (host, port)；由 `ConnectionEditScreen` 注入，
+ *   本段只负责把「要清哪一对」算出来（[hostKeyTarget]）并渲染按钮。
+ * @param originalHostKey 编辑既有连接时的原始 (host, port)；null = 新建。
+ *   用来判断 host/port 是否被改动——改过之后旧指纹仍在库里，必须给用户一个显式入口。
+ * @param busy 保存 / 测试进行中：清指纹同样要落库，期间禁用。
+ */
 @Composable
 internal fun SftpSection(
     state: ConnectionEditState,
     onPickKey: () -> Unit,
     onShowPublicKey: () -> Unit,
+    onForgetHostKey: (HostKeyTarget) -> Unit,
+    originalHostKey: HostKeyTarget?,
+    busy: Boolean,
 ) {
     Text("认证方式", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 4.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -247,10 +258,39 @@ internal fun SftpSection(
         )
     }
     Text(
-        "安全提示：首次连接会自动记录主机指纹（TOFU）；指纹变化时会拒绝连接并提示。",
+        "安全提示：首次连接会自动记录主机指纹（TOFU）；指纹变化时会拒绝连接并提示。" +
+            "服务器换了密钥（重装 / 换机器）时，用下面的「忘记主机指纹」清除后重连。",
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
+
+    // ---------------- 主机指纹（known_host）
+    // 协议层的 TOFU 失败文案让用户「忘记主机指纹」，但过去全仓没有这个入口：
+    // `HostKeyDao.forget()` 零调用、编辑页 / 设置页都没有按钮，用户只能清 App 数据。
+    // `known_host` 以 (host, port) 为主键，也不随连接删除级联 —— 删连接重建也躲不过旧指纹。
+    val currentHostKey = hostKeyTarget(state.host, state.port)
+    TextButton(
+        onClick = { currentHostKey?.let(onForgetHostKey) },
+        enabled = currentHostKey != null && !busy,
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+    ) {
+        Text(forgetHostKeyLabel(currentHostKey), style = MaterialTheme.typography.labelMedium)
+    }
+    // 改了主机 / 端口之后旧条目还在：给出提示 + 可点的清理入口，**不静默清**
+    staleHostKeyTarget(originalHostKey, currentHostKey)?.let { stale ->
+        Text(
+            staleHostKeyHint(stale),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        TextButton(
+            onClick = { onForgetHostKey(stale) },
+            enabled = !busy,
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+        ) {
+            Text("清除旧主机指纹（${stale.label}）", style = MaterialTheme.typography.labelMedium)
+        }
+    }
 }
 
 /** SMB：共享名、域。起始路径在通用字段里。 */

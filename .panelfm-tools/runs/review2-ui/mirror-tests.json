@@ -1,0 +1,641 @@
+{
+  "current": [
+    {
+      "name": "BatchRename.表达式 P 与 S",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.序号 N 不补零",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.补零 zN",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.序号溢出",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.畸形括号保持原文",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.混合扫描",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.查找替换 纯文本",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.查找替换 正则",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.查找为空只走表达式",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.非法正则不抛异常",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.离谱修改时间",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.重名检测",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.预览只取前 N 项",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.previewRows 常量成本",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.duplicateTargets 跨父目录",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.默认表达式未改变",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.非法名字不进计划",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.invalidNameReason",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.压缩包内条目目标",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.轮转改名不算占用",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "BatchRename.临时名唯一",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]BatchRename.原名{1}不被替换",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]BatchRename.原名{T}不被替换",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]BatchRename.原名{z8}/{8}不被替换",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]BatchRename.表达式与原名互不干扰",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]PlanGate.键相等才可用",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]PlanGate.未算完不可用",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]PlanGate.跳过非法项可执行",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]PlanGate.无非法项原样交回",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]PlanGate.全部非法无可执行项",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]FolderDiff.右未知不入选",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]FolderDiff.左未知不入选",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]FolderDiff.两侧未知",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]FolderDiff.两侧已知才比较",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]FolderDiff.大小不同但时间已知",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]FolderDiff.目录不计未知",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]FolderDiff.左新目录单独计数",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]FolderDiff.未知时间目录不计数",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]Permission.12 位读数",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]Permission.已提交文案",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]Permission.部分失败",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]ApkPure.证书缺失不谎报未签名",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]ApkPure.摘要优先",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]ApkPure.两边都无才未签名",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]ApkPure.缓存键随长度/mtime",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]ApkPure.缓存键文件名安全",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]ApkPure.缓存解析合格",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]ApkPure.缓存解析不合格当未命中",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]ApkPure.权限排序",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]ApkPure.权限去重短名不合并",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]ApkPure.空串不占行",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]EpubEntry.图片单独上限",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]EpubEntry.上限可覆盖",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]EpubEntry.等于上限放行",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]EpubEntry.9MB 图不再超限",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]EpubEntry.大小未知不预判",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]EpubEntry.三态分开",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]MediaGuard.0 读累加/有进展归零",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]MediaGuard.第 3 次才失败",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]MediaGuard.模拟 Media3 序列",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[新]MediaGuard.文案与类型",
+      "ok": true,
+      "err": null
+    }
+  ],
+  "mutant": [
+    {
+      "name": "[变异/旧实现] BatchRename.表达式 P 与 S",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.序号 N 不补零",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.补零 zN",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.序号溢出",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.畸形括号保持原文",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.混合扫描",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.查找替换 纯文本",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.查找替换 正则",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.查找为空只走表达式",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.非法正则不抛异常",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.离谱修改时间",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.重名检测",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.预览只取前 N 项",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.previewRows 常量成本",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.duplicateTargets 跨父目录",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.默认表达式未改变",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.非法名字不进计划",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.invalidNameReason",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.压缩包内条目目标",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.轮转改名不算占用",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] BatchRename.临时名唯一",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]BatchRename.原名{1}不被替换",
+      "ok": false,
+      "err": " expected='报告{1}.txt' actual='报告1.txt'"
+    },
+    {
+      "name": "[变异/旧实现] [新]BatchRename.原名{T}不被替换",
+      "ok": false,
+      "err": " expected='a{T}.jpg' actual='a20231115_061320.jpg'"
+    },
+    {
+      "name": "[变异/旧实现] [新]BatchRename.原名{z8}/{8}不被替换",
+      "ok": false,
+      "err": " expected='x{z8}y.txt' actual='x15y.txt'"
+    },
+    {
+      "name": "[变异/旧实现] [新]BatchRename.表达式与原名互不干扰",
+      "ok": false,
+      "err": " expected='报告{1}_备份.txt' actual='报告1_备份.txt'"
+    },
+    {
+      "name": "[变异/旧实现] [新]PlanGate.键相等才可用",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]PlanGate.未算完不可用",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]PlanGate.跳过非法项可执行",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]PlanGate.无非法项原样交回",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]PlanGate.全部非法无可执行项",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]FolderDiff.右未知不入选",
+      "ok": false,
+      "err": " expected=[] actual=['a.txt']"
+    },
+    {
+      "name": "[变异/旧实现] [新]FolderDiff.左未知不入选",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]FolderDiff.两侧未知",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]FolderDiff.两侧已知才比较",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]FolderDiff.大小不同但时间已知",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]FolderDiff.目录不计未知",
+      "ok": false,
+      "err": " expected=[] actual=[DiffEntry(name='a.txt', state='DIFFERENT', left=FileMetadata(uri=VfsUri(scheme='local', host='emulated', path='/left/a.txt'), name='a.txt', is_directory=False, size=10, last_modified=1000), right=FileMetadata(uri=VfsUri(scheme='local', host='emulated', path='/right/a.txt'), name='a.txt', is_directory=False, size=10, last_modified=-1))]"
+    },
+    {
+      "name": "[变异/旧实现] [新]FolderDiff.左新目录单独计数",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]FolderDiff.未知时间目录不计数",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]Permission.12 位读数",
+      "ok": false,
+      "err": " expected='0644' actual='644'"
+    },
+    {
+      "name": "[变异/旧实现] [新]Permission.已提交文案",
+      "ok": false,
+      "err": "权限已修改为 4755（1 项）"
+    },
+    {
+      "name": "[变异/旧实现] [新]Permission.部分失败",
+      "ok": false,
+      "err": "权限已修改：成功 3 项，失败 2 项"
+    },
+    {
+      "name": "[变异/旧实现] [新]ApkPure.证书缺失不谎报未签名",
+      "ok": false,
+      "err": "未签名"
+    },
+    {
+      "name": "[变异/旧实现] [新]ApkPure.摘要优先",
+      "ok": false,
+      "err": " expected='未签名' actual='  '"
+    },
+    {
+      "name": "[变异/旧实现] [新]ApkPure.两边都无才未签名",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]ApkPure.缓存键随长度/mtime",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]ApkPure.缓存键文件名安全",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]ApkPure.缓存解析合格",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]ApkPure.缓存解析不合格当未命中",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]ApkPure.权限排序",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]ApkPure.权限去重短名不合并",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]ApkPure.空串不占行",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]EpubEntry.图片单独上限",
+      "ok": false,
+      "err": " expected=25165824 actual=8388608"
+    },
+    {
+      "name": "[变异/旧实现] [新]EpubEntry.上限可覆盖",
+      "ok": false,
+      "err": " expected=5000 actual=1000"
+    },
+    {
+      "name": "[变异/旧实现] [新]EpubEntry.等于上限放行",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]EpubEntry.9MB 图不再超限",
+      "ok": false,
+      "err": "9MB 图片必须能读"
+    },
+    {
+      "name": "[变异/旧实现] [新]EpubEntry.大小未知不预判",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "[变异/旧实现] [新]EpubEntry.三态分开",
+      "ok": false,
+      "err": "9MB 图应为 Read"
+    },
+    {
+      "name": "[变异/旧实现] [新]MediaGuard.0 读累加/有进展归零",
+      "ok": false,
+      "err": " expected=1 actual=0"
+    },
+    {
+      "name": "[变异/旧实现] [新]MediaGuard.第 3 次才失败",
+      "ok": false,
+      "err": "expected true"
+    },
+    {
+      "name": "[变异/旧实现] [新]MediaGuard.模拟 Media3 序列",
+      "ok": false,
+      "err": " expected=8 actual=-1"
+    },
+    {
+      "name": "[变异/旧实现] [新]MediaGuard.文案与类型",
+      "ok": true,
+      "err": null
+    }
+  ],
+  "structural": [
+    {
+      "name": "W1 接线：Plan.skippedInvalid / acceptInvalid / 权限 / APK / Media / EPUB",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "W2 digest 缓存键与 cache/apk 既有文件",
+      "ok": true,
+      "err": null
+    },
+    {
+      "name": "W3 计划/输入错位：旧模型必错帧、新模型交 null",
+      "ok": true,
+      "err": null
+    }
+  ],
+  "summary": {
+    "passed": 61,
+    "total": 61,
+    "mutant_red": 18,
+    "mutant_green": 43,
+    "structural_pass": 3,
+    "structural_total": 3
+  }
+}

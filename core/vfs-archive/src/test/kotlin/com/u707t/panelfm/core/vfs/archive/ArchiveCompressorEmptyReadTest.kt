@@ -93,7 +93,7 @@ class ArchiveCompressorEmptyReadTest {
         return mem to locator
     }
 
-    @Test
+    @Test(timeout = 15_000) // R5：旧实现空转不返回，靠超时变红而不是挂住 CI
     fun `ZIP：源读恒为 0 时压缩失败而不是空转`() = runBlocking {
         val (mem, locator) = fixture()
         val error = runCatching {
@@ -108,7 +108,7 @@ class ArchiveCompressorEmptyReadTest {
         assertNull("失败时不得写目标", mem.files["/out.zip"])
     }
 
-    @Test
+    @Test(timeout = 15_000)
     fun `7z：源读恒为 0 时压缩失败而不是空转`() = runBlocking {
         val (mem, locator) = fixture()
         val error = runCatching {
@@ -140,7 +140,7 @@ class ArchiveCompressorEmptyReadTest {
      * `closeArchiveEntry()` 抛 `closed at 0 before 1024 bytes specified`。
      * 如果它盖在「读取无进展」上面，用户看到的是一句完全不知道该怎么办的英文。
      */
-    @Test
+    @Test(timeout = 15_000)
     fun `TAR：0 读失败时保留「读取无进展」这个原因`() = runBlocking {
         val (mem, locator) = fixture()
         val error = runCatching {

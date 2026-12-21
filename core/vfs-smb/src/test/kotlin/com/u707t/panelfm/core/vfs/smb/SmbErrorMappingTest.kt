@@ -4,6 +4,7 @@ import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.hierynomus.mserref.NtStatus
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -88,5 +89,73 @@ class SmbErrorMappingTest {
         assertTrue(protocol is VfsException.ProtocolError)
         assertTrue("要能看出是什么操作失败的：${protocol.message}", protocol.message.orEmpty().contains("重命名失败"))
         assertTrue("要带上原始状态：${protocol.message}", protocol.message.orEmpty().contains("STATUS_INVALID_PARAMETER"))
+    }
+
+    // ---------------------------------------------------------------- 读流错误口径（审计 🟡）
+
+    @Test
+    fun `读流IO异常归一成可重试网络错误并保留cause`() {
+        val reset = java.net.SocketException("Connection reset")
+        val failure = smbReadFailure(reset, target, fallback)
+        assertTrue("必须是网络错误：$failure", failure is VfsException.Network)
+        val network = failure as VfsException.Network
+        assertEquals(VfsException.Network.Kind.UNREACHABLE, network.kind)
+        assertTrue("文案要说明读取中断：${network.message}", network.message.orEmpty().contains("读取中断"))
+        assertTrue("文案要说明可重试：${network.message}", network.message.orEmpty().contains("可重试"))
+        assertTrue("必须保留原始异常", network.cause === reset)
+        assertEquals("UI 文案必须是中文", "无法访问该地址", network.userMessage)
+        assertFalse(
+            "userMessage 不能露出英文原文：${network.userMessage}",
+            network.userMessage.contains("reset", ignoreCase = true),
+        )
+    }
+
+    @Test
+    fun `读流超时归TIMEOUT`() {
+        val failure = smbReadFailure(java.net.SocketTimeoutException("Read timed out"), target, fallback)
+        assertEquals(VfsException.Network.Kind.TIMEOUT, (failure as VfsException.Network).kind)
+        assertEquals("连接超时：请检查网络或端口", failure.userMessage)
+    }
+
+    @Test
+    fun `读流遇到NtStatus时保留协议语义`() {
+        // ACCESS_DENIED 发生在 read 里也不能被说成网络错误
+        val denied = smbReadFailure(apiException(NtStatus.STATUS_ACCESS_DENIED), target, fallback)
+        assertTrue("已知路径的拒绝访问应归权限：$denied", denied is VfsException.Permission)
+        // 会话失效 / 共享断开：如实报，不冒充网络
+        val quota = smbReadFailure(apiException(NtStatus.STATUS_DISK_FULL), target, fallback)
+        assertTrue("空间不足要归 Quota：$quota", quota is VfsException.Quota)
+    }
+
+    /** 构造真实的 smbj 异常（状态码走 packet header，smbj 只提供这个入口）。 */
+    private fun apiException(status: NtStatus): com.hierynomus.mssmb2.SMBApiException {
+        val header = com.hierynomus.mssmb2.SMB2PacketHeader()
+        header.statusCode = status.value
+        return com.hierynomus.mssmb2.SMBApiException(header, "test")
+    }
+
+    @Test
+    fun `读流已有语义的VfsException原样返回`() {
+        val auth = VfsException.Auth("认证失败（401）", 401)
+        assertTrue(smbReadFailure(auth, target, fallback) === auth)
+    }
+
+    @Test
+    fun `读流非IO异常不冒充网络问题`() {
+        val failure = smbReadFailure(IllegalStateException("状态错乱"), target, fallback)
+        assertTrue("非 IO 应归协议错误：$failure", failure is VfsException.ProtocolError)
+        assertTrue("文案要说明是读取中断：${failure.message}", failure.message.orEmpty().contains("读取中断"))
+    }
+
+    @Test
+    fun `读流取消原样透传`() {
+        val cancelled = kotlinx.coroutines.CancellationException("用户取消")
+        var thrown: Throwable? = null
+        try {
+            smbReadFailure(cancelled, target, fallback)
+        } catch (e: Throwable) {
+            thrown = e
+        }
+        assertTrue("取消必须原样抛出：$thrown", thrown === cancelled)
     }
 }

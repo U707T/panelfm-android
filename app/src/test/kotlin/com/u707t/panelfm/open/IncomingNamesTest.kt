@@ -1,6 +1,7 @@
 package com.u707t.panelfm.open
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -82,5 +83,46 @@ class IncomingNamesTest {
         File(dir, "README").writeText("old")
 
         assertEquals("README (1)", uniqueIncomingTarget(dir, "README").name)
+    }
+
+    // ------------------------------------------------------------------ 审计 🔵4：`.part` 归属要精确
+
+    /**
+     * 崩溃恢复靠「目录里还有没有属于本次目标的 `.part`」判断副本是否写完。
+     * 旧实现用 `startsWith(target.name + ".") && endsWith(".part")`，目标 `a` 会命中
+     * **别的接收**留下的 `a.pdf.3.part` → 已完成的副本被误判成半成品，恢复直接放弃。
+     */
+    @Test
+    fun `名字互为前缀的 part 不能算作本次接收的中间文件`() {
+        assertFalse(
+            "`a.pdf.3.part` 属于目标 a.pdf，不属于目标 a",
+            isPartArtifactOf("a.pdf.3.part", "a"),
+        )
+        assertFalse("`ab.3.part` 不属于目标 a", isPartArtifactOf("ab.3.part", "a"))
+        assertFalse("`a.3.part.bak` 不是 .part", isPartArtifactOf("a.3.part.bak", "a"))
+    }
+
+    @Test
+    fun `本次接收自己的 part 能被精确认出`() {
+        assertTrue("`a.3.part` 属于目标 a", isPartArtifactOf("a.3.part", "a"))
+        assertTrue("目标名带点时仍按最后一个点解析", isPartArtifactOf("a.pdf.3.part", "a.pdf"))
+        assertTrue("目标名带点、代际号多位", isPartArtifactOf("v1.2.10.7.part", "v1.2.10"))
+    }
+
+    @Test
+    fun `解析不出代际号的不算 part`() {
+        assertFalse("没有代际号", isPartArtifactOf("a.part", "a"))
+        assertFalse("代际号不是数字", isPartArtifactOf("a.x.part", "a"))
+        assertFalse("代际号为空", isPartArtifactOf("a..part", "a"))
+        assertFalse("目标名必须全等", isPartArtifactOf("a.3.part", "A"))
+    }
+
+    /** 真实落盘名由同一份口径拼接：`<目标名>.<代际号>.part`（写方与识别方不能各写一份字面量）。 */
+    @Test
+    fun `写方拼出的中间名能被识别方认回`() {
+        val target = sanitizeIncomingName("报告 2026.pdf")
+        val part = "$target.${42}$INCOMING_PART_SUFFIX"
+        assertTrue(isPartArtifactOf(part, target))
+        assertFalse("别的目标不能认领它", isPartArtifactOf(part, target.removeSuffix(".pdf")))
     }
 }

@@ -26,6 +26,15 @@ data class VfsCapabilities(
     val resumable: Resumability = Resumability.NONE,
     /** 可修改权限（chmod） */
     val permissions: Boolean = false,
+    /**
+     * 特殊权限位（SUID / SGID / 粘滞位，即 mode 的 0o4000 / 0o2000 / 0o1000）**不会静默丢位**。
+     *
+     * 用于 UI 决定权限对话框是否显示这三档。语义是「如实处理」，不是「一定成功」：
+     *  - SFTP：true —— 协议里 mode 是完整 u32，读写都带特殊位；
+     *  - FTP：true —— 发送 4 位八进制（如 `SITE CHMOD 4755`）；服务器拒绝时明确报错，不静默截断；
+     *  - 只动 9 位的后端（本地 `File.setExecutable` 一类）：保持默认 false，UI 就不该让它勾。
+     */
+    val specialPermissions: Boolean = false,
     /** 能拿到容量信息 */
     val space: Boolean = false,
     val symlinks: Boolean = false,

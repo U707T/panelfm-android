@@ -70,7 +70,9 @@ class TrashServiceTest {
                 main = Dispatchers.Unconfined,
             ),
         )
-        service = TrashService(dirs, LocalVfs(env))
+        // TrashService 只依赖「URI → 绝对路径」这一步（纯 JVM 可测），这里注入真实 LocalVfs 的实现
+        val vfs = LocalVfs(env)
+        service = TrashService(dirs) { uri -> vfs.absolutePath(uri) }
         return service
     }
 
@@ -285,8 +287,9 @@ class TrashServiceTest {
         val before = svc.list().single()
         val index = File(dirs.trashDir, "index.json")
         assertTrue(index.delete())
-        val reopened = TrashService(dirs, LocalVfs(VfsEnv(dirs,
-            PanelDispatchers(Dispatchers.IO, Dispatchers.IO, Dispatchers.Default, Dispatchers.Unconfined))))
+        val reopenedVfs = LocalVfs(VfsEnv(dirs,
+            PanelDispatchers(Dispatchers.IO, Dispatchers.IO, Dispatchers.Default, Dispatchers.Unconfined)))
+        val reopened = TrashService(dirs) { uri -> reopenedVfs.absolutePath(uri) }
         assertEquals(before, reopened.list().single())
         index.writeText("broken-json")
         assertEquals(before, reopened.list().single())

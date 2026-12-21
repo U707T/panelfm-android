@@ -1,0 +1,174 @@
+package com.u707t.panelfm.tools
+
+import com.u707t.panelfm.core.common.AppDirs
+import com.u707t.panelfm.core.vfs.VfsUri
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CancellationException
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+/**
+ * 回收站搬运的**进度 / 取消 / 空间预检**（审计 🟡，audit-browser#2）。
+ *
+ * 这一套刻意不构造 Android 版 `LocalVfs`（它 import `android.os.StatFs`，纯 JVM 里构造不出来）：
+ * [TrashService] 只依赖「URI → 绝对路径」这一步，测试注入 `uri.path` 即可，文件系统仍是真实的
+ * 临时目录（`TemporaryFolder`），所以断言的是真实的 rename / copy / 删除行为。
+ */
+class TrashProgressTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private lateinit var dirs: AppDirs
+
+    private fun newService(): TrashService {
+        dirs = AppDirs(
+            tmp.newFolder("files").absolutePath,
+            tmp.newFolder("cache").absolutePath,
+        ).also { it.ensure() }
+        // 与生产同一条路径映射规则（`authority=root` → 直接用 path）；只是不经 Android 的 LocalVfs
+        return TrashService(dirs) { uri -> uri.path.trimEnd('/').ifEmpty { "/" } }
+    }
+
+    private fun localUri(file: File): VfsUri = VfsUri.of("local", "root", file.absolutePath)
+
+    // ---------------------------------------------------------------- 进度
+
+    @Test
+    fun `进度按预枚举的条目数上报并收尾在 total`() = runBlocking {
+        val svc = newService()
+        val tree = tmp.newFolder("tree")
+        File(tree, "a.txt").writeText("a")
+        File(tree, "sub").mkdirs()
+        File(tree, "sub/b.txt").writeText("b")
+
+        val events = mutableListOf<Triple<Int, Int, String>>()
+        val result = svc.moveToTrashDetailed(listOf(localUri(tree))) { done, total, name ->
+            events += Triple(done, total, name)
+        }
+
+        assertEquals(1, result.recoverable)
+        // 目录自身 + a.txt + sub + b.txt = 4；枚举与搬运用同一口径，进度条才能走满
+        assertEquals("总量必须是枚举到的条目数", setOf(4), events.map { it.second }.toSet())
+        assertEquals("最后一次上报必须到达 total", 4, events.last().first)
+        // 单调不减（UI 的进度条不允许回退）
+        assertEquals(events.map { it.first }.sorted(), events.map { it.first })
+        // 首帧就报一次（done=0），否则进度条在慢速枚举期间空白
+        assertEquals(0, events.first().first)
+    }
+
+    @Test
+    fun `枚举失败时 total 用 -1 表示未知`() = runBlocking {
+        val svc = newService()
+        val real = File(tmp.newFolder("ws"), "real.txt").apply { writeText("x") }
+        val missing = File(tmp.root, "not-there.txt")
+
+        val totals = mutableListOf<Int>()
+        svc.moveToTrashDetailed(listOf(localUri(real), localUri(missing))) { _, total, _ -> totals += total }
+
+        assertEquals("任一枚举失败都不能假装知道总量", setOf(-1), totals.toSet())
+        // 真实文件仍然照常搬走（一条坏输入不能拖垮整批）
+        assertEquals(1, svc.list().size)
+        assertFalse(real.exists())
+    }
+
+    @Test
+    fun `被拒绝的条目也推进进度`() = runBlocking {
+        val svc = newService()
+        val trashDir = File(dirs.trashDir)
+        val done = mutableListOf<Int>()
+        // 删回收站目录自己 → 归属守卫拒绝，但仍属于「已处理」
+        svc.moveToTrashDetailed(listOf(localUri(trashDir))) { d, _, _ -> done += d }
+        assertEquals("拒绝也要推进，否则进度条永远差一截", done.last(), done.max())
+        assertTrue("回收站目录必须还在", trashDir.isDirectory)
+    }
+
+    // ---------------------------------------------------------------- 取消
+
+    @Test
+    fun `取消在下一个条目生效且已完成项先落索引`() = runBlocking {
+        val svc = newService()
+        val first = File(tmp.newFolder("ws1"), "first.txt").apply { writeText("1") }
+        val batch = tmp.newFolder("batch")
+        File(batch, "x.txt").writeText("x")
+        File(batch, "y.txt").writeText("y")
+
+        val job = Job()
+        val scope = CoroutineScope(Dispatchers.IO + job)
+        var cancelled = false
+        val deferred = scope.async {
+            svc.moveToTrashDetailed(listOf(localUri(first), localUri(batch))) { _, _, name ->
+                // 第一条搬完之后取消：下一轮 ensureActive() 必须立刻抛 CancellationException
+                if (!cancelled && name == first.name) {
+                    cancelled = true
+                    job.cancel()
+                }
+            }
+        }
+
+        val error = runCatching { deferred.await() }.exceptionOrNull()
+        assertTrue("取消必须原样上抛 CancellationException：$error", error is CancellationException)
+
+        // 已完成的条目必须在索引里 —— 否则文件「既不在原处、也不在回收站列表」
+        assertEquals("已完成项必须先落索引", listOf(first.name), svc.list().map { it.name })
+        assertFalse("第一条的源文件确实搬走了", first.exists())
+        // 第二条完全没动（取消点在条目边界，不留半截）
+        assertTrue("未开始的条目不能被删", File(batch, "x.txt").exists() && File(batch, "y.txt").exists())
+        // 半截副本不能留在回收站里（`.entries` 是 sidecar 目录，不算 payload）
+        val strayPayloads = File(dirs.trashDir).listFiles().orEmpty()
+            .filter { it.isDirectory && it.name != ".entries" }
+        assertTrue("半截副本不能留在回收站里：$strayPayloads", strayPayloads.isEmpty())
+    }
+
+    // ---------------------------------------------------------------- 空间预检（纯判定）
+
+    @Test
+    fun `空间不足的判定`() {
+        val reserve = TrashMinFreeReserveBytes
+        // 需要 + 预留 > 可用 → 跳过
+        assertTrue(trashCopyLacksSpace(needBytes = 100L, freeBytes = 100L + reserve - 1))
+        // 恰好够（含预留）→ 放行
+        assertFalse(trashCopyLacksSpace(needBytes = 100L, freeBytes = 100L + reserve))
+        // 未知大小（目录量不到 / 0 字节文件）→ 不拦
+        assertFalse(trashCopyLacksSpace(needBytes = 0L, freeBytes = 0L))
+        // 拿不到可信可用空间（usableSpace 出错返回 0）→ 不拦，宁可试一次
+        assertFalse(trashCopyLacksSpace(needBytes = Long.MAX_VALUE, freeBytes = 0L))
+        // 自定义预留量（测试/后续调整口径用）
+        assertTrue(trashCopyLacksSpace(needBytes = 10L, freeBytes = 9L, reserveBytes = 0L))
+        assertFalse(trashCopyLacksSpace(needBytes = 9L, freeBytes = 10L, reserveBytes = 0L))
+    }
+
+    // ---------------------------------------------------------------- 还原失败不留半截
+
+    @Test
+    fun `还原失败时原位置不留下不完整的同名文件`() = runBlocking {
+        val svc = newService()
+        val src = File(tmp.newFolder("ws2"), "data.bin").apply { writeText("payload") }
+        assertEquals(1, svc.moveToTrash(listOf(localUri(src))))
+        val entry = svc.list().single()
+
+        // 原位置的父目录被换成一个普通文件 → 还原必然失败（与 TrashServiceTest 的用例同一手法）
+        assertTrue(src.parentFile!!.delete())
+        src.parentFile!!.writeText("parent is now a file")
+
+        assertEquals(
+            "失败要报「原位置不可写」而不是别的结局",
+            TrashRestoreOutcome.TARGET_UNWRITABLE,
+            svc.restoreResult(entry),
+        )
+        // 关键：原位置不能出现同名残片（否则用户重试只会得到「名称 (1)」）
+        assertFalse("不能留下半截目标", src.exists())
+        assertNotNull("payload 必须仍在回收站里", File(dirs.trashDir, entry.trashName).let { if (it.exists()) it else null })
+        assertEquals("索引条目不能被摘掉", listOf(entry.id), svc.list().map { it.id })
+    }
+}

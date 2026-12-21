@@ -10,6 +10,12 @@ data class FileMetadata(
     val size: Long = -1L,
     val lastModified: Long = -1L,
     val mimeType: String? = null,
+    /**
+     * Unix 权限位，**12 位**（含 SUID 0o4000 / SGID 0o2000 / 粘滞 0o1000）。
+     *
+     * 只保留 9 位会让「读到的 0755 写回 4755 文件」把特殊位清掉，界面还报成功。
+     * 后端能否往返特殊位见 [VfsCapabilities.specialPermissions]。
+     */
     val permissions: Int? = null,
     val owner: String? = null,
     val group: String? = null,

@@ -47,12 +47,14 @@ import com.u707t.panelfm.ui.preview.VfsDataSourceFactory
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -248,10 +250,27 @@ class AppContainer(val app: Application) {
             Logx.d("AppContainer", "resume part cleanup skipped (session closed): ${part.path}")
             return
         }
-        engine.withDestinationLock(dest.parent ?: return) {
-            val latest = resumeDao.findFor(entry.source, dest)
-            if (latest != entry) return@withDestinationLock
-            vfs.delete(listOf(part))
+        // 审计 🟡：断点页也会列出**正在传输**的检查点，而活跃任务会把目标目录锁握上几小时。
+        // 旧实现无上限地等这把锁 —— 用户点「删除记录」后界面直接没反应（既不报错也删不掉）。
+        // 现在等锁最多 2s：超时 = 会话忙，跳过清残片，**记录照删**（[ResumeDao] 的文档承诺就是
+        // 「清理失败时保留半截文件」，删除记录本身不能被清理动作挡住）。
+        var deleted = false
+        val lockResult = withTimeoutOrNull(ResumePartLockTimeoutMs) {
+            engine.withDestinationLock(dest.parent ?: return@withTimeoutOrNull false) {
+                // 目标可能刚被活跃传输更新过：那条记录不是我们要删的，别动它的 .part。
+                val latest = resumeDao.findFor(entry.source, dest)
+                if (latest != entry) return@withDestinationLock false
+                // 锁已到手：删一个 .part 很快，但别让 2s 超时把删除切一半。
+                withContext(NonCancellable) { vfs.delete(listOf(part)) }
+                deleted = true
+                true
+            }
+        }
+        if (lockResult == null && !deleted) {
+            Logx.w(
+                "AppContainer",
+                "resume part cleanup skipped (destination busy > ${ResumePartLockTimeoutMs}ms): ${part.path}",
+            )
         }
     }
 
@@ -327,7 +346,8 @@ class AppContainer(val app: Application) {
     )
 
     /** 本地回收站（删除 → 回收站，可还原） */
-    val trash = TrashService(appDirs, localVfs)
+    // TrashService 只依赖「URI → 绝对路径」这一步（纯 JVM 可测），生产用 LocalVfs 实现它。
+    val trash = TrashService(appDirs) { uri -> localVfs.absolutePath(uri) }
 
     /** 远程管理：内置只读 HTTP 服务 */
     val remote = RemoteHttpServer(
@@ -852,5 +872,15 @@ class AppContainer(val app: Application) {
         archives.clear()
         archiveVersions.clear()
         Logx.i("AppContainer", "closed")
+    }
+
+    companion object {
+        /**
+         * 清理断点残片时等目标目录锁的上限（审计 🟡）。
+         *
+         * 活跃传输会长时间持有目标目录锁（直到这个文件传完 / 用户取消），无上限等待会让
+         * 「删除记录」按钮看起来完全没反应。2s 足够覆盖正常的一轮删除，又不会让界面卡住。
+         */
+        private const val ResumePartLockTimeoutMs = 2_000L
     }
 }

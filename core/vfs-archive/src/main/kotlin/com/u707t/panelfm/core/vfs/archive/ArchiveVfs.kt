@@ -3,6 +3,7 @@ package com.u707t.panelfm.core.vfs.archive
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.Logx
 import com.u707t.panelfm.core.common.MimeTypes
+import com.u707t.panelfm.core.common.copyStreamTo
 import com.u707t.panelfm.core.vfs.sortFileItems
 import com.u707t.panelfm.core.vfs.FileMetadata
 import com.u707t.panelfm.core.vfs.ListOptions
@@ -55,6 +56,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
 
@@ -177,8 +179,46 @@ class ArchiveVfs(
     private var zipFile: ZipFile? = null
     private var sevenZ: SevenZFile? = null
 
-    /** 索引已就绪（与「索引为空」区分：0 条目的压缩包也只应构建一次，第 5 批审计 🔵7） */
+    /**
+     * 索引已就绪（与「索引为空」区分：0 条目的压缩包也只应构建一次，第 5 批审计 🔵7）。
+     *
+     * `@Volatile`：写侧在 [connect] 的锁内发布，读侧（[list] / [stat] 的 `if (indexed) return`）
+     * 在锁外快速判断 —— 没有内存屏障时可能永远读到旧值，然后反复重建索引（第 8 批 🔵1）。
+     */
+    @Volatile
     private var indexed = false
+
+    /**
+     * 挂载代次：每次 [close] 自增。
+     *
+     * 用于「建索引期间被 close」的作废：`close()` 是**同步 API**（`VirtualFileSystem.close`
+     * 不是 suspend），不能阻塞等锁；它只把这一代标记退役，正在跑的 [buildIndex] 建完发现
+     * 代次变了就丢弃结果并关掉自己的句柄（见 [connect]）。这样既不必让 UI 线程等锁，
+     * 也不会把已关闭实例的句柄重新写成「活的」。
+     */
+    @Volatile
+    private var generation = 0
+
+    /** 还有 reader 打开的计数（[openRead] 到对应 [ArchiveReader.close]） */
+    private val activeReaders = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 已请求退役，但因为有 reader 还在读而把真正的句柄释放推迟到最后一位（第 8 批 🔵3） */
+    @Volatile
+    private var pendingClose = false
+
+    /**
+     * 「换掉但还不能关」的旧句柄（R1）。
+     *
+     * `close()` 之后同一实例再 `connect()`（关掉压缩包面板又立刻重进，后台复制还在读）
+     * 会让 [buildIndex] 换新一代句柄；旧的那一代如果直接 close，正在读的 reader 当场断。
+     * 有 reader 时先把旧句柄存到这里，等 reader 计数归零再一起释放（见 [releaseIdleLocked]）。
+     * 只在持有 [mutex] 的路径上读写。
+     */
+    private val retiredHandles = ArrayList<RetiredHandles>()
+
+    /** 一代被换下来的句柄（ZIP / 7z 二选一） */
+    private class RetiredHandles(val zip: ZipFile?, val sevenZ: SevenZFile?)
+
     private var uncheckableEntries = false
 
     /** ZIP：是否存在加密条目（决定是否需要口令、探测能否走中央目录，第 5 批 🔴1） */
@@ -236,6 +276,54 @@ class ArchiveVfs(
         uncheckableEntries = false
     }
 
+    /**
+     * 真正释放句柄。**只允许在持有 [mutex] 时调用**（close 的 tryLock 分支、
+     * connect 的作废分支、最后一个 reader 收尾）。
+     */
+    private fun closeHandlesLocked() {
+        runCatching { zipFile?.close() }
+        runCatching { sevenZ?.close() }
+        zipFile = null
+        sevenZ = null
+        indexed = false
+        // 注意：**不要**在这里 drainRetiredLocked()。这条路径也会被
+        // 「建索引期间被 close → 丢弃这一代」走到，而被换下来的旧句柄上可能还挂着 reader，
+        // 只有确认计数归零的 [releaseIdleLocked] / 无读者的 [close] 才允许释放它们。
+    }
+
+    /** 释放所有「被换下来」的旧句柄（调用前必须确认没有 reader 在读）。 */
+    private fun drainRetiredLocked() {
+        if (retiredHandles.isEmpty()) return
+        retiredHandles.forEach {
+            runCatching { it.zip?.close() }
+            runCatching { it.sevenZ?.close() }
+        }
+        Logx.d("ArchiveVfs", "释放 ${host.name} 的 ${retiredHandles.size} 代旧句柄")
+        retiredHandles.clear()
+    }
+
+    /**
+     * reader 计数归零时的收尾（持锁，且调用方已确认 `activeReaders == 0`）：
+     * 放掉被换下来的旧句柄；如果之前请求过户役，再把当前句柄也放掉。
+     */
+    private fun releaseIdleLocked() {
+        drainRetiredLocked()
+        if (pendingClose) {
+            closeHandlesLocked()
+            pendingClose = false
+            Logx.i("ArchiveVfs", "退役实例 ${host.name} 已释放（最后一位 reader 已关闭）")
+        }
+    }
+
+    /**
+     * 当前挂着「等 reader 收尾」的旧句柄代数。
+     *
+     * 只给单测用（R1 的可见证据）：`close()` + 同实例 `connect()` 换代时，只要还有 reader，
+     * 就应当看到 1 代挂着；最后一位 reader 关闭后回到 0。生产代码不读它。
+     * 读写都在 [mutex] 保护下，测试在 `connect()` / `reader.close()` 之后读，天然有序。
+     */
+    internal fun retiredHandleGenerations(): Int = retiredHandles.size
+
     data class Entry(
         val path: String,
         val name: String,
@@ -253,13 +341,27 @@ class ArchiveVfs(
             // 持锁 + 双重检查（第 7 批 🔵3）：旧实现在锁外建索引，close() 之后并发 list()
             // 会和「清空字段 → 重新扫」撞在一起（读到半个索引 / 用已关闭的句柄）。
             // 锁只覆盖建索引本身，list()/stat() 的读仍走各自的既有路径。
-            mutex.withLock {
-                if (!indexed) {
+            val ready = mutex.withLock {
+                if (indexed) {
+                    true
+                } else {
+                    // 记下开工时的代次：close() 只自增代次、不阻塞等锁（第 8 批 🔵1）
+                    val gen = generation
                     withContext(env.dispatchers.io) { buildIndex() }
-                    indexed = true
+                    if (generation == gen) {
+                        indexed = true
+                        pendingClose = false
+                        true
+                    } else {
+                        // 建索引期间被 close()：这一代已退役 → 丢弃结果与自己的句柄，
+                        // 交给下一次 connect 重新来（绝不把已关闭实例又写成「活的」）
+                        closeHandlesLocked()
+                        clearIndex()
+                        false
+                    }
                 }
             }
-            _state.value = VfsState.Ready
+            _state.value = if (ready) VfsState.Ready else VfsState.Idle
         } catch (e: kotlinx.coroutines.CancellationException) {
             close()
             clearIndex()
@@ -280,12 +382,27 @@ class ArchiveVfs(
     }
 
     private suspend fun buildIndex() {
-        // 重开前先放掉旧句柄（空包重建 / close 后重连场景，第 5 批审计 🔵7）：
+        // 重开前要换掉旧句柄（空包重建 / close 后重连场景，第 5 批审计 🔵7）：
         // 旧实现直接覆盖 zipFile/sevenZ 字段，旧句柄只能等 finalizer 兜底。
-        runCatching { zipFile?.close() }
-        runCatching { sevenZ?.close() }
+        // ⚠️ 但不能无条件 close（R1）：`close()` 之后同一实例再 connect()（面板关了又立刻重进、
+        // 后台复制还在读）时，旧句柄上还挂着 reader —— 直接关会让它当场 ClosedChannel。
+        // 有 reader 时就把旧句柄交给「计数归零再释放」的路径（retiredHandles → releaseIdleLocked）。
+        val oldZip = zipFile
+        val oldSevenZ = sevenZ
         zipFile = null
         sevenZ = null
+        if (oldZip != null || oldSevenZ != null) {
+            if (activeReaders.get() > 0) {
+                retiredHandles += RetiredHandles(oldZip, oldSevenZ)
+                Logx.d(
+                    "ArchiveVfs",
+                    "${host.name} 换代：旧句柄推迟释放（还有 ${activeReaders.get()} 个 reader 在读）",
+                )
+            } else {
+                runCatching { oldZip?.close() }
+                runCatching { oldSevenZ?.close() }
+            }
+        }
         // 索引在**局部**容器里建完、最后一次性赋给字段（第 7 批 🔵3）：
         // 边扫边往共享的 index 里塞时，并发的 list() 会看到「清空了一半」的索引。
         val newIndex = LinkedHashMap<String, Entry>()
@@ -681,6 +798,7 @@ class ArchiveVfs(
                     // （旧实现把一切失败都当 WRONG → 无限重试「口令不正确」，第 6 批 🟡2）。
                     is VfsException.Unsupported -> throw err
                     is VfsException.Io -> throw err
+                    is kotlinx.coroutines.CancellationException -> throw err // 取消 ≠ 口令问题（R4 同类）
                     // 数据级失败（ZipCrypto 校验字节 1/256 会放过错口令 → 之后 inflate 才炸、
                     // 或条目数据损坏）：维持「口令不正确 / 数据已损坏」口径，交给用户重试。
                     else -> PasswordCheck.WRONG
@@ -694,6 +812,7 @@ class ArchiveVfs(
                 val err = runCatching { openEntryStream(first.path).use { it.read() } }.exceptionOrNull()
                 when {
                     err == null -> PasswordCheck.OK
+                    err is kotlinx.coroutines.CancellationException -> throw err // 取消 ≠ 口令问题
                     err is VfsException.Auth -> PasswordCheck.NEEDED
                     password.isNullOrEmpty() -> PasswordCheck.NEEDED
                     else -> PasswordCheck.WRONG
@@ -722,17 +841,12 @@ class ArchiveVfs(
                     Logx.i("ArchiveVfs", "RAR 口令跳过验签：最小加密条目 ${encrypted.name} 为 ${Fmt.size(encrypted.size)}")
                     return@withContext PasswordCheck.OK
                 }
-                val err = runCatching { openEntryStream(encrypted.path).use { drain(it) } }.exceptionOrNull()
-                return@withContext if (err == null) PasswordCheck.OK else PasswordCheck.WRONG
+                val err = runCatching { openEntryStream(encrypted.path).use { drainStream(it) } }.exceptionOrNull()
+                // runCatching 会连 CancellationException 一起吞（copyStreamTo 每块都 ensureActive），
+                // 旧写法把「用户取消」报成「口令错误」（R4）；读取失败（Io）也不是口令问题。
+                return@withContext passwordCheckFailure(err)
             }
             else -> PasswordCheck.OK
-        }
-    }
-
-    private fun drain(stream: InputStream) {
-        val buf = ByteArray(64 * 1024)
-        while (stream.read(buf, 0, buf.size) >= 0) {
-            // 读完为止（RAR4 的 CRC 校验发生在流的末尾）
         }
     }
 
@@ -841,10 +955,17 @@ class ArchiveVfs(
 
     private fun readOnly() = VfsException.Unsupported("压缩包是只读的；用 ⇄ 复制到对面窗格即为解压")
 
-    override fun openRead(uri: VfsUri, offset: Long, length: Long): VfsReader =
-        ArchiveReader(innerPath(uri), offset)
+    override fun openRead(uri: VfsUri, offset: Long, length: Long): VfsReader {
+        // reader 引用计数（第 8 批 🔵3）：只要还有 reader 打开着，close() 就不真正释放句柄，
+        // 免得「退役实例宽限期到了 / 超限被立刻回收」把后台正在解压的流切断。
+        activeReaders.incrementAndGet()
+        return ArchiveReader(innerPath(uri), offset)
+    }
 
     private inner class ArchiveReader(private val path: String, private val start: Long) : VfsReader {
+
+        /** 幂等关闭：重复 close() 不能让引用计数变负 / 提前放句柄 */
+        private val released = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private var stream: InputStream? = null
         private var pos = start
@@ -912,19 +1033,12 @@ class ArchiveVfs(
             // 统一走 openEntryStream：加密条目在那里被解密（readFullyAt 不能直接用
             // ZipFile.getInputStream，否则加密包在随机读路径上会再次抛 UnsupportedZipFeatureException）
             openEntryStream(path, 0L).use { input ->
-                var skipped = 0L
-                while (skipped < position) {
-                    val s = input.skip(position - skipped)
-                    if (s <= 0) break
-                    skipped += s
-                }
+                // 必须真的定位到 position（R3）：旧的 `if (s <= 0) break` 在
+                // `InflaterInputStream.skip` 返回 0 时会从**偏移 0** 继续读，再 copyOf(read)
+                // 返回——位置错了却看起来像正常短读（预览/缩略图会拿到别的帧）。
+                skipToOffset(input, position)
                 val out = ByteArray(length)
-                var read = 0
-                while (read < length) {
-                    val n = input.read(out, read, length - read)
-                    if (n < 0) break
-                    read += n
-                }
+                val read = readFullyOrEof(input, out, length)
                 if (read == length) out else out.copyOf(read)
             }
         }
@@ -953,6 +1067,9 @@ class ArchiveVfs(
         override fun close() {
             runCatching { stream?.close() }
             stream = null
+            if (released.compareAndSet(false, true)) {
+                if (activeReaders.decrementAndGet() == 0) finishPendingClose()
+            }
         }
     }
 
@@ -1139,13 +1256,52 @@ class ArchiveVfs(
         }
     }
 
+    /**
+     * 关闭挂载（同步 API）。
+     *
+     * `VirtualFileSystem.close` 不是 suspend，**不能**在这里阻塞等 [mutex]（UI 线程调用会被
+     * 一次大包建索引卡住几秒）。做法（第 8 批 🔵1 / 🔵3）：
+     *  1. 先自增 [generation] 并把 [indexed] 复位 —— 都是 `@Volatile`，读侧与正在跑的
+     *     [buildIndex] 立刻能看到；它建完发现代次变了会自己关句柄、丢结果；
+     *  2. 锁空闲（[Mutex.tryLock]）就当场释放句柄 —— 绝大多数调用点都是这种情况；
+     *  3. 还有 reader 打开着（[activeReaders] > 0）就把释放推迟到最后一位 reader 关闭
+     *     （见 [ArchiveReader.close]）—— 否则「回收退役实例」会关掉后台还在解压的句柄。
+     */
     override fun close() {
-        runCatching { zipFile?.close() }
-        runCatching { sevenZ?.close() }
-        zipFile = null
-        sevenZ = null
-        indexed = false // 句柄已关：下次 connect 必须重建索引（第 5 批审计 🔵7）
+        generation++
+        indexed = false // 句柄已关 / 即将关：下次 connect 必须重建索引（第 5 批审计 🔵7）
         _state.value = VfsState.Idle
+        if (activeReaders.get() > 0) {
+            // 有 reader 还在读：先标退役，句柄等最后一个 reader 关闭再放
+            // 这里刻意留一条日志（R2）：真机上「reader 永不 close」会造成句柄一直挂着，
+            // 没有这条线索就只能靠猜。
+            Logx.w(
+                "ArchiveVfs",
+                "推迟释放压缩包 ${host.name}：还有 ${activeReaders.get()} 个 reader 在读取，等最后一个关闭",
+            )
+            pendingClose = true
+            return
+        }
+        pendingClose = false
+        if (mutex.tryLock()) {
+            try {
+                closeHandlesLocked()
+                drainRetiredLocked() // 没有 reader，被换下来那几代也一起放掉
+            } finally { mutex.unlock() }
+        }
+        // tryLock 失败说明有人正在锁内建索引：它会在发现代次变化后关闭句柄（见 [connect]）
+    }
+
+    /** 最后一个 reader 关掉时收尾：先放掉被换下来的旧句柄，再按退役标记释放当前句柄。 */
+    private fun finishPendingClose() {
+        if (mutex.tryLock()) {
+            try {
+                if (activeReaders.get() == 0) releaseIdleLocked()
+            } finally {
+                mutex.unlock()
+            }
+        }
+        // 锁被建索引占着时不用管：那一代已被 close() 作废，它会自己关句柄
     }
 
     /** 把 SevenZFile 适配成 InputStream（commons-compress 的 SevenZFile 不是 InputStream） */
@@ -1177,6 +1333,97 @@ class ArchiveVfs(
     companion object {
         /** RAR 口令验签上限：最小的加密条目超过它就跳过挂载期验签（留给实际读取时报错） */
         private const val RAR_VERIFY_MAX_BYTES = 64L * 1024 * 1024
+
+        /** 「连续这么多次 0 字节读 = 源没有进展」：与 VfsCopy / BoundedRead / copyStreamTo 同一口径 */
+        private const val MAX_EMPTY_READS = 3
+
+        /**
+         * 把 [input] 读进 [out] 的前 [length] 字节（**可短读**：EOF 即停，返回值 < length）。
+         *
+         * 随机读（[ArchiveReader.readFullyAt]）与预览都走这里：0 字节读 ≠ EOF，
+         * 连续 [MAX_EMPTY_READS] 次没有进展就判失败 —— 手写 `while (read < length)` 遇到
+         * 恒返回 0 的源会永远转圈（与 VfsCopy / BoundedRead 同口径）。
+         * 抽成 internal 是为了能用 fake 流单测（真实 zip 条目流很难造出 0 读）。
+         */
+        internal fun readFullyOrEof(input: InputStream, out: ByteArray, length: Int): Int {
+            var read = 0
+            var emptyReads = 0
+            while (read < length) {
+                val n = input.read(out, read, length - read)
+                if (n < 0) break
+                if (n == 0) {
+                    if (++emptyReads >= MAX_EMPTY_READS) {
+                        throw VfsException.Io("读取无进展：源已停止响应（已读 $read/$length 字节）")
+                    }
+                    continue
+                }
+                emptyReads = 0
+                read += n
+            }
+            return read
+        }
+
+        /**
+         * 读完一条流（RAR4 的 CRC 校验发生在流的末尾）。
+         *
+         * 收给 [copyStreamTo]（第 8 批 🔵2）：手写 `while (read(...) >= 0)` 在源偶发 0 读时
+         * 会**永远空转**（0 既不是 EOF 也不推进），而且每块都带 `ensureActive` 才能随时取消。
+         */
+        internal suspend fun drainStream(input: InputStream) {
+            input.copyStreamTo(OutputStream.nullOutputStream(), bufferSize = 64 * 1024)
+        }
+
+        /**
+         * 把 [input] 精确推进到 [position]（随机读的「偏移」前置条件，R3）。
+         *
+         * `InputStream.skip` 不保证推进：`InflaterInputStream.skip` 在缓冲区已耗尽时会返回 0，
+         * 旧写法 `if (s <= 0) break` 于是**停在半路**继续读 —— 读到的其实是偏移 0 附近的数据，
+         * 再被 `copyOf(read)` 裁成「看起来正常」的短数组。所以这里：
+         *  - skip 不推进就退化为「读掉」（语义等价，而且压缩流本来就得解出来才能跳过）；
+         *  - 连续 [MAX_EMPTY_READS] 次完全没有进展 → 判失败；
+         *  - EOF 提前到来（条目比 position 短）→ 也判失败：**绝不在偏移未到位时返回数据**。
+         *
+         * 抽成 internal 便于用 fake 流单测（真实 zip 流很难稳定造出「skip 返回 0」）。
+         */
+        internal fun skipToOffset(input: InputStream, position: Long) {
+            if (position <= 0L) return
+            var skipped = 0L
+            var emptyProgress = 0
+            val scratch = ByteArray(64 * 1024)
+            while (skipped < position) {
+                val s = runCatching { input.skip(position - skipped) }.getOrDefault(0L)
+                if (s > 0) {
+                    skipped += s
+                    emptyProgress = 0
+                    continue
+                }
+                // skip 不推进：退化为读掉（压缩流只能解出来才能跳过）
+                val want = minOf(scratch.size.toLong(), position - skipped).toInt()
+                val n = input.read(scratch, 0, want)
+                if (n < 0) {
+                    throw VfsException.Io("无法定位到偏移 $position（条目只有 $skipped 字节）")
+                }
+                if (n == 0) {
+                    if (++emptyProgress >= MAX_EMPTY_READS) {
+                        throw VfsException.Io("无法定位到偏移 $position（已跳过 $skipped 字节后无进展）")
+                    }
+                    continue
+                }
+                emptyProgress = 0
+                skipped += n
+            }
+        }
+
+        /**
+         * 口令探测失败的归类（R4）：取消原样上抛（用户取消不能被当成「口令错误」），
+         * 读取失败（[VfsException.Io]，例如 0 读卡死 / 数据读不出来）也不是口令问题，原样上抛。
+         */
+        internal fun passwordCheckFailure(err: Throwable?): PasswordCheck = when (err) {
+            null -> PasswordCheck.OK
+            is kotlinx.coroutines.CancellationException -> throw err
+            is VfsException.Io -> throw err
+            else -> PasswordCheck.WRONG
+        }
 
         /** AES 包的可执行出口文案（读条目时使用；AES 判据见顶层 [isAesEncrypted]） */
         private const val AES_UNSUPPORTED = "AES 加密 ZIP 暂不支持，请用 7z 或传统加密重打包"

@@ -210,3 +210,39 @@ internal fun openWithMenuLabel(count: Int): String =
  * 过滤期间暂停写回，保留过滤前那次真实位置。
  */
 internal fun shouldWriteScrollMemory(filtered: Boolean): Boolean = !filtered
+
+// ------------------------------------------------------------------------------------------------
+// 删除结果文案（回收站 / 直删 / 远端；审计 🟡：空间不足不能只报「已移入回收站 0 项」）
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * `deleteSelected` 的收尾文案（纯函数，单测钉住「每种失败原因都要能被看见」）。
+ *
+ * 优先级从「用户必须知道的拒绝」到「日常成功」：
+ *  1. 归属守卫拒绝（删了回收站目录本身 / 祖先 / 内部项）—— 最危险，必须解释；
+ *  2. 源清理不完整（副本可还原，但原处仍有残留）；
+ *  3. **空间不足**（跨卷搬入回收站前的预检把这条跳过了）—— 旧实现落到
+ *     「已移入回收站 0 项（可还原）」，用户既不知道原因、也不知道是哪一项；
+ *  4. 极速删除 / 全部进回收站 / 远端直删 / 混合。
+ */
+internal fun trashDeleteSummary(
+    trashed: Int,
+    trashRejected: Int,
+    trashCleanupFailed: Int,
+    trashNoSpace: Int,
+    noSpaceReason: String?,
+    fastDelete: Boolean,
+    remoteOnlyCount: Int,
+    sourceCount: Int,
+): String = when {
+    trashRejected > 0 ->
+        "已移入回收站 $trashed 项；$trashRejected 项没有移动：它们包含回收站目录（或位于回收站里），请在回收站页里还原或彻底删除"
+    trashCleanupFailed > 0 ->
+        "回收站已保留 $trashed 项完整副本；另有 $trashCleanupFailed 项源清理不完整（原处可能仍有剩余内容）"
+    trashNoSpace > 0 ->
+        "已移入回收站 $trashed 项（$trashNoSpace 项未能移动：${noSpaceReason ?: "回收站所在卷空间不足"}）"
+    fastDelete -> "已极速删除 $sourceCount 项"
+    remoteOnlyCount == 0 -> "已移入回收站 $trashed 项（可还原）"
+    trashed == 0 -> "已删除 $remoteOnlyCount 项"
+    else -> "已删除 $sourceCount 项（其中 $trashed 项移入回收站）"
+}

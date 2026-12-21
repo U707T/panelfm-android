@@ -20,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +69,8 @@ fun ConnectionEditScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    // 只读：设置页的全局「信任自签证书」开关（新建连接的初值来源）
+    val settings = container.settings.collectAsState()
 
     var loadingExisting by remember(connectionId) { mutableStateOf(connectionId != null) }
     var existing by remember(connectionId) { mutableStateOf<ConnectionConfig?>(null) }
@@ -170,13 +173,45 @@ fun ConnectionEditScreen(
     }
 
     val state = remember(connectionId) {
-        ConnectionEditState(existing, rawSecret, prefillHost, prefillPort, initialType)
+        // 「信任自签证书」新建时按全局开关取初值（设置页文案说的就是这件事）；
+        // 编辑既有连接仍以连接自己的值为先（见 ConnectionEditState 的参数说明）。
+        ConnectionEditState(
+            existing = existing,
+            rawSecret = rawSecret,
+            prefillHost = prefillHost,
+            prefillPort = prefillPort,
+            initialType = initialType,
+            trustSelfSignedDefault = settings.value.trustSelfSigned,
+        )
     }
+    // 编辑既有连接时的原始 (host, port)：判断 host/port 是否被改动过（改过则旧指纹仍在库里）
+    val originalHostKey = existing
+        ?.takeIf { it.host.isNotBlank() }
+        ?.let { HostKeyTarget(it.host.trim(), it.port) }
 
     var status by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var publicKeyLine by remember { mutableStateOf<String?>(null) }
     var showThumbOptions by remember { mutableStateOf(false) }
+
+    /**
+     * 删除 `known_host` 里的一条主机指纹（第二轮审计 🟡1）。
+     *
+     * TOFU 失败文案让用户「忘记主机指纹」，可过去没有任何入口：`HostKeyDao.forget()` 全仓零调用，
+     * 而 `known_host` 的键是 `(host, port)`，删连接重建也不清。用户只能清 App 数据。
+     */
+    fun forgetHostKey(target: HostKeyTarget) {
+        if (busy) return
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { container.hostKeyDao.forget(target.host, target.port) }
+            }
+            status = result.fold(
+                onSuccess = { "已清除主机指纹（${target.label}），下次连接将重新记录" },
+                onFailure = { e -> "清除主机指纹失败：${e.message ?: e.javaClass.simpleName}" },
+            )
+        }
+    }
 
     val keyPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -412,6 +447,9 @@ fun ConnectionEditScreen(
                 SftpSection(
                     state = state,
                     onPickKey = { keyPicker.launch(arrayOf("*/*")) },
+                    onForgetHostKey = ::forgetHostKey,
+                    originalHostKey = originalHostKey,
+                    busy = busy,
                     onShowPublicKey = {
                         scope.launch {
                             val line = runCatching {
@@ -440,15 +478,16 @@ fun ConnectionEditScreen(
         }
 
         // ---------------- 状态
-        status?.let {
+        // 配色按 connStatusTone 归类：旧实现只认五个前缀，「创建失败 / 保存已取消 / 私钥导入失败」
+        // 全是中性灰——一次没保存成功的操作看起来和「正在…」没有区别。
+        status?.let { text ->
             Text(
-                it,
+                text,
                 style = MaterialTheme.typography.bodySmall,
-                color = when {
-                    it.startsWith("连接成功") -> MaterialTheme.colorScheme.primary
-                    it.startsWith("连接失败") || it.startsWith("保存失败") ||
-                        it.startsWith("URL") || it.startsWith("未读取到") -> MaterialTheme.colorScheme.error
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                color = when (connStatusTone(text)) {
+                    ConnStatusTone.SUCCESS -> MaterialTheme.colorScheme.primary
+                    ConnStatusTone.ERROR -> MaterialTheme.colorScheme.error
+                    ConnStatusTone.NEUTRAL -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )

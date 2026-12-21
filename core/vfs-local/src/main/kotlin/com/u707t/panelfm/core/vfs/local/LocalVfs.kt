@@ -187,7 +187,25 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
 
     // ------------------------------------------------------------------ 写操作
 
+    /**
+     * 「接收文件」卷（`cache/incoming`）是**缓存**，不是存储：用户放进去的文件会被
+     * [com.u707t.panelfm.core.vfs.local.LocalVolumes.INCOMING_WRITE_DENIED] 描述的三条清理路径
+     * 无声删掉（`IncomingCache` 的 7 天 / 512 MB 规则、每次冷启动的清理、系统清缓存）。
+     * 因此本地写入口一律显式拒绝，并提示「保存到内部存储」（2026-12-22 审计复核 🟡1）。
+     *
+     * 接收器自己写这一幕目录时**不走 VFS**（直接 `FileOutputStream` + `Files.move`），
+     * 所以「用其他应用打开」的收文件链路不受影响；被挡住的只有用户在浏览页发起的写操作。
+     * 只挡「往里写新内容」的入口：`delete` 仍然允许（删缓存是安全的），
+     * `rename` 只挡**目标**在接收卷内（从接收卷移出去 = 用户主动保存到别处，必须放行）。
+     */
+    private fun denyIncomingWrite(uri: VfsUri) {
+        if (uri.scheme == scheme && uri.authority == LocalVolumes.AUTHORITY_INCOMING) {
+            throw VfsException.Permission(LocalVolumes.INCOMING_WRITE_DENIED)
+        }
+    }
+
     override suspend fun mkdir(uri: VfsUri, parents: Boolean) = withContext(env.dispatchers.io) {
+        denyIncomingWrite(uri)
         val dir = toFile(uri)
         if (dir.exists()) return@withContext
         val ok = if (parents) dir.mkdirs() else dir.mkdir()
@@ -195,6 +213,7 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
     }
 
     override suspend fun touch(uri: VfsUri) = withContext(env.dispatchers.io) {
+        denyIncomingWrite(uri)
         val f = toFile(uri)
         if (!f.createNewFile()) throw VfsException.Conflict(uri)
     }
@@ -219,6 +238,8 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
     }
 
     override suspend fun rename(from: VfsUri, to: VfsUri): Boolean = withContext(env.dispatchers.io) {
+        // 只挡目标：把收到的副本「移出」接收卷（rename 到内部存储）是用户主动保存，必须放行。
+        denyIncomingWrite(to)
         val src = toFile(from)
         val dst = toFile(to)
         if (src.absolutePath == dst.absolutePath) return@withContext true
@@ -249,6 +270,8 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
     private class SourceDeleteFailure : java.io.IOException("已复制但源清理失败")
 
     override suspend fun serverSideCopy(from: VfsUri, to: VfsUri): Boolean = withContext(env.dispatchers.io) {
+        // 复制到「接收文件」卷等于把文件交给缓存清理规则（7 天 / 512 MB / 冷启动）。
+        denyIncomingWrite(to)
         val src = toFile(from)
         val dst = toFile(to)
         if (dst.exists() || dst.isSymlinkNoFollow()) throw VfsException.Conflict(to)
@@ -265,6 +288,9 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
     override fun openRead(uri: VfsUri, offset: Long, length: Long): VfsReader = LocalReader(toFile(uri), offset)
 
     override suspend fun openWrite(uri: VfsUri, size: Long?, offset: Long): VfsWriter {
+        // 编辑器 / 粘贴 / 解压 / 下载的落点都在这里：写到接收卷的请求先拒绝。
+        // 用户仍可先「保存到当前窗格」再编辑，错误文案已经指向这一步。
+        denyIncomingWrite(uri)
         val target = toFile(uri)
         target.parentFile?.mkdirs()
         val part = File(target.parentFile, partNameOf(target.name))
@@ -272,6 +298,7 @@ class LocalVfs(private val env: VfsEnv) : VirtualFileSystem, VfsFileIdentityReso
     }
 
     override suspend fun openWriteStaged(uri: VfsUri, size: Long?, offset: Long, tempUri: VfsUri): VfsWriter {
+        denyIncomingWrite(uri)
         require(com.u707t.panelfm.core.vfs.isOwnedResumePart(uri, tempUri))
         val target = toFile(uri)
         target.parentFile?.mkdirs()

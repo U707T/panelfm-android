@@ -9,16 +9,19 @@ import com.u707t.panelfm.core.vfs.VfsEnv
 import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.VfsLocator
 import com.u707t.panelfm.core.vfs.VfsReader
+import com.u707t.panelfm.core.vfs.VfsState
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsWriter
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.runTest
 import org.apache.commons.compress.archivers.ar.ArArchiveEntry
 import org.apache.commons.compress.archivers.ar.ArArchiveOutputStream
@@ -75,6 +78,20 @@ class ArchiveVfsTest {
             tos.closeArchiveEntry()
         }
         return tar
+    }
+
+    /** 512 KB 的条目：reader 的 inflater 缓冲区装不下，句柄被关时一定会暴露成 ClosedChannel */
+    private fun makeBigZip(dir: File, size: Int = 512 * 1024): File {
+        val zip = File(dir, "big-entry.zip")
+        ZipOutputStream(zip.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("big.bin"))
+            zos.write(ByteArray(size) { (it % 251).toByte() })
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("a.txt"))
+            zos.write("hello zip".toByteArray())
+            zos.closeEntry()
+        }
+        return zip
     }
 
     @Test
@@ -713,6 +730,410 @@ class ArchiveVfsTest {
             // list 也必须报错（Error 状态挡住），不能返回上一版的 2 项
             assertTrue("失败后 list 不得返回旧快照", runCatching { vfs.list(VfsUri.of("archive", "zip", base)) }.isFailure)
         } finally { vfs.close(); dir.deleteRecursively() }
+    }
+
+    /**
+     * close 与 buildIndex 并发（第 8 批 🔵1）：`close()` 不在锁内且 `indexed` 没有 `@Volatile` 时，
+     * 「关掉实例」和「建索引收尾」会互相踩：建索引那一代把 **已关闭的句柄** 又发布成「就绪」，
+     * 于是实例被关了却显示 Ready、后续读取拿到的是 ClosedChannel 而不是「压缩包未打开」。
+     *
+     * 用可手动驱动的 IO 调度器把「交错」变成确定的：先让 connect 读完代次、把 buildIndex 派发出去，
+     * 再在这条缝隙里 close()，最后才真正跑 buildIndex —— 不靠 delay 赌时序。
+     */
+    @Test
+    fun `close 落在建索引期间：这一代结果必须作废`() = runBlocking {
+        val dir = Files.createTempDirectory("arc-close-race").toFile()
+        val zip = File(dir, "close-big.zip")
+        ZipOutputStream(zip.outputStream()).use { zos ->
+            repeat(200) { d ->
+                repeat(4) { f ->
+                    zos.putNextEntry(ZipEntry("d$d/f$f.txt"))
+                    zos.write(ByteArray(8) { f.toByte() })
+                    zos.closeEntry()
+                }
+            }
+        }
+        val host = VfsUri.of("local", "emulated", "/${zip.name}")
+        // 手动派发的 io：只有测试调用 drain() 时才真的跑 buildIndex
+        val io = ManualDispatcher()
+        val vfs = ArchiveVfs(
+            host, ArchiveVfs.ArchiveKind.ZIP, zip,
+            VfsEnv(
+                appDirs = AppDirs(Files.createTempDirectory("f").toString(), Files.createTempDirectory("c").toString()),
+                dispatchers = PanelDispatchers(io, io, Dispatchers.Default, Dispatchers.Default),
+            ),
+        )
+        val base = "/" + VfsUri.encodeHost(host.toString()) + "!/"
+        val rootUri = VfsUri.of("archive", "zip", base)
+        val errors = java.util.Collections.synchronizedList(ArrayList<Throwable>())
+        try {
+            val connecting = launch(Dispatchers.Default) {
+                runCatching { vfs.connect() }.onFailure { errors += it }
+            }
+            // 等 connect 把 buildIndex 派发到 io：此刻它已经读过代次、并且持有 mutex
+            while (io.pending == 0) yield()
+            vfs.close() // 与建索引并发：同步 API 不能阻塞等锁，只能把这一代标记作废
+            io.drain() // 现在才真正跑 buildIndex（跑完它会发现代次变了）
+            connecting.join()
+
+            assertTrue("close 与 buildIndex 并发不得炸句柄/索引：${errors.map { "${it.javaClass.simpleName}: ${it.message}" }}", errors.isEmpty())
+            assertEquals("被 close 的那一代不得把实例写活（状态必须回 Idle）", VfsState.Idle, vfs.state.value)
+            val stale = runCatching { vfs.openEntryStream("d0/f0.txt") }.exceptionOrNull()
+            assertTrue(
+                "被作废的那一代不得留下可用的句柄：再开条目必须是 NotFound（索引已丢）或「压缩包未打开」，" +
+                    "而不是成功或 ClosedChannel —— 实际 $stale",
+                stale is VfsException.NotFound || stale is VfsException.ProtocolError,
+            )
+
+            // 而且必须还能重新挂载（索引可重建）
+            val rebuild = launch(Dispatchers.Default) { runCatching { vfs.connect() } }
+            while (io.pending == 0) yield()
+            io.drain()
+            rebuild.join()
+            assertEquals("并发 close 之后 list 必须能重建完整索引", 200, vfs.list(rootUri).size)
+        } finally { vfs.close(); dir.deleteRecursively() }
+    }
+
+    /** 只有测试显式 [drain] 时才跑任务的调度器：把「并发交错」变成确定的先后顺序。 */
+    private class ManualDispatcher : kotlinx.coroutines.CoroutineDispatcher() {
+        private val queue = java.util.concurrent.LinkedBlockingQueue<Runnable>()
+        val pending: Int get() = queue.size
+
+        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+            queue.put(block)
+        }
+
+        fun drain() {
+            while (true) {
+                val next = queue.poll() ?: return
+                next.run()
+            }
+        }
+    }
+
+    /**
+     * reader 引用计数（第 8 批 🔵3）：还有 reader 打开着时 `close()` 只标退役，
+     * 真正的句柄释放推迟到最后一位 reader 关闭 —— 否则「退役实例宽限期到了」会把
+     * 后台还在解压的流当场切断（ClosedChannel）。
+     */
+    @Test
+    fun `还有 reader 打开时 close 只标退役，最后一个 reader 关闭才释放`() = runBlocking {
+        val dir = Files.createTempDirectory("arc-refcount").toFile()
+        val zip = makeZip(dir)
+        val host = VfsUri.of("local", "emulated", "/${zip.name}")
+        val vfs = ArchiveVfs(host, ArchiveVfs.ArchiveKind.ZIP, zip, env())
+        val base = "/" + VfsUri.encodeHost(host.toString()) + "!/"
+        try {
+            vfs.connect()
+            val reader = vfs.openRead(VfsUri.of("archive", "zip", base + "a.txt"))
+            assertEquals("先读 4 字节，让条目流真正打开", 4, reader.read(ByteArray(4), 0, 4))
+
+            vfs.close() // 有 reader 在用 → 只标退役
+
+            // 句柄仍然活着：新开一条流都还能读（旧实现在这里已经把 ZipFile 关了）
+            val fresh = vfs.openEntryStream("a.txt")
+            val all = fresh.readBytes().toString(Charsets.UTF_8)
+            fresh.close()
+            assertEquals("hello zip", all)
+
+            // 原来的 reader 也还能继续读到 EOF（不能炸 ClosedChannel）
+            val rest = ByteArray(32)
+            val n = reader.read(rest, 0, rest.size)
+            assertTrue("退役后旧 reader 必须还能继续读完，实际 n=$n", n >= 0)
+            assertEquals("续读必须拿到剩余内容", "o zip", String(rest, 0, n))
+
+            reader.close() // 最后一个 reader 关闭 → 真正释放句柄
+            val err = runCatching { vfs.openEntryStream("a.txt") }.exceptionOrNull()
+            assertTrue("最后一个 reader 关闭后句柄必须已释放，实际 $err", err is VfsException.ProtocolError)
+
+            // 彻底关掉后仍能重新挂载（connect 重建索引）
+            vfs.connect()
+            assertEquals(2, vfs.list(VfsUri.of("archive", "zip", base)).size)
+        } finally { vfs.close(); dir.deleteRecursively() }
+    }
+
+    /**
+     * 归档模块里两处手写读循环的 0 读保护（第 8 批 🔵2）。真实 zip 条目流很难造出 0 读，
+     * 所以把循环抽成 [ArchiveVfs.readFullyOrEof] / [ArchiveVfs.drainStream] 后用 fake 流钉住。
+     *
+     * `timeout`（R5）：旧实现是**死循环**，没有超时的话「回退旧代码」在 CI 上会挂住而不是变红。
+     */
+    @Test(timeout = 15_000)
+    fun `随机读循环：连续 0 读判失败，偶发 0 读与短读语义不变`() {
+        val stuck = object : java.io.InputStream() {
+            override fun read(): Int = 0
+            override fun read(b: ByteArray, off: Int, len: Int): Int = 0
+        }
+        val err = runCatching { ArchiveVfs.readFullyOrEof(stuck, ByteArray(16), 16) }.exceptionOrNull()
+        assertTrue("0 读必须判失败，实际 ${err?.javaClass?.name}", err is VfsException.Io)
+        assertTrue("文案应说明读取无进展：${err?.message}", err?.message.orEmpty().contains("读取无进展"))
+
+        // 短读：EOF 提前结束，返回值 < length（readFullyAt 靠它 copyOf(read) 保住短数组语义）
+        val out = ByteArray(16)
+        val n = ArchiveVfs.readFullyOrEof("abcdef".byteInputStream(), out, 10)
+        assertEquals(6, n)
+        assertEquals("abcdef", String(out, 0, n))
+
+        // 偶发 0 读（一次不推进、下一次推进）不能当成失败
+        val data = "abcdef".toByteArray()
+        var index = 0
+        var zero = true
+        val flaky = object : java.io.InputStream() {
+            override fun read(): Int = 0
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                zero = !zero
+                if (zero) return 0
+                if (index >= data.size) return -1
+                b[off] = data[index++]
+                return 1
+            }
+        }
+        val flakyOut = ByteArray(8)
+        assertEquals(6, ArchiveVfs.readFullyOrEof(flaky, flakyOut, 8))
+        assertEquals("abcdef", String(flakyOut, 0, 6))
+    }
+
+    /** [ArchiveVfs.drainStream]（RAR 口令验签的「读到底」）：同样不能对 0 读空转。 */
+    @Test(timeout = 15_000) // R5：旧实现空转不返回，超时才会变红
+    fun `drainStream：连续 0 读判失败，正常流读完即返回`() = runBlocking {
+        val stuck = object : java.io.InputStream() {
+            override fun read(): Int = 0
+            override fun read(b: ByteArray, off: Int, len: Int): Int = 0
+        }
+        val err = runCatching { ArchiveVfs.drainStream(stuck) }.exceptionOrNull()
+        assertTrue("0 读必须判失败，实际 ${err?.javaClass?.name}", err != null)
+        assertTrue("文案应说明读取无进展：${err?.message}", err?.message.orEmpty().contains("读取无进展"))
+
+        // 正常流：读完即返回，不抛
+        ArchiveVfs.drainStream(ByteArray(256 * 1024) { 1 }.inputStream())
+    }
+
+    /**
+     * 退役回收器与 reader 引用计数配合（第 8 批 🔵3 的实际场景）：
+     * `maxRetired` 超限会**立刻** `close()` 最旧那一代，而后台复制 / 预览可能还在读它。
+     * 有了计数后，回收器这一次 close 只标退役，流不会当场断。
+     */
+    @Test
+    fun `退役回收器超限立刻关也不会切断正在读的 reader`() = runBlocking {
+        val dir = Files.createTempDirectory("arc-recycler-reader").toFile()
+        val zip = makeZip(dir)
+        val host = VfsUri.of("local", "emulated", "/${zip.name}")
+        val vfs = ArchiveVfs(host, ArchiveVfs.ArchiveKind.ZIP, zip, env())
+        val base = "/" + VfsUri.encodeHost(host.toString()) + "!/"
+        try {
+            vfs.connect()
+            val reader = vfs.openRead(VfsUri.of("archive", "zip", base + "a.txt"))
+            assertEquals(4, reader.read(ByteArray(4), 0, 4)) // 让条目流真正打开
+
+            // maxRetired = 0：retire 立刻关（等价于「超限回收」那条路径）
+            val recycler = RetiredArchiveRecycler<ArchiveVfs>(maxRetired = 0)
+            assertEquals("超限应立刻回收一次", 1, recycler.retire(vfs))
+
+            // 退役只是标记：句柄必须还在（旧实现这里会「压缩包未打开」）
+            val fresh = vfs.openEntryStream("a.txt")
+            val all = fresh.readBytes().toString(Charsets.UTF_8)
+            fresh.close()
+            assertEquals("退役回收不得立刻释放句柄", "hello zip", all)
+
+            val rest = ByteArray(32)
+            val n = reader.read(rest, 0, rest.size)
+            assertEquals("回收退役实例不得切断正在读的流", "o zip", String(rest, 0, n))
+            reader.close() // 最后一个 reader：这时才真正释放
+            val after = runCatching { vfs.openEntryStream("a.txt") }.exceptionOrNull()
+            assertTrue("最后一个 reader 关闭后句柄应已释放，实际 $after", after is VfsException.ProtocolError)
+        } finally { vfs.close(); dir.deleteRecursively() }
+    }
+
+    /**
+     * R1（真回归面）：reader 计数不能只在 `close()` 里生效 —— `buildIndex()` 换代时
+     * 如果无条件关旧句柄，「面板关了又立刻重进、后台复制还在读」照样会被切断，
+     * 因为那条路径是 `close()` + 同一实例 `connect()` 重建索引。
+     */
+    @Test
+    fun `开着 reader 时 close 再 connect：旧 reader 仍能读完`() = runBlocking {
+        val dir = Files.createTempDirectory("arc-regen-reader").toFile()
+        val zip = makeBigZip(dir)
+        val host = VfsUri.of("local", "emulated", "/${zip.name}")
+        val vfs = ArchiveVfs(host, ArchiveVfs.ArchiveKind.ZIP, zip, env())
+        val base = "/" + VfsUri.encodeHost(host.toString()) + "!/"
+        val total = 512 * 1024
+        try {
+            vfs.connect()
+            val reader = vfs.openRead(VfsUri.of("archive", "zip", base + "big.bin"))
+            val head = ByteArray(1024)
+            assertEquals(1024, reader.read(head, 0, head.size))
+
+            vfs.close() // 有 reader：只标退役
+            vfs.connect() // 同一实例重建索引 → 换代；旧句柄必须交给 reader 收尾，不能直接关
+            assertEquals(
+                "换代时旧句柄必须挂起等 reader 收尾（直接关 = 「关掉面板又重进」切断后台复制）",
+                1,
+                vfs.retiredHandleGenerations(),
+            )
+
+            // 继续把剩下的读完（旧实现这里会 ClosedChannel / IOException）
+            val rest = ByteArray(total - 1024)
+            var read = 0
+            while (read < rest.size) {
+                val n = reader.read(rest, read, rest.size - read)
+                if (n < 0) break
+                read += n
+            }
+            assertEquals("换代后旧 reader 必须能读完剩余字节", rest.size, read)
+            for (i in 0 until 16) {
+                assertEquals("内容必须仍在原偏移上", ((1024 + i) % 251).toByte(), rest[i])
+            }
+
+            reader.close() // 最后一位 reader：这时才释放被换下来的旧句柄
+            assertEquals("最后一位 reader 关闭后，挂起的旧句柄必须已释放", 0, vfs.retiredHandleGenerations())
+            // 新一代句柄照常可用
+            vfs.openEntryStream("a.txt").use {
+                assertEquals("hello zip", it.readBytes().toString(Charsets.UTF_8))
+            }
+        } finally { vfs.close(); dir.deleteRecursively() }
+    }
+
+    /**
+     * R3：skip 不推进时必须退化为读掉并**精确到位**，零进展与 EOF 提前都要判失败 ——
+     * 绝不能在偏移未到位时返回（错位置的）数据。
+     */
+    @Test
+    fun `skipToOffset：skip 返回 0 时退化为读掉并精确到位`() {
+        val data = ByteArray(50) { it.toByte() }
+        var pos = 0
+        val noSkip = object : java.io.InputStream() {
+            override fun read(): Int = if (pos < data.size) data[pos++].toInt() and 0xFF else -1
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (pos >= data.size) return -1
+                val n = minOf(len, data.size - pos)
+                System.arraycopy(data, pos, b, off, n)
+                pos += n
+                return n
+            }
+            override fun skip(n: Long): Long = 0 // 压缩流常见形态：skip 不推进
+        }
+        ArchiveVfs.skipToOffset(noSkip, 20)
+        assertEquals("必须精确停在偏移 20", 20, pos)
+        val next = ByteArray(1)
+        assertEquals(1, noSkip.read(next, 0, 1))
+        assertEquals("偏移 20 处的字节", data[20], next[0])
+    }
+
+    @Test
+    fun `skipToOffset：零进展 3 次与 EOF 提前都判失败`() {
+        val stuck = object : java.io.InputStream() {
+            override fun read(): Int = 0
+            override fun read(b: ByteArray, off: Int, len: Int): Int = 0
+            override fun skip(n: Long): Long = 0
+        }
+        val noProgress = runCatching { ArchiveVfs.skipToOffset(stuck, 10) }.exceptionOrNull()
+        assertTrue("零进展必须判失败，实际 ${noProgress?.javaClass?.name}", noProgress is VfsException.Io)
+        assertTrue("文案要说明定位失败：${noProgress?.message}", noProgress?.message.orEmpty().contains("无法定位到偏移"))
+
+        val short = java.io.ByteArrayInputStream(ByteArray(10))
+        val eof = runCatching { ArchiveVfs.skipToOffset(short, 20) }.exceptionOrNull()
+        assertTrue("EOF 提前也必须判失败而不是返回错位置数据，实际 ${eof?.javaClass?.name}", eof is VfsException.Io)
+    }
+
+    /**
+     * R1 的第二个面：`close()` 落在建索引期间时，这一代会被作废并关掉**自己**的句柄。
+     * 那次收尾很容易顺手把「还在等 reader 的旧句柄」一起关掉（`closeHandlesLocked` 里
+     * 如果 drain 了 retiredHandles 就会这样）—— 那就等于 R1 又从另一条路回来了。
+     */
+    @Test
+    fun `建索引期间被 close 也不得顺手释放等 reader 的旧句柄`() = runBlocking {
+        val dir = Files.createTempDirectory("arc-discard-retired").toFile()
+        val zip = makeBigZip(dir)
+        val host = VfsUri.of("local", "emulated", "/${zip.name}")
+        // 手动派发的 io：既能精确造出「close 落在建索引期间」，也让打开的条目流可控
+        val io = ManualDispatcher()
+        val vfs = ArchiveVfs(
+            host, ArchiveVfs.ArchiveKind.ZIP, zip,
+            VfsEnv(
+                appDirs = AppDirs(Files.createTempDirectory("f").toString(), Files.createTempDirectory("c").toString()),
+                dispatchers = PanelDispatchers(io, io, Dispatchers.Default, Dispatchers.Default),
+            ),
+        )
+        val base = "/" + VfsUri.encodeHost(host.toString()) + "!/"
+        // env.dispatchers.io 是手动的：任何走 io 的挂起调用都要「派发 → drain → 等结果」
+        suspend fun <T> onIo(block: suspend () -> T): T {
+            val job = async(Dispatchers.Default) { block() }
+            // 注意：流已经打开过时 read 不会再派发 io —— 不能死等 io.pending
+            while (!job.isCompleted) {
+                if (io.pending > 0) io.drain() else yield()
+            }
+            return job.await()
+        }
+        try {
+            // 第一代：正常挂载
+            val first = launch(Dispatchers.Default) { runCatching { vfs.connect() } }
+            while (io.pending == 0) yield()
+            io.drain()
+            first.join()
+
+            val reader = vfs.openRead(VfsUri.of("archive", "zip", base + "big.bin"))
+            assertEquals("先读 1KB，让条目流真正打开", 1024, onIo { reader.read(ByteArray(1024), 0, 1024) })
+            vfs.close() // 有 reader：只标退役
+            assertEquals("还没换代，不应有挂起的旧句柄", 0, vfs.retiredHandleGenerations())
+
+            // 同一实例 connect() 换代：旧句柄挂起等 reader
+            val second = launch(Dispatchers.Default) { runCatching { vfs.connect() } }
+            while (io.pending == 0) yield()
+            vfs.close() // 建索引期间再关：这一代作废
+            io.drain()
+            second.join()
+            assertEquals(
+                "作废那一代收尾时不得顺手释放等 reader 的旧句柄",
+                1,
+                vfs.retiredHandleGenerations(),
+            )
+
+            val n = onIo { reader.read(ByteArray(4096), 0, 4096) }
+            assertTrue("旧 reader 必须仍能读，实际 n=$n", n > 0)
+            reader.close()
+            assertEquals("最后一位 reader 关闭后挂起的旧句柄才释放", 0, vfs.retiredHandleGenerations())
+        } finally { vfs.close(); dir.deleteRecursively() }
+    }
+    /** R3 的真实路径：超出条目末尾的随机读要报错，而不是返回偏移 0 附近的数据。 */
+    @Test
+    fun `readFullyAt 超出条目末尾必须报错`() = runTest {
+        val dir = Files.createTempDirectory("arc-past-eof").toFile()
+        val zip = makeZip(dir)
+        val host = VfsUri.of("local", "emulated", "/${zip.name}")
+        val vfs = ArchiveVfs(host, ArchiveVfs.ArchiveKind.ZIP, zip, env())
+        val base = "/" + VfsUri.encodeHost(host.toString()) + "!/"
+        try {
+            vfs.connect()
+            val reader = vfs.openRead(VfsUri.of("archive", "zip", base + "a.txt")) // 9 字节
+            val err = runCatching { reader.readFullyAt(100, 16) }.exceptionOrNull()
+            reader.close()
+            assertTrue("越界随机读必须报错，实际 ${err?.javaClass?.name}", err is VfsException.Io)
+            assertTrue("文案要说明定位失败：${err?.message}", err?.message.orEmpty().contains("无法定位到偏移"))
+        } finally { vfs.close(); dir.deleteRecursively() }
+    }
+
+    /** R4：口令探测的失败归类 —— 取消与读取失败都不是「口令错误」。 */
+    @Test
+    fun `口令探测失败归类：取消与读取失败都不算口令错误`() {
+        assertEquals(ArchiveVfs.PasswordCheck.OK, ArchiveVfs.passwordCheckFailure(null))
+        assertEquals(
+            "认证类失败按「口令不对」处理",
+            ArchiveVfs.PasswordCheck.WRONG,
+            ArchiveVfs.passwordCheckFailure(VfsException.Auth("口令不正确")),
+        )
+        assertEquals(
+            "数据级失败维持「口令不对」口径",
+            ArchiveVfs.PasswordCheck.WRONG,
+            ArchiveVfs.passwordCheckFailure(java.io.IOException("inflate 失败")),
+        )
+
+        val cancel = kotlinx.coroutines.CancellationException("用户取消")
+        val thrown = runCatching { ArchiveVfs.passwordCheckFailure(cancel) }.exceptionOrNull()
+        assertTrue("取消必须原样上抛，实际 ${thrown?.javaClass?.name}", thrown is kotlinx.coroutines.CancellationException)
+
+        val io = VfsException.Io("读取无进展：源已停止响应（已读 1024 字节）")
+        val ioThrown = runCatching { ArchiveVfs.passwordCheckFailure(io) }.exceptionOrNull()
+        assertTrue("读取失败不能被报成「口令错误」，实际 ${ioThrown?.javaClass?.name}", ioThrown is VfsException.Io)
     }
     private class MemoryVfs : VirtualFileSystem {
         override val id = "mem"

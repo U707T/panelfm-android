@@ -76,8 +76,42 @@ class IncomingFileReceiver(
      */
     private val writingNames = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    /** 本次清理要保护的名字：写入中的临时名 + 当前状态引用的副本名。 */
-    private fun protectionNames(): Set<String> = IncomingCache.protectionNames(_state.value, writingNames)
+    /**
+     * 已被预览 / 编辑器打开的副本名（租约，审计 🔵3）。
+     *
+     * `AppRoot` 进预览前会 `consume()` 把状态打回 Idle，那一份副本随即变成「普通缓存文件」，
+     * 下一次容量清理（512 MB 上限）就可能把正在看的东西删掉 —— 视频播一半黑屏、
+     * 翻页报「文件不存在」、编辑器保存失败。租约让接收器继续记住「这一份还在用」。
+     *
+     * 接线点：`AppRoot` 的 `DisposableEffect(previewingUri)` —— 进入预览/编辑器时
+     * `leaseCopy(uri)`，离开预览即归还（`onDispose { releaseCopy(uri) }`）。
+     * 编辑器是从预览里进的，所以同一处覆盖两条路径；租约计数保证「预览里再进编辑器」时
+     * 先退出的那一层不会把租约撤掉。
+     */
+    private val leasedCopies = IncomingLeases()
+
+    /** 预览 / 编辑器进入时登记租约（可重入：同一份被两处同时打开时以计数为准）。 */
+    fun leaseCopy(name: String) {
+        leasedCopies.acquire(name)
+    }
+
+    /** [leaseCopy] 的 URI 版本：只对「接收文件」卷生效，其他卷静默忽略。 */
+    fun leaseCopy(uri: VfsUri) {
+        if (uri.authority != LocalVolumes.AUTHORITY_INCOMING) return
+        leaseCopy(uri.path.trim('/').substringAfterLast('/'))
+    }
+
+    /** 退出预览 / 编辑器时归还租约；返回 true 表示已无租约（该名字重新受清理规则约束）。 */
+    fun releaseCopy(name: String): Boolean = leasedCopies.release(name)
+
+    fun releaseCopy(uri: VfsUri): Boolean {
+        if (uri.authority != LocalVolumes.AUTHORITY_INCOMING) return true
+        return releaseCopy(uri.path.trim('/').substringAfterLast('/'))
+    }
+
+    /** 本次清理要保护的名字：写入中的临时名 + 当前状态引用的副本名 + 正在被预览/编辑的副本名。 */
+    private fun protectionNames(): Set<String> =
+        IncomingCache.protectionNames(_state.value, writingNames, leasedCopies.names())
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -118,7 +152,23 @@ class IncomingFileReceiver(
         }
     }
 
-    private class ActiveReceive(val generation: Int, val uri: Uri, val operation: ReceiveOperation) {
+    /**
+     * 一次在途接收。
+     *
+     * [uri]：单文件是原始 `content://`；批量是**合成 URI**（`content://panelfm.batch/<hash>`），
+     * 只为让 `cancel()` 能按 `active` 表停掉整批。
+     *
+     * [batchKey]：批量接收的去重键（`contentUris.joinToString("|")`，2026-12-22 审计复核 🟡2）。
+     * 旧实现拿 `it.uri.toString()` 和 `batchKey` 比 —— 登记的是合成 URI，永远不相等，
+     * 于是 Activity 重建 / 系统重投 SEND 时整批重复复制：产出 `a.pdf` + `a (1).pdf`，
+     * 第一遍成为没人引用的孤儿。现在把键存进条目、按字段比较。
+     */
+    private class ActiveReceive(
+        val generation: Int,
+        val uri: Uri,
+        val operation: ReceiveOperation,
+        val batchKey: String? = null,
+    ) {
         var job: Job? = null
     }
 
@@ -271,7 +321,9 @@ class IncomingFileReceiver(
         synchronized(operationLock) {
             // 同一批文件已有任务在跑（Activity 重建 / 系统重复投递）：不重复复制。
             // 已取消的僵尸条目不算（同 handle()：否则重新分享同一批会被挡掉）。
-            if (active.values.any { it.uri.toString() == batchKey && it.job?.isActive == true && !it.operation.cancelled }) return true
+            // 比较的是条目里的 batchKey 字段，不是 uri —— 登记进 active 的是合成 URI，
+            // 拿它跟 batchKey 比永远不相等（审计 🟡2）。
+            if (active.values.any { it.batchKey == batchKey && it.job?.isActive == true && !it.operation.cancelled }) return true
             // 只数「真正在跑」的：被取消但还没退出阻塞调用的条目不算（否则会把新请求误顶成「任务过多」）。
             val live = active.values.count { it.job?.isActive == true && !it.operation.cancelled }
             if (live >= MAX_IN_FLIGHT) {
@@ -281,7 +333,12 @@ class IncomingFileReceiver(
             val gen = generation.incrementAndGet()
             val operation = ReceiveOperation()
             // 用批量的「聚合 URI」登记进 active：cancel() 靠它才能停掉正在跑的批量复制。
-            val entry = ActiveReceive(gen, Uri.parse("content://panelfm.batch/${batchKey.hashCode()}"), operation)
+            val entry = ActiveReceive(
+                generation = gen,
+                uri = Uri.parse("content://panelfm.batch/${batchKey.hashCode()}"),
+                operation = operation,
+                batchKey = batchKey,
+            )
             active[gen] = entry
             _state.value = IncomingState.Copying("正在接收 ${contentUris.size} 个文件…", 0, -1)
             entry.job = scope.launch {
@@ -694,9 +751,10 @@ class IncomingFileReceiver(
         // 同上：不在恢复路径里永久豁免，Ready 发布后由状态来决定保护期。
         // rename is the final data operation. If the process died before writing the Ready marker,
         // absence of this request's .part file means the completed cache object can be replayed.
-        val hasPart = target.parentFile?.listFiles()?.any {
-            it.name.startsWith(target.name + ".") && it.name.endsWith(PART_SUFFIX)
-        } == true
+        // 判定必须精确到「本次接收的这个目标」（审计 🔵4）：旧的
+        // `startsWith(target.name + ".") && endsWith(".part")` 会让目标 `a` 命中别的接收留下的
+        // `a.pdf.3.part`，把已完成的副本误判成半成品而放弃恢复。
+        val hasPart = target.parentFile?.listFiles()?.any { isPartArtifactOf(it.name, target.name) } == true
         if (hasPart) return null
         val ready = IncomingState.Ready(
             VfsUri.of("local", LocalVolumes.AUTHORITY_INCOMING, "/${target.name}"),
@@ -776,7 +834,11 @@ class IncomingFileReceiver(
         const val KEY_READY_NAME = "ready_name"
         const val KEY_READY_MIME = "ready_mime"
         const val KEY_READY_SIZE = "ready_size"
-        const val PART_SUFFIX = ".part"
+        /**
+         * 中间文件后缀，与 [isPartArtifactOf]（崩溃恢复的解析口径）共用同一个常量：
+         * 两处各写一份字面量，改一边忘另一边就会让恢复判定悄悄失效。
+         */
+        const val PART_SUFFIX = INCOMING_PART_SUFFIX
         const val BUFFER_BYTES = 256 * 1024
         const val REPORT_MS = 200L
         const val MAX_BYTES = 2L * 1024 * 1024 * 1024

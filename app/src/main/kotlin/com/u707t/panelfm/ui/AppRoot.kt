@@ -32,6 +32,7 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -135,6 +136,18 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
     val resumeAttempt = remember { PreviewResumeAttempt(stack) }
     val push: (Screen) -> Unit = { stack = stack + it }
     val pop: () -> Unit = { if (stack.size > 1) stack = stack.dropLast(1) }
+
+    // 预览 / 编辑「接收文件」里的副本时给它一个缓存租约（审计 🔵3）。
+    //
+    // 为什么需要：`consume()` 在进入预览前就把状态打回 Idle，那份副本随即变成普通缓存文件，
+    // 下一次容量清理（512 MB 上限）就可能把正在看的东西删掉 —— 视频播一半黑屏、翻页报
+    // 「文件不存在」、编辑保存失败。接收器侧的租约已经实现并有清理用例，这里只做接线：
+    // 栈顶是预览页时登记，离开（切页 / 返回 / 进程重建）时归还；非「接收文件」卷静默忽略。
+    val previewingUri = (stack.lastOrNull() as? Screen.Preview)?.request?.uri
+    DisposableEffect(previewingUri) {
+        previewingUri?.let { container.incoming.leaseCopy(it) }
+        onDispose { previewingUri?.let { container.incoming.releaseCopy(it) } }
+    }
 
     // 「点传输结果通知」：消费一次性请求并跳到任务页（v2.7.0）。
     // v2.7.6（审计 🟡8）：改为订阅 StateFlow —— 旧实现用普通布尔 + LaunchedEffect(Unit)，

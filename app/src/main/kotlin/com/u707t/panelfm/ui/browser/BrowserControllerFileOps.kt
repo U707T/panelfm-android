@@ -147,16 +147,28 @@ fun BrowserController.deleteSelected(
             val remoteOnly = if (fastDelete || !moveToTrash) sources else sources.filter { it.scheme != "local" }
             var trashed = 0
             var trashCleanupFailed = 0
+            // 审计 🟡：跨卷搬入回收站前会做空间预检，被跳过的项数与首个原因要报出来，
+            // 否则用户只看到「已移入回收站 0 项（可还原）」—— 既不知原因也不知是哪一项。
+            var trashNoSpace = 0
+            var trashReason: String? = null
             // v2.8.10（审计 🔴1）：删到回收站自身 / 其祖先 / 其内部时 TrashService 会拒绝搬运，
             // 否则「把回收站目录移进自己」会变成自包含递归复制。这里必须把被拒绝的项数报出来，
             // 否则用户只看到「已删除 0 项」。
             var trashRejected = 0
             if (localOnly.isNotEmpty()) {
                 report.note("移入回收站 ${localOnly.size} 项…")
-                val result = container.trash.moveToTrashDetailed(localOnly)
+                // 逐条目进度（审计 🟡，audit-browser#2）：回收站搬运几万条目时以前进度条一格不动。
+                // 回调里用 report.report（自带 ~10Hz 节流 + ensureActive），于是
+                //  ① UI 能看到「已处理 done/total」；total=-1（枚举失败）时退化成转圈 + 已处理 N 项；
+                //  ② 用户点「取消」后，下一个条目就会抛 CancellationException（取消点）。
+                val result = container.trash.moveToTrashDetailed(localOnly) { done, total, name ->
+                    report.report(done.toLong(), total.toLong(), "移入回收站：${name.ifBlank { "…" }}")
+                }
                 trashed = result.recoverable
                 trashCleanupFailed = result.sourceCleanupFailed
                 trashRejected = result.rejected
+                trashNoSpace = result.skippedNoSpace
+                trashReason = result.firstFailureReason
             }
             // 远端删除：逐项容错（v2.7.6，审计 🟡5）。旧实现任意一项失败就抛出，
             // 后面的分组 / 后面的项都不再处理，且只报一句「删除失败」。
@@ -165,6 +177,7 @@ fun BrowserController.deleteSelected(
             var firstRemoteError: String? = null
             if (remoteOnly.isNotEmpty()) {
                 report.note("删除远端 ${remoteOnly.size} 项…")
+                var remoteDone = 0
                 // 按 VFS 会话分组删除（选中项可能来自不同会话，旧实现只用第一个的会话 → 其余报错）
                 val bySession = remoteOnly.groupBy { uri ->
                     container.locator.find(uri)?.let { System.identityHashCode(it) } ?: -1
@@ -173,10 +186,14 @@ fun BrowserController.deleteSelected(
                     val vfs = container.locator.find(group.first())
                         ?: throw VfsException.Unsupported("会话不可用：${group.first().authority}")
                     try {
+                        // 逐组进度（协议层一次 delete 是最小可取消单元，group 内无法再细分）
+                        report.report(remoteDone.toLong(), remoteOnly.size.toLong(), "删除远端：${group.first().name}")
                         withContext(container.dispatchers.vfs) { vfs.delete(group) }
                         remoteDeleted += group.size
+                        remoteDone += group.size
                     } catch (e: VfsException.PartialFailure) {
                         remoteDeleted += e.succeeded
+                        remoteDone += e.succeeded
                         remoteFailed += e.failed
                         if (firstRemoteError == null) firstRemoteError = e.userMessage
                     } catch (e: Exception) {
@@ -194,16 +211,18 @@ fun BrowserController.deleteSelected(
                 showStatus("已删除 ${trashed + remoteDeleted} 项，$remoteFailed 项失败：${firstRemoteError.orEmpty()}")
                 return@launchBusy
             }
+            // 文案抽成纯函数（BrowserPureLogic.trashDeleteSummary）：每种失败原因都有独立分支与用例
             showStatus(
-                when {
-                    trashRejected > 0 ->
-                        "已移入回收站 $trashed 项；$trashRejected 项没有移动：它们包含回收站目录（或位于回收站里），请在回收站页里还原或彻底删除"
-                    trashCleanupFailed > 0 -> "回收站已保留 $trashed 项完整副本；另有 $trashCleanupFailed 项源清理不完整（原处可能仍有剩余内容）"
-                    fastDelete -> "已极速删除 ${sources.size} 项"
-                    remoteOnly.isEmpty() -> "已移入回收站 $trashed 项（可还原）"
-                    trashed == 0 -> "已删除 ${remoteOnly.size} 项"
-                    else -> "已删除 ${sources.size} 项（其中 $trashed 项移入回收站）"
-                }
+                trashDeleteSummary(
+                    trashed = trashed,
+                    trashRejected = trashRejected,
+                    trashCleanupFailed = trashCleanupFailed,
+                    trashNoSpace = trashNoSpace,
+                    noSpaceReason = trashReason,
+                    fastDelete = fastDelete,
+                    remoteOnlyCount = remoteOnly.size,
+                    sourceCount = sources.size,
+                ),
             )
             clearSelection(side)
             load(side)
@@ -519,7 +538,11 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
                 parked.remove(temp.toString())
                 report.report((total + index + 1).toLong(), total.toLong() * 2, "改名中 ${index + 1}/$total")
             }
-            val skippedNote = if (plan.skipped > 0) "；另有 ${plan.skipped} 项未改变" else ""
+            // 「未改变」和「跳过（名字不合法）」是两件事（审计 🟡）：
+            // 前者是用户自己没改名字，后者是名字非法被跳过 —— 混成一句「另有 N 项未改变」会让人以为
+            // 这些项本来就不需要改，于是不去修名字（BatchRename.Plan 已把它们分开计数）。
+            val unchangedNote = if (plan.unchanged > 0) "；另有 ${plan.unchanged} 项未改变" else ""
+            val invalidNote = if (plan.skippedInvalid > 0) "；跳过（名字不合法）${plan.skippedInvalid} 项" else ""
             showStatus(
                 buildString {
                     append("批量重命名完成：$ok / $total")
@@ -528,7 +551,8 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
                         append(failed.take(3).joinToString("、"))
                         if (failed.size > 3) append(" 等")
                     }
-                    append(skippedNote)
+                    append(unchangedNote)
+                    append(invalidNote)
                     if (retained.isNotEmpty()) append("；未覆盖已完成文件，待恢复内容保留在：${retained.joinToString { it.displayPath }}")
                 }
             )
@@ -672,11 +696,10 @@ fun BrowserController.changePermissions(
                 }
             }
         }
-        val octal = Integer.toOctalString(mode and 0xFFF)
-        showStatus(
-            if (failed == 0) "权限已修改为 $octal（$ok 项）"
-            else "权限已修改：成功 $ok 项，失败 $failed 项"
-        )
+        // 文案与语义抽在 DialogsPermission（纯函数 + 单测）：**已提交 ≠ 已生效** ——
+        // SUID/SGID/粘滞这类特殊位能否落地由服务器返回决定（SFTP 读回与 FTP 写各有取舍），
+        // 旧文案「权限已修改为 4755」在服务器悄悄丢掉特殊位时是假承诺。
+        showStatus(permissionSubmittedText(permissionOctal(mode), ok, failed))
         refreshAll()
     }
 }

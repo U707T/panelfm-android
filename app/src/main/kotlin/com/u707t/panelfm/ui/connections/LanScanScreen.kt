@@ -38,7 +38,6 @@ import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.LanScanner
 import com.u707t.panelfm.core.common.PortScan
 import com.u707t.panelfm.core.data.PrefsStore
-import com.u707t.panelfm.core.model.ConnectionType
 import com.u707t.panelfm.core.ui.HistoryTextField
 import com.u707t.panelfm.core.ui.MtScreenTopBar
 import com.u707t.panelfm.core.ui.MtSpec
@@ -113,6 +112,9 @@ fun LanScanScreen(container: AppContainer, onBack: () -> Unit, onPick: (String, 
     var status by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var job by remember { mutableStateOf<Job?>(null) }
+    // 扫描代号：停止后立刻再开始，旧协程的 finally 会晚于新协程执行——只让「仍是最新一次」
+    // 的收尾去复位 scanning（见 ScanGeneration）
+    val scanGen = remember { ScanGeneration() }
 
     val parsed = remember(portText) { PortScan.parsePortsDetailed(portText) }
     val ports = parsed.list
@@ -159,6 +161,7 @@ fun LanScanScreen(container: AppContainer, onBack: () -> Unit, onPick: (String, 
             return
         }
         scanning = true
+        val generation = scanGen.next()
         done = 0
         total = plan
         elapsedMs = 0
@@ -209,7 +212,9 @@ fun LanScanScreen(container: AppContainer, onBack: () -> Unit, onPick: (String, 
             } catch (e: Throwable) {
                 status = "失败：" + (e.message ?: e.javaClass.simpleName)
             } finally {
-                scanning = false
+                // 只有仍是本次扫描时才复位：否则「停止 → 立刻开始」的新扫描会被旧协程
+                // 复位成未扫描状态（进度条消失、停止按钮变灰，但探测仍在跑）
+                if (scanGen.isCurrent(generation)) scanning = false
             }
         }
     }
@@ -217,6 +222,8 @@ fun LanScanScreen(container: AppContainer, onBack: () -> Unit, onPick: (String, 
     fun stop() {
         job?.cancel()
         job = null
+        // 立即回馈用户（按钮状态 / 进度条），不用等取消真正传到旧协程；
+        // 旧协程的 finally 会因为代号不匹配而不再抢着复位新扫描
         scanning = false
         status = "已停止（已完成 $done / $total）"
     }
@@ -272,11 +279,9 @@ fun LanScanScreen(container: AppContainer, onBack: () -> Unit, onPick: (String, 
 
         when (mode) {
             LanScanMode.SUBNET -> Text(
-                "本机网段：" + if (prefixes.isEmpty()) {
-                    "未检测到（请确认 Wi-Fi / 网络连接）"
-                } else {
-                    prefixes.joinToString(", ") + ".0/24"
-                },
+                // 逐项补 /24：旧写法 `joinToString(", ") + ".0/24"` 只给最后一段加后缀，
+                // 两网段时显示成 `192.168.1, 10.8.0.0/24`
+                "本机网段：" + lanSubnetLabel(prefixes),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
@@ -466,18 +471,6 @@ fun LanScanScreen(container: AppContainer, onBack: () -> Unit, onPick: (String, 
 /** 扫描页默认端口：网段扫描只开两个「本 App 真会连」的口子（254 × 2 = 508 次，几秒出结果）。 */
 private fun defaultPortsFor(mode: LanScanMode = LanScanMode.SUBNET): String =
     if (mode == LanScanMode.SUBNET) "5244,22" else "22,80,443,445,3306,5432,6379,8080"
-
-/** 扫描页的快捷端口列表：**5244（OpenList / Alist 的 WebDAV）在最前**。 */
-internal val lanScanQuickPorts = listOf(5244, 22, 80, 443, 445, 21)
-
-/** 端口小胶囊已统一到 `NetChip`（多选开关），这里只保留连接协议的映射。 */
-internal fun connectionTypeForScanPort(port: Int): ConnectionType? = when (port) {
-    5244, 80, 443 -> ConnectionType.WEBDAV
-    22 -> ConnectionType.SFTP
-    21 -> ConnectionType.FTP
-    445 -> ConnectionType.SMB
-    else -> null
-}
 
 /** 保存用的文件名片段：去掉路径分隔符与奇怪字符。 */
 private fun sanitizeName(raw: String): String =

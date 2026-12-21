@@ -66,10 +66,32 @@ object BatchRename {
         val unchanged: Int = 0,
         val invalid: List<Invalid> = emptyList(),
         val preview: List<PreviewRow> = emptyList(),
+        /** 用户在阻断文案下点了「跳过这 N 项并执行」：[invalid] 已清空，条数挪到这里留痕。 */
+        val skippedInvalid: Int = 0,
     ) {
         val isEmpty: Boolean get() = entries.isEmpty()
-        /** 被跳过的项数（名字没变 + 名字不合法）。 */
+        /**
+         * 被跳过的项数（名字没变 + 名字不合法）。
+         *
+         * 语义**只覆盖这一批没被执行的项**：故意不把 [skippedInvalid] 折进来 ——
+         * 那个字段记的是「用户主动跳过、已经不算非法」的项，硬塞进 `skipped` 会让
+         * 「另有 N 项未改变」把非法项也算成「本来就不需要改名」。需要合计时用 [skippedTotal]。
+         */
         val skipped: Int get() = unchanged + invalid.size
+
+        /** 「不变 / 跳过」合计（仅用于面板文案）；`skipped` 本身保持原语义。 */
+        val skippedTotal: Int get() = skipped + skippedInvalid
+
+        /**
+         * 剔除非法项后的可执行计划。
+         *
+         * 执行侧（`renameBatch`）见到非空 [invalid] 就整批拒绝 —— 那是「按钮禁用了但别的入口
+         * 还能走到这里」的最后一道闸。用户明确选择「跳过并执行」时，交出去的必须是**已经不含
+         * 非法项**的计划，而不是让执行侧去猜「这次允许一部分非法」。
+         */
+        internal fun acceptInvalid(): Plan =
+            if (invalid.isEmpty()) this
+            else copy(invalid = emptyList(), skippedInvalid = invalid.size)
     }
 
     /**
@@ -115,45 +137,61 @@ object BatchRename {
         }.getOrDefault(base)
     }
 
+    /**
+     * 表达式展开：**单遍左→右扫描**，`{P}/{S}/{T}/{N}/{zN}` 都在同一趟里 append。
+     *
+     * 为什么必须单遍：旧实现先在表达式上 `replace("{P}", …)` 等，再对**整串（此时已经含
+     * 原文件名）**跑一次序号扫描 —— 于是原名里的花括号被当成模板消费：
+     *  - `报告{1}.txt` + 表达式 `{P}{S}` 在 index=1 时变成 `报告2.txt`（下标记号吃进了名字）；
+     *  - `a{T}.jpg` 的名字被换成时间戳；
+     *  - `x{z8}y.txt` 被补零序号改掉。
+     * 用户看到的是「表达式就是 {P}{S}，什么都没改，名字却变了」。单遍扫描后，**已经 append
+     * 进结果的文本永远不会被再次扫描**，原名内容原样保留。
+     *
+     * MT 文档（0x7f1105bc）：「{zN}：与 {N} 类似，区别是会进行补 0 对齐，例如 {z8} 重命名
+     * 会得到 08、09、10、11…」—— 即补零宽度**至少 2 位**。这里故意不用 Regex：Android ICU
+     * 会拒绝未转义的 `}`，而 JVM 正则可能放行，让 object 初始化在真机上以
+     * ExceptionInInitializerError 失败。括号不完整（`x{1y` / `x}1{y` / `x{z}y`）一律当字面量。
+     */
     private fun newNameByExpression(expression: String, item: FileMetadata, index: Int): String {
         val dot = item.name.lastIndexOf('.')
         val prefix = if (dot > 0) item.name.substring(0, dot) else item.name
         val suffix = if (dot > 0) item.name.substring(dot) else ""
-        var result = expression.ifBlank { "{P}{S}" }
-            .replace("{P}", prefix)
-            .replace("{S}", suffix)
-            .replace("{T}", timeText(item.lastModified))
-
-        // {N} / {zN}
-        // MT 文档（0x7f1105bc）：「{zN}：与 {N} 类似，区别是会进行补 0 对齐，
-        // 例如 {z8} 重命名会得到 08、09、10、11…」——即补零宽度**至少 2 位**。
-        // 这里故意不用 Regex：Android ICU 会拒绝未转义的 `}`，而 JVM 正则可能放行，
-        // 让 object 初始化在真机上以 ExceptionInInitializerError 失败。
-        result = replaceSequenceTokens(result, index)
-        return result
-    }
-
-    /** Scans only complete `{N}` / `{zN}` tokens; malformed braces remain literal text. */
-    private fun replaceSequenceTokens(input: String, index: Int): String {
-        val out = StringBuilder(input.length)
+        val source = expression.ifBlank { "{P}{S}" }
+        val out = StringBuilder(source.length + item.name.length)
         var cursor = 0
-        while (cursor < input.length) {
-            if (input[cursor] != '{') {
-                out.append(input[cursor++])
+        while (cursor < source.length) {
+            if (source[cursor] != '{') {
+                out.append(source[cursor++])
                 continue
             }
-
+            // 名字 / 后缀 / 时间：三者都在这一趟里替换，替换结果不再参与扫描
+            if (source.startsWith("{P}", cursor)) {
+                out.append(prefix)
+                cursor += 3
+                continue
+            }
+            if (source.startsWith("{S}", cursor)) {
+                out.append(suffix)
+                cursor += 3
+                continue
+            }
+            if (source.startsWith("{T}", cursor)) {
+                out.append(timeText(item.lastModified))
+                cursor += 3
+                continue
+            }
+            // {N} / {zN}
             var digitStart = cursor + 1
-            val zeroPad = digitStart < input.length && input[digitStart] == 'z'
+            val zeroPad = digitStart < source.length && source[digitStart] == 'z'
             if (zeroPad) digitStart++
             var end = digitStart
-            while (end < input.length && input[end] in '0'..'9') end++
-            if (end == digitStart || end >= input.length || input[end] != '}') {
-                out.append(input[cursor++])
+            while (end < source.length && source[end] in '0'..'9') end++
+            if (end == digitStart || end >= source.length || source[end] != '}') {
+                out.append(source[cursor++])
                 continue
             }
-
-            val digits = input.substring(digitStart, end)
+            val digits = source.substring(digitStart, end)
             val start = digits.toIntOrNull() ?: 0
             val value = (start.toLong() + index).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             val text = value.toString()
@@ -309,6 +347,32 @@ object BatchRename {
     const val PREVIEW_LIMIT = 8
 }
 
+/**
+ * 「这份计划是给哪一份输入算的」。
+ *
+ * 为什么需要它：全量计划在后台协程里算，输入框每敲一个字都会重启它。旧实现用 `plan` +
+ * `checking` 两个独立状态，`checking` 落回 false 的那一帧里 `plan` 有可能还是**上一次输入**
+ * 的结果 —— 用户按下「执行」拿到的是按旧表达式算出来的新名字（最坏情况：一批文件被改成
+ * 自己没想到的名字，而预览看起来是对的）。把「输入键」和计划绑在一起，渲染与提交都只在
+ * 键相等时使用计划，其余一律按「正在检查」处理。
+ */
+internal data class RenamePlanKey(
+    val expression: String,
+    val find: String,
+    val replace: String,
+    val useRegex: Boolean,
+    val itemCount: Int,
+    val firstUri: String?,
+)
+
+/** [RenamePlanKey] + 它对应的计划：键相等才交出计划（null = 还没算完，调用方禁用「执行」）。 */
+internal data class RenamePlanState(
+    val key: RenamePlanKey? = null,
+    val plan: BatchRename.Plan? = null,
+) {
+    fun usableFor(current: RenamePlanKey): BatchRename.Plan? = if (key == current) plan else null
+}
+
 @Composable
 internal fun BatchRenameDialog(
     items: List<FileMetadata>,
@@ -338,23 +402,36 @@ internal fun BatchRenameDialog(
     }
     val regexError = useRegex && find.isNotEmpty() &&
         runCatching { Regex(find) }.isFailure
+    // 「这份计划属于哪一份输入」：键变了就必须重算，键不相等时一律按「正在检查」处理。
+    val planKey = RenamePlanKey(
+        expression = expression,
+        find = find,
+        replace = replace,
+        useRegex = useRegex,
+        itemCount = items.size,
+        firstUri = items.firstOrNull()?.uri?.toString(),
+    )
+    // 廉价预览（只算前 8 行）：每次按键都重算，成本必须与选择集大小无关
+    val cheapPreview = remember(items, planKey) {
+        BatchRename.previewRows(items, expression, find, replace, useRegex)
+    }
     // 全量计划**不在组合期算**：选中几十上百个文件时，每敲一个字都要对每个文件跑
     // 一次表达式替换（含正则），主线程被占满 → 界面无响应 → 被系统杀掉，
     // 用户看到的就是「闪退」。这里改成异步：先给廉价预览，全量校验在后台完成。
-    var plan by remember { mutableStateOf(BatchRename.Plan()) }
-    var checking by remember { mutableStateOf(true) }
-    LaunchedEffect(items, expression, find, replace, useRegex) {
-        checking = true
-        // 预览先用只取前 8 项的轻量结果，保证输入立刻有反馈
-        val preview = BatchRename.previewRows(items, expression, find, replace, useRegex)
-        plan = BatchRename.Plan(preview = preview)
-        plan = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+    var planState by remember { mutableStateOf(RenamePlanState()) }
+    LaunchedEffect(items, planKey) {
+        val computed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             // 组合作用域里的异常会直接崩掉界面：这里一律兜住，失败降级为「只有预览」
             runCatching { BatchRename.plan(items, expression, find, replace, useRegex) }
-                .getOrElse { BatchRename.Plan(preview = preview) }
+                .getOrElse { BatchRename.Plan(preview = cheapPreview) }
         }
-        checking = false
+        // 一次写入「计划 + 键」：两者分开写会有一帧「新键 + 旧计划」= 正是要修的那一帧错位。
+        planState = RenamePlanState(key = planKey, plan = computed)
     }
+    // 计划只在与当前输入键相等时可用；否则视为「还在检查」，按钮保持禁用
+    val currentPlan = planState.usableFor(planKey)
+    val checking = currentPlan == null
+    val plan = currentPlan ?: BatchRename.Plan(preview = cheapPreview)
     val duplicates = remember(plan) { BatchRename.duplicateTargets(plan.entries) }
     val badNames = plan.invalid
     val nothingToDo = plan.entries.isEmpty()
@@ -363,6 +440,10 @@ internal fun BatchRenameDialog(
     // 全量校验通常几十毫秒，禁用不会造成可感知的闪烁。
     val blocked = regexError || checking ||
         duplicates.isNotEmpty() || badNames.isNotEmpty() || nothingToDo
+    // 一项非法不该封锁整批：只有「非法项」这一条阻断原因时，给「跳过这些项并执行」的入口。
+    // 重名 / 正则错 / 还在检查时不给：那几种情况下跳过也得不到正确结果。
+    val canSkipInvalid = !checking && !regexError &&
+        duplicates.isEmpty() && badNames.isNotEmpty() && plan.entries.isNotEmpty()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -436,7 +517,7 @@ internal fun BatchRenameDialog(
                 }
                 if (items.size > BatchRename.PREVIEW_LIMIT) {
                     Text(
-                        "… 共 ${items.size} 项" + if (plan.skipped > 0) "（其中 ${plan.skipped} 项不变 / 跳过）" else "",
+                        "… 共 ${items.size} 项" + if (plan.skippedTotal > 0) "（其中 ${plan.skippedTotal} 项不变 / 跳过）" else "",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -469,6 +550,19 @@ internal fun BatchRenameDialog(
                         } else MaterialTheme.colorScheme.error,
                         modifier = Modifier.padding(top = 6.dp),
                     )
+                }
+                // 一项非法不该把整批判死刑：给出「跳过这 N 项并执行」的显式入口。
+                // acceptInvalid() 把非法项从计划里剔除（执行侧见到非空 invalid 会整批拒绝），
+                // 用户由此可以「先改能改的」，而不是逐项排查之后再来一次。
+                if (canSkipInvalid) {
+                    TextButton(
+                        onClick = {
+                            onConfirm(expression, find, replace, useRegex, plan.acceptInvalid())
+                            onDismiss()
+                        },
+                    ) {
+                        Text("跳过这 ${badNames.size} 项并执行（其余 ${plan.entries.size} 项）")
+                    }
                 }
             }
         },

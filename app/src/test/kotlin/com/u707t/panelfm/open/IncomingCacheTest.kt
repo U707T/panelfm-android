@@ -150,4 +150,45 @@ class IncomingCacheTest {
         )
         assertEquals(setOf("a.pdf"), IncomingCache.protectionNames(ready, emptySet()))
     }
+
+    /**
+     * 审计 🔵3：预览 / 编辑器打开过的副本必须有租约，否则「正在看的文件」会被后台清理删掉。
+     *
+     * `AppRoot` 进预览前就 `consume()` 把状态打回 Idle，此后 [IncomingCache.protectionNames]
+     * 只看得到写入中的名字。这条用例走的正是接收器真实的保护集合口径：
+     * 状态 Idle + 一个租约 → 这一份必须活过「超龄 + 超容量」两条规则。
+     */
+    @Test
+    fun `正在预览的副本即使超龄超容量也不被清理`() {
+        val d = dir()
+        val now = System.currentTimeMillis()
+        val watching = file(d, "watching.mp4", 600, 8L * 24 * 3600 * 1000, now)
+        val stale = file(d, "stale.mp4", 600, 8L * 24 * 3600 * 1000, now)
+
+        val protect = IncomingCache.protectionNames(
+            IncomingState.Idle,
+            writing = emptySet(),
+            leased = setOf(watching.name),
+        )
+
+        assertEquals(setOf(watching.name), protect)
+        IncomingCache.cleanup(d, now = now, maxBytes = 500, protectedNames = protect)
+
+        assertTrue("正在预览的一份必须保留", watching.exists())
+        assertFalse("没有租约的超龄副本照常清理", stale.exists())
+    }
+
+    /** 租约归还后名字重新受约束：不能变成新的「永久豁免」。 */
+    @Test
+    fun `租约归还后副本重新受清理规则约束`() {
+        val leases = IncomingLeases()
+        leases.acquire("a.mp4")
+        assertEquals(setOf("a.mp4"), IncomingCache.protectionNames(IncomingState.Idle, emptySet(), leases.names()))
+
+        leases.release("a.mp4")
+        assertTrue(
+            "归还后不能再受保护（否则等于永久豁免，与 512 MB 上限矛盾）",
+            IncomingCache.protectionNames(IncomingState.Idle, emptySet(), leases.names()).isEmpty(),
+        )
+    }
 }

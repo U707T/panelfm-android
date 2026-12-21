@@ -23,6 +23,19 @@ object LocalVolumes {
      */
     const val AUTHORITY_INCOMING = "incoming"
 
+    /**
+     * 拒绝写入「接收文件」卷时的统一文案（2026-12-22 审计复核 🟡1）。
+     *
+     * 这一卷是 **cache**：`IncomingCache`（7 天 / 512 MB）、每次冷启动与系统清缓存都会删它，
+     * 而 `docs/OPEN-WITH.md` 只承诺「收到的副本」受这些约束。用户往里粘贴/新建/另存的文件
+     * 会被无声删掉，所以本地写入口显式拒绝，并告诉用户该往哪放。
+     *
+     * 编辑器同样走这条路径：在「接收文件」卷里打开文本再保存，最终也是
+     * `LocalVfs.openWrite(接收卷 uri)`（见 `ui/editor/EditorFileIo`），所以「原地保存收到的副本」
+     * 也会被这条文案挡住，用户应改用「保存到当前窗格 / 另存」落到内部存储。
+     */
+    const val INCOMING_WRITE_DENIED = "接收文件是缓存目录，请保存到内部存储"
+
     /** 内部存储绝对路径 */
     val emulatedPath: String = "/storage/emulated/0"
 

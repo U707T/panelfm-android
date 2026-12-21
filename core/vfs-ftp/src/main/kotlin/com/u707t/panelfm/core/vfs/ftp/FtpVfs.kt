@@ -103,6 +103,8 @@ class FtpVfs(
         rangeWrite = false,
         resumable = Resumability.NONE,
         permissions = true,        // SITE CHMOD（部分服务器支持）
+        // 特殊位：发 4 位八进制（SITE CHMOD 4755），服务器拒绝时明确报错，绝不静默截断成 755
+        specialPermissions = true,
         space = false,
         symlinks = false,
         recursiveDelete = true,
@@ -257,6 +259,26 @@ class FtpVfs(
         is SocketTimeoutException -> VfsException.Network(VfsException.Network.Kind.TIMEOUT, "FTP 超时：${cfg.host}:${cfg.port}", e)
         is IOException -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, e.message ?: "网络错误", e)
         else -> VfsException.ProtocolError(e.message ?: "FTP 错误", e)
+    }
+
+    // ------------------------------------------------------------------ 读流错误口径
+
+    /**
+     * 读流失败 → 会话 [VfsState.Error]（只对网络类失败；认证 / 配额等不动会话状态）。
+     *
+     * 与 WebDAV `DavReader` 的 `onNetworkFailure` 同一目的：用户在看播放器 / 预览时
+     * 顶部状态不能还写着「就绪」，否则「下载失败」和「文件本来就没内容」分不开。
+     */
+    private fun publishReadFailure(failure: VfsException) {
+        if (failure !is VfsException.Network) return
+        _state.value = VfsState.Error(
+            failure.message?.takeIf { it.isNotBlank() } ?: failure.userMessage,
+        )
+    }
+
+    /** 读到字节 → 从 Error 恢复 Ready（Idle / Connecting 保持不变）。 */
+    private fun markReadSuccess() {
+        if (_state.value is VfsState.Error) _state.value = VfsState.Ready
     }
 
     // ------------------------------------------------------------------ 列表
@@ -430,9 +452,23 @@ class FtpVfs(
 
     override suspend fun setPermissions(uri: VfsUri, mode: Int) = withControl { c ->
         withContext(env.dispatchers.vfs) {
-            val octal = Integer.toOctalString(mode and 0x1FF)
-            val ok = c.sendCommand("SITE CHMOD", "$octal ${uri.path}")
-            if (c.replyCode >= 400) throw VfsException.Unsupported("服务器不支持 SITE CHMOD")
+            // 12 位：旧实现 `mode and 0x1FF` 把 SUID/SGID/粘滞位抹掉，
+            // 用户勾了 4755、服务器只收到 755，界面却照样报「权限已修改」。
+            val special = mode and 0xF00 != 0
+            val octal = Integer.toOctalString(mode and 0xFFF)
+            c.sendCommand("SITE CHMOD", "$octal ${uri.path}")
+            if (c.replyCode >= 400) {
+                // 拒绝要如实说清是哪一档失败：只支持 9 位的服务器会在这里暴露出来，
+                // 而不是让用户以为特殊位已经生效。
+                throw VfsException.Unsupported(
+                    if (special) {
+                        "服务器拒绝设置特殊权限位（SITE CHMOD $octal 返回 ${c.replyCode}）；" +
+                            "该服务器可能只支持 9 位权限。"
+                    } else {
+                        "服务器不支持 SITE CHMOD"
+                    },
+                )
+            }
             Unit
         }
     }
@@ -495,11 +531,18 @@ class FtpVfs(
         }
 
         override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-            ensureOpen()
-            val n = stream!!.read(buffer, offset, length)
+            val n = try {
+                ensureOpen()
+                stream!!.read(buffer, offset, length)
+            } catch (e: Exception) {
+                // 读流断了：原始 IOException 不能直接抛给 UI（会显示「Broken pipe」这种英文
+                // socket 文案，且会话状态还是「就绪」）。归一 + 置 Error，见 ftpReadFailure。
+                throw readFailure(e)
+            }
             if (n > 0) {
                 pos += n
                 bytesRead += n
+                markReadSuccess()
             }
             return n
         }
@@ -513,19 +556,28 @@ class FtpVfs(
             }
             val local = ByteArray(length)
             var read = 0
-            ensureOpen()
-            while (read < length) {
-                val n = stream!!.read(local, read, length - read)
-                if (n < 0) break
-                read += n
+            try {
+                ensureOpen()
+                while (read < length) {
+                    val n = stream!!.read(local, read, length - read)
+                    if (n < 0) break
+                    read += n
+                }
+            } catch (e: Exception) {
+                throw readFailure(e)
             }
             // 数据确实被流消费：同步推进位置，保持 position 诚实
             if (read > 0) {
                 pos += read
                 bytesRead += read
+                markReadSuccess()
             }
             if (read == length) local else local.copyOf(read)
         }
+
+        /** 读流异常归一 + 同步会话状态（认证 / 配额等已有语义原样保留）。 */
+        private fun readFailure(e: Exception): VfsException =
+            ftpReadFailure(e).also { publishReadFailure(it) }
 
         private suspend fun ensureOpen() {
             if (closed) throw IOException("FTP reader closed")
@@ -682,4 +734,33 @@ class FtpVfsFactory(private val schemeName: String = "ftp") : VfsFactory {
 
     override fun create(config: ConnectionConfig, secret: String?, env: VfsEnv): VirtualFileSystem =
         FtpVfs(FtpConfig.from(config, secret, env.trustSelfSignedDefault()), env)
+}
+
+/**
+ * 读流异常 → 统一口径（与 WebDAV `DavReader` 一致；S3 / SFTP / SMB / FTP 各有一份，改动请同步）。
+ *
+ * 为什么必须归一：`TransferTask` 用 `(e as? VfsException)?.userMessage ?: e.message` 生成失败原因，
+ * 旧实现直接把 `stream.read()` 的原始 IOException 抛出去 —— 用户看到的是
+ * 「Broken pipe」「unexpected end of stream」这类英文 socket 文案，没有「可重试」的提示，
+ * 顶部会话状态也还写着「就绪」，预览 / 播放只能把它当普通失败。
+ *
+ * 规则：
+ *  - 取消（`CancellationException`）原样透传：那是用户自己停的，不是可重试的失败；
+ *  - 已经是 [VfsException]（认证 / 配额 / 不存在 / 协议错误）原样返回，**绝不**归成网络错误；
+ *  - 超时 → [VfsException.Network.Kind.TIMEOUT]，其余 IO → UNREACHABLE，文案「读取中断：…，可重试」；
+ *  - 非 IO 的意外异常 → 协议错误（不冒充网络问题）。
+ *
+ * 纯函数，无 Android 依赖 —— 可纯 JVM 单测（见 `FtpReaderFailureTest`）。
+ */
+internal fun ftpReadFailure(e: Exception): VfsException {
+    if (e is kotlinx.coroutines.CancellationException) throw e
+    if (e is VfsException) return e
+    val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+    if (e is SocketTimeoutException || detail.contains("timed out", ignoreCase = true)) {
+        return VfsException.Network(VfsException.Network.Kind.TIMEOUT, "读取中断：$detail，可重试", e)
+    }
+    if (e is IOException) {
+        return VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "读取中断：$detail，可重试", e)
+    }
+    return VfsException.ProtocolError("读取中断：$detail", e)
 }

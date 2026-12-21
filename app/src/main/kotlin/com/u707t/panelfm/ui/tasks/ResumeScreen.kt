@@ -34,9 +34,11 @@ import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.Logx
 import com.u707t.panelfm.core.transfer.ResumeEntry
+import com.u707t.panelfm.core.transfer.isActive
 import com.u707t.panelfm.core.ui.MtScreenTopBar
 import com.u707t.panelfm.core.ui.MtSpec
 import com.u707t.panelfm.core.ui.safeAreaPadding
+import androidx.compose.runtime.collectAsState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -67,6 +69,22 @@ fun ResumeScreen(container: AppContainer, onBack: () -> Unit) {
     var entries by remember { mutableStateOf<List<ResumeEntry>?>(null) }
     var confirmClearAll by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    // 活跃任务（含状态变化：taskEvents 会在任一任务状态变化时发射）。
+    // 用它把「正在传的断点」标出来 —— 这类记录的 .part 正被引擎握着锁写，
+    // 删记录会卡在目标目录锁上（审计 🟡，见 ResumeActivity.kt 的说明）。
+    val engineTasks by container.engine.taskEvents.collectAsState(initial = container.engine.tasks.value)
+    val inFlight = remember(engineTasks) {
+        inFlightCoordinates(
+            engineTasks.filter { it.state.value.isActive }
+                .map { task ->
+                    InFlightTransfer(
+                        sources = task.request.sources.map { it.toString() },
+                        destDir = task.request.destDir.toString(),
+                    )
+                },
+        )
+    }
 
     suspend fun reload() {
         // 先清错误：旧实现只在失败时置位、成功后不清，用户删完记录仍停在错误页。
@@ -134,8 +152,11 @@ fun ResumeScreen(container: AppContainer, onBack: () -> Unit) {
                     contentPadding = PaddingValues(vertical = 4.dp),
                 ) {
                     items(list, key = { "${it.source}→${it.dest}" }) { entry ->
+                        // 目标目录坐标与引擎里的 request.destDir 对齐（.part 就在这个目录里）
+                        val busy = isResumeInFlight(resumeCoordinateOf(entry), inFlight)
                         ResumeRow(
                             entry = entry,
+                            inFlight = busy,
                             onDelete = {
                                 scope.launch {
                                     withContext(Dispatchers.IO) {
@@ -158,17 +179,26 @@ fun ResumeScreen(container: AppContainer, onBack: () -> Unit) {
             text = {
                 Text(
                     "将删除 ${list?.size ?: 0} 条记录，并尝试清理对应的半截文件（失败时保留）。\n" +
-                        "清空后再次复制同一个文件会从头开始传。",
+                        "正在传输中的记录会保留；清空后再次复制同一个文件会从头开始传。",
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
                     confirmClearAll = false
+                    // 清空同样跳过「传输中」的记录：它们的 .part 正在被写，删记录只会让
+                    // 正在跑的任务在收尾时找不到续传坐标，还得多等一次目标目录锁（审计 🟡）。
+                    val targets = list.orEmpty().filterNot { entry ->
+                        isResumeInFlight(resumeCoordinateOf(entry), inFlight)
+                    }
+                    val skipped = (list?.size ?: 0) - targets.size
                     scope.launch {
                         withContext(Dispatchers.IO) {
-                            runCatching { list.orEmpty().forEach { container.resumeDao.clear(it) } }
+                            runCatching { targets.forEach { container.resumeDao.clear(it) } }
                         }
                         reload()
+                        if (skipped > 0) {
+                            container.browser.showStatus("已清空可清理的记录（$skipped 条传输中的记录已保留）")
+                        }
                     }
                 }) { Text("清空") }
             },
@@ -178,7 +208,7 @@ fun ResumeScreen(container: AppContainer, onBack: () -> Unit) {
 }
 
 @Composable
-private fun ResumeRow(entry: ResumeEntry, onDelete: () -> Unit) {
+private fun ResumeRow(entry: ResumeEntry, inFlight: Boolean, onDelete: () -> Unit) {
     val fraction = if (entry.total > 0) {
         (entry.offset.toFloat() / entry.total).coerceIn(0f, 1f)
     } else 0f
@@ -200,6 +230,16 @@ private fun ResumeRow(entry: ResumeEntry, onDelete: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (inFlight) {
+                // 正在传：`.part` 与目标目录锁都在引擎手里，删记录会卡住界面（审计 🟡）
+                Text(
+                    "传输中",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.padding(end = 8.dp),
+                )
+            }
             Text(
                 "${(fraction * 100).toInt()}%",
                 style = MaterialTheme.typography.bodyMedium,
@@ -227,7 +267,8 @@ private fun ResumeRow(entry: ResumeEntry, onDelete: () -> Unit) {
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(8.dp))
-            TextButton(onClick = onDelete) { Text("删除记录") }
+            // 传输中禁用删除：不是权限问题，而是这条记录此刻正被引擎使用
+            TextButton(onClick = onDelete, enabled = !inFlight) { Text("删除记录") }
         }
     }
 }
