@@ -10,7 +10,7 @@ MT 管理器风格的**双窗格文件管理器**，Kotlin + Jetpack Compose 原
 
 ```
 包名      com.u707t.panelfm
-版本      2.9.7 (165)
+版本      2.10.0 (166)
 minSdk    26（Android 8.0）
 targetSdk 37
 产物      PanelFM-release-{arm64-v8a, armeabi-v7a, x86_64}.apk
@@ -58,14 +58,19 @@ targetSdk 37
 前端预览测试（Node.js 24 / pnpm 11）：
 `pnpm --dir tools/preview-tests install --frozen-lockfile --ignore-scripts && pnpm --dir tools/preview-tests test`。
 
-`key.properties` 缺失时自动回落 debug 签名；CI 上缺 release key 会**硬失败**。
+`key.properties`（且 `storeFile` 指向的 keystore 真实存在）缺失时：`assembleDebug`、单测、lint 都不受影响；
+`assembleRelease` / `bundleRelease` / `installRelease` 等**出 release 产物的任务当场失败**（本地与 CI 同口径，
+见 `app/build.gradle.kts` 的 `taskGraph.whenReady`）—— **不会回落 debug 签名**，也拿不到未签名的 release 包。
 **release 一律由 CI 构建**，不在本地出包。
 
 ## 发版
 
 改 `app/build.gradle.kts` 的 `versionName`（带 `-rc` 后缀 → prerelease）→ 顶部加 `CHANGELOG.md` 版段 → push `main`。
-CI 依次执行单测、三 ABI release 构建、**16 KB 页大小校验**，然后创建 tag 与 Release
+CI 依次执行单测、preview 测试、lint、三 ABI release 构建、**16 KB 页大小校验**，然后创建 tag 与 Release
 （Release 备注由 CI 从 `CHANGELOG.md` 对应版段自动截取）。
+发布是幂等的：tag 已存在且就指在本次提交上 → 补传 / 覆盖附件并刷新备注；tag 指向别的提交（改了代码没 bump 版本）
+→ 只给 `::warning::`，不覆盖已发布版本。真要创建 Release 时，`versionCode` 必须大于上一个 tag 的 `versionCode`
+（只在「本次要新建 Release」这条路径上校验；Release 已存在、走补传时跳过）。
 
 ## 工程结构
 
@@ -81,6 +86,7 @@ core/           公共层：common · model · data · transfer · apk · ui
 - [Office / Markdown / CSV](docs/OFFICE-PREVIEW.md) · [SQLite / EPUB 阅读器](docs/READERS.md) · [打开方式](docs/OPEN-WITH.md)
 - [APK 信息卡片](docs/APK-INFO.md) · [APKS / XAPK / APKM → APK](docs/APKS-TO-APK.md) · [远程管理 Web](docs/REMOTE-WEB.md)
 - [WebDAV 超时 / 断线重连](docs/WEBDAV-RECONNECT.md)
+- [v2.10.0 全量审计与修复](docs/AUDIT-2026-12-22-FULL-v2.10.0.md)
 - [审计归档与索引](docs/archive/README.md) · [变更记录](CHANGELOG.md)
 
 ## 第三方与声明
