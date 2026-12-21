@@ -1375,6 +1375,18 @@ class ArchiveVfs(
         private const val MAX_EMPTY_READS = 3
 
         /**
+         * 「什么都不写」的输出端（[drainStream] 用）。
+         *
+         * 不用 `OutputStream.nullOutputStream()`：那是 **API 33** 才有的静态工厂，
+         * 本模块 `minSdk = 26`，API 26–32 上会 `NoSuchMethodError`（lint `NewApi` 拦得住，
+         * 纯 JVM 测试拦不住）。自建一个空 sink 只多两行，且与 minSdk 无关。
+         */
+        private val NULL_OUTPUT: OutputStream = object : OutputStream() {
+            override fun write(b: Int) = Unit
+            override fun write(b: ByteArray, off: Int, len: Int) = Unit
+        }
+
+        /**
          * 把 [input] 读进 [out] 的前 [length] 字节（**可短读**：EOF 即停，返回值 < length）。
          *
          * 随机读（[ArchiveReader.readFullyAt]）与预览都走这里：0 字节读 ≠ EOF，
@@ -1405,9 +1417,13 @@ class ArchiveVfs(
          *
          * 收给 [copyStreamTo]（第 8 批 🔵2）：手写 `while (read(...) >= 0)` 在源偶发 0 读时
          * 会**永远空转**（0 既不是 EOF 也不推进），而且每块都带 `ensureActive` 才能随时取消。
+         *
+         * ⚠️ 输出端用 [NULL_OUTPUT]，**不用** `OutputStream.nullOutputStream()`：后者是 **API 33**
+         * 才有的方法，而本模块 `minSdk = 26` —— API 26–32 上调用会 `NoSuchMethodError`（真机崩溃）。
+         * 纯 JVM 单测验不到这种问题，只有 lint 的 `NewApi` 能拦。
          */
         internal suspend fun drainStream(input: InputStream) {
-            input.copyStreamTo(OutputStream.nullOutputStream(), bufferSize = 64 * 1024)
+            input.copyStreamTo(NULL_OUTPUT, bufferSize = 64 * 1024)
         }
 
         /**

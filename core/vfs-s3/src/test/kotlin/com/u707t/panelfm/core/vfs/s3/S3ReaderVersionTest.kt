@@ -14,7 +14,11 @@ import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.After
+import org.junit.Before
 import org.junit.Test
+import org.kxml2.io.KXmlParser
+import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 
@@ -30,8 +34,25 @@ import java.nio.file.Files
  *
  * 注意 S3 reader **不自动重试**：断链那一次 `read` 会抛 `Network`（可重试），
  * 上层再读一次才会带着条件头重开 —— 用例按这个真实调用序列写。
+ *
+ * **单测环境 `android.util.Xml` 是桩（`newPullParser()` 返回 null），必须通过
+ * [S3Client.parserFactory] 换成 kxml2**：本类目前只走 `openGet`（不解析 XML），
+ * 但同包其它路径（head / list）一旦被引入就会 NPE，setup 保持与既有 S3 测试一致。
  */
 class S3ReaderVersionTest {
+
+    private lateinit var originalParserFactory: () -> XmlPullParser
+
+    @Before
+    fun setUp() {
+        originalParserFactory = S3Client.parserFactory
+        S3Client.parserFactory = { KXmlParser() }
+    }
+
+    @After
+    fun tearDown() {
+        S3Client.parserFactory = originalParserFactory
+    }
 
     private fun config(endpoint: String) =
         S3Config(endpoint, "endpoint", "AK", "SK", "us-east-1", true, null, null, 2_000)

@@ -185,7 +185,10 @@ private fun PreviewRequestContent(
      * AUTO 又会解析回 SYSTEM，用户永远出不去（死循环）。所以逃生口给的是
      * [builtInOptionsFor] 具体化的内置模式。
      */
-    var effective by remember(item.uri) { mutableStateOf(request.mode) }
+    // ⚠️ key 只能用 `uri`：`val item = meta` 在下面（:209）才声明，这里引用 `item.uri` 会
+    //    「Unresolved reference: item」（PSI 语法检查查不出，只有真编译能抓到）。
+    //    与同段其它 effect 的键（`LaunchedEffect(uri, retryToken)`）保持一致。
+    var effective by remember(uri) { mutableStateOf(request.mode) }
     var modeMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(uri, retryToken) {

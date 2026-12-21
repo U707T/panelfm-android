@@ -14,7 +14,11 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.After
+import org.junit.Before
 import org.junit.Test
+import org.kxml2.io.KXmlParser
+import org.xmlpull.v1.XmlPullParser
 import java.net.URLDecoder
 import java.nio.file.Files
 
@@ -27,8 +31,24 @@ import java.nio.file.Files
  *
  * 用带内存状态的 [Dispatcher] 假 S3（HEAD / ListV2 / CopyObject / DeleteObjects / DELETE），
  * 因此能连续跑两次 rename 验证「重试不再撞 Conflict」。
+ *
+ * **单测环境 `android.util.Xml` 是桩（`newPullParser()` 返回 null），必须通过
+ * [S3Client.parserFactory] 换成 kxml2**，否则 ListBucketResult 解析直接 NPE。
  */
 class S3RenameRollbackTest {
+
+    private lateinit var originalParserFactory: () -> XmlPullParser
+
+    @Before
+    fun setUp() {
+        originalParserFactory = S3Client.parserFactory
+        S3Client.parserFactory = { KXmlParser() }
+    }
+
+    @After
+    fun tearDown() {
+        S3Client.parserFactory = originalParserFactory
+    }
 
     /** 极简内存 S3：只实现本用例用到的动词。 */
     private class FakeS3 : Dispatcher() {
