@@ -26,6 +26,10 @@ data class ConvertOptions(
  * @param skippedRes 密度 / 语言分包：内容是 `res/` + `resources.arsc`，没有资源表合并能力，并进去也用不上
  * @param skippedFeature 功能模块分包
  * @param skippedAbi 被 ABI 白名单过滤掉的原生库分包
+ * @param unknownSplits 清单读不出来、分不清类型的条目（见 [ApkBundle.unreadableSplits]）。
+ *                     它们**没有**参与合并，也不在 skipped* 里 —— 旧实现干脆不出现，于是
+ *                     「转换出来的包缺功能」这件事在界面上完全无迹可查。这里如实列出，
+ *                     提示文案（「清单读不出来已跳过」）留给 UI 决定，core 不做文案。
  */
 data class ConvertPlan(
     val source: File,
@@ -36,6 +40,7 @@ data class ConvertPlan(
     val skippedFeature: List<BundleApk>,
     val skippedAbi: List<BundleApk>,
     val keptAbis: Set<String>?,
+    val unknownSplits: List<BundleApk> = emptyList(),
 ) {
     val needsMerge: Boolean get() = direct == null
 }
@@ -63,6 +68,7 @@ object ApkPlanner {
                 skippedFeature = emptyList(),
                 skippedAbi = emptyList(),
                 keptAbis = null,
+                unknownSplits = bundle.unreadableSplits,
             )
         }
         val base = bundle.base ?: error("找不到基础包（base.apk）")
@@ -94,6 +100,7 @@ object ApkPlanner {
             skippedFeature = skippedFeature,
             skippedAbi = skippedAbi,
             keptAbis = options.abis,
+            unknownSplits = bundle.unreadableSplits,
         )
     }
 }

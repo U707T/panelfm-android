@@ -21,6 +21,8 @@ import kotlinx.serialization.json.Json
  * [status] 取值见 [TaskRecordStatus]：
  *  - `RUNNING` / `QUEUED` / `PAUSED` / `WAITING`：进程被杀时还在跑 → 冷启动后提示「可继续」；
  *  - `DONE` / `FAILED` / `CANCELLED`：正常终态 → 只作为历史，不提示继续。
+ *  - `INTERRUPTED`：上次进程被杀后由冷启动收敛出来的终态（2026-12-22 审计 audit-transfer#1）→
+ *    只作为历史，不重复提示；是否还能接着传与这里无关（见 [TaskRecordStatus.INTERRUPTED] 的说明）。
  */
 data class TaskRecord(
     val id: Long,
@@ -84,11 +86,32 @@ object TaskRecordStatus {
     const val FAILED = "FAILED"
     const val CANCELLED = "CANCELLED"
 
+    /**
+     * 冷启动收敛出来的「上次没跑完」终态（2026-12-22 审计 audit-transfer#1 / audit-editor-data#2）。
+     *
+     * ## 为什么必须有一个单独的终态
+     *
+     * 进程被杀（被系统回收 / 崩溃 / 用户强停）后，行会永远停在 RUNNING / QUEUED / PAUSED / WAITING：
+     *  - 「上次有 N 个任务没有跑完」横幅**每次冷启动都复现**，用户点掉也没用；
+     *  - 历史区**永久多一条**（30 天清理只清终态，非终态永远清不到）。
+     *
+     * 复用 `CANCELLED` 不行：它的 UI 文案是「已取消」（用户主动取消），而这些行是进程被杀留下的，
+     * 写「已取消」是假账，用户会以为有人点过取消。继续留在 `UNFINISHED` 更不行 —— 那正是上面两个症状。
+     *
+     * ## 归入 [FINISHED] 意味着什么（以及不意味着什么）
+     *
+     * 只影响两件事：`unfinished()` 不再选中它（横幅只提示一次）、`purgeFinishedBefore` 按保留期清它。
+     * **不影响续传**：可续传靠目标目录里的 `.part` 与 [com.u707t.panelfm.core.transfer.ResumeStore]
+     * 的断点记录（按 source→dest 匹配），与任务记录的状态完全无关；所以把它降级成终态之后，
+     * 用户重新发起同一个复制 / 移动仍然会从断点接着传。
+     */
+    const val INTERRUPTED = "INTERRUPTED"
+
     /** 非终态：进程被杀时还「在路上」的状态集合。 */
     val UNFINISHED = setOf(QUEUED, RUNNING, PAUSED, WAITING)
 
-    /** 终态：不必提示继续，只在历史里留痕。 */
-    val FINISHED = setOf(DONE, FAILED, CANCELLED)
+    /** 终态：不必提示继续，只在历史里留痕（并参与保留期清理）。 */
+    val FINISHED = setOf(DONE, FAILED, CANCELLED, INTERRUPTED)
 }
 
 /**
@@ -207,7 +230,11 @@ class TaskRecordDao(private val db: PanelDb) {
     }
 
     /**
-     * 冷启动提示用：进程被杀时还没跑完的任务。
+     * 进程被杀时还没跑完的任务（非终态行）。
+     *
+     * 现在的唯一调用方是 [demoteUnfinishedAtStartup]：冷启动先读它、再把这些行降级成
+     * [TaskRecordStatus.INTERRUPTED]（2026-12-22 审计）。想「提示上次没跑完」请用收敛的返回值，
+     * 不要另起一条读路径 —— 那会让「横幅每次冷启动复现」的问题再回来。
      *
      * ⚠️ 用 SQL 直查 `status IN (...)`，**不能** `all(limit).filter{...}`：
      * `LIMIT` 作用在排序之后，任务历史超过 limit 条时，真正未完成的那条可能被截掉 ——
@@ -215,7 +242,7 @@ class TaskRecordDao(private val db: PanelDb) {
      */
     fun unfinished(): List<TaskRecord> {
         val statuses = TaskRecordStatus.UNFINISHED.toList()
-        val placeholders = statuses.joinToString(",") { "?" }
+        val placeholders = placeholders(statuses)
         val out = ArrayList<TaskRecord>()
         db.readableDatabase.query(
             "task_record", null,
@@ -228,23 +255,61 @@ class TaskRecordDao(private val db: PanelDb) {
     }
 
     /**
-     * 清理早于 [before] 的终态记录（非终态一律保留，它们是「可继续」的依据）。
+     * 清理早于 [before] 的记录（保留期外的历史）。
      *
      * ⚠️ 按 `ended_at` 而不是 `started_at`：一个跑了很久的任务刚完成时，
      * `started_at` 可能已经超过保留期，按它清理会**立刻删掉刚结束的记录**。
      * `ended_at` 为 0（老数据 / 异常终止）时回退看 `started_at`。
+     *
+     * 2026-12-22 审计 audit-transfer#1：再加一条「**非终态但早已超期**」的清理。
+     * 这一支只看 `started_at`：非终态没有可信的结束时间，等它自然过期没有意义。
+     * 不能因为「非终态」就永久留着 —— 那是「历史永久多一条」的另一半根因。
+     *
+     * 和 [demoteUnfinishedAtStartup] 的**执行顺序**（AppContainer 里清理在前、收敛在后）决定了两种分工：
+     *  - 超期（> 保留期）的遗留非终态行：由这一支**直接删掉**，不会进冷启动横幅（太旧，断点记录也早在
+     *    7 天前就被 [ResumeDao] 清掉了，提示「断点已保留」反而是假话）；
+     *  - 保留期内的遗留行：留给收敛步骤降级成 [TaskRecordStatus.INTERRUPTED]，并在横幅里提示一次。
+     * 这一支同时是「收敛写库失败」的兜底（否则那类行会永远留着）。
+     * （续传不靠这些行，所以清掉它们不会让任何断点失效；见 [TaskRecordStatus.INTERRUPTED]。）
      */
     fun purgeFinishedBefore(before: Long) {
+        val (where, args) = purgeWhereFinished(before)
         runCatching {
-            db.writableDatabase.delete(
-                "task_record",
-                "status IN (?, ?, ?) AND (CASE WHEN ended_at > 0 THEN ended_at ELSE started_at END) < ?",
-                arrayOf(
-                    TaskRecordStatus.DONE, TaskRecordStatus.FAILED, TaskRecordStatus.CANCELLED,
-                    before.toString(),
-                ),
-            )
+            db.writableDatabase.delete("task_record", where, args)
         }
+    }
+
+    /**
+     * 冷启动收敛（2026-12-22 审计 audit-transfer#1 与 audit-editor-data#2 同根因）。
+     *
+     * ## 做什么
+     *
+     * 把**早于本次进程启动**的非终态行降级成终态 [TaskRecordStatus.INTERRUPTED]，返回值就是
+     * 被降级的这些行（调用方在内存里渲染「本次启动」的一次性横幅）。落库之后：
+     *  - 下一次冷启动 `unfinished()` 读不到它们 → 横幅不再复现（只提示一次）；
+     *  - 它们进了 [TaskRecordStatus.FINISHED]，30 天后由 [purgeFinishedBefore] 按保留期清掉，
+     *    历史不会再因为「每次被杀都多一条」而无限增长。
+     *
+     * ## 边界（三条都必须守住）
+     *
+     * 1. `started_at < [processStartedAt]`：本次进程刚入队的任务一律不动 —— 降级一个正在跑的任务
+     *    等于把它的现场状态写坏，而且它随后的状态推进会把这个假终态又覆盖回去，白折腾。
+     * 2. **不删行**：用户可见的历史必须留着（「上次跑到哪、为什么中断」是排障线索），这里只换状态。
+     *    真正的删除只发生在保留期清理与用户「清空任务列表」。
+     * 3. **不碰续传语义**：可续传靠 `.part` + ResumeStore 的断点记录，与记录状态无关
+     *    （见 [TaskRecordStatus.INTERRUPTED] 的说明）。所以这里降级是安全的，
+     *    绝不要为了「收敛」去删 `.part` 或断点记录。
+     */
+    fun demoteUnfinishedAtStartup(processStartedAt: Long): List<TaskRecord> {
+        // 读侧复用 unfinished()（同样是 SQL 直查、不受 LIMIT 影响），再按本次进程启动时刻过滤。
+        val stale = runCatching { unfinished() }.getOrDefault(emptyList())
+            .filter { TaskRecordDao.convergenceStatusOf(it.status, it.startedAt, processStartedAt) != null }
+        if (stale.isEmpty()) return emptyList()
+        stale.forEach { row -> runCatching { updateStatus(row.taskId, TaskRecordStatus.INTERRUPTED) } }
+        // 返回值带上**收敛后**的状态：调用方不应该再把这些行当成「进行中」。
+        // ended_at 刻意保持 0：我们并不知道它到底什么时候死的，写一个假的结束时间会让历史撒谎；
+        // 保留期清理对 ended_at=0 的行回退看 started_at，所以不会被永久留存。
+        return stale.map { it.copy(status = TaskRecordStatus.INTERRUPTED) }
     }
 
     private fun Cursor.toRecord(): TaskRecord? {
@@ -296,6 +361,51 @@ class TaskRecordDao(private val db: PanelDb) {
     internal companion object {
         private val sourceSerializer = ListSerializer(String.serializer())
         private val destinationSerializer = MapSerializer(String.serializer(), String.serializer())
+
+        /**
+         * 冷启动收敛判据（纯函数，单测 `TaskRecordConvergenceTest` 钉住）。
+         *
+         * 只有「**非终态** 且 **开始于本次进程启动之前**」的行才降级：前者说明它属于上一次进程，
+         * 后者把本次进程刚入队的任务排除在外（见 [demoteUnfinishedAtStartup] 的边界 1）。
+         */
+        internal fun convergenceStatusOf(status: String, startedAt: Long, processStartedAt: Long): String? =
+            if (status in TaskRecordStatus.UNFINISHED && startedAt < processStartedAt) {
+                TaskRecordStatus.INTERRUPTED
+            } else {
+                null
+            }
+
+        /**
+         * [purgeFinishedBefore] 的 WHERE 子句（纯函数，单测钉住「状态集合全覆盖」）。
+         *
+         * ⚠️ 占位符一律从 [TaskRecordStatus.FINISHED] / [TaskRecordStatus.UNFINISHED] **推导**，
+         * 不手写状态常量：以后新增状态时忘了改这里，那类行要么永远清不掉，要么被误删 ——
+         * 两种都不会报错，只会在用久了以后慢慢显形。
+         *
+         * ⚠️⚠️ 时间参数**必须**显式 `CAST(? AS INTEGER)`（2026-12-22 复核：真机级缺陷）。
+         * `SQLiteDatabase.delete(table, where, whereArgs)` 的 whereArgs 是 `Array<String>`，
+         * Android 把每个参数都按 **TEXT** 绑定；而 `CASE ... END` 这类**表达式没有亲和性**，
+         * SQLite 就按存储类比较 —— `INTEGER < TEXT` 恒为真（整数总是排在文本之前），
+         * 于是「按结束时间过期」退化成「所有终态行无条件删除」：刚 DONE 的任务、上次启动刚收敛的
+         * INTERRUPTED 全被清掉，历史直接空。
+         * 普通列（`started_at`）有 INTEGER 亲和性、能自己把 `'500'` 转成整数，所以只有 CASE 那一支坏，
+         * 但两支都显式 CAST 才是同口径、不依赖列亲和性（见 `.panelfm-tools/runs/fix-data-2/check_purge_sql.py`
+         * 的真实 SQLite 验证：去掉 CAST 就会多删 new-done / new-cancelled / new-interrupted）。
+         */
+        internal fun purgeWhereFinished(before: Long): Pair<String, Array<String>> {
+            val terminal = TaskRecordStatus.FINISHED.toList()
+            val unfinished = TaskRecordStatus.UNFINISHED.toList()
+            val cutoff = before.toString()
+            val where = "((status IN (${placeholders(terminal)}) " +
+                // 终态按结束时间过期；ended_at=0（老行 / 冷启动收敛出来的行）回退看 started_at。
+                "AND CAST(CASE WHEN ended_at > 0 THEN ended_at ELSE started_at END AS INTEGER) < CAST(? AS INTEGER)) " +
+                // 兜底：非终态只看 started_at（它们没有可信的结束时间）。
+                "OR (status IN (${placeholders(unfinished)}) AND CAST(started_at AS INTEGER) < CAST(? AS INTEGER)))"
+            val args = (terminal + cutoff + unfinished + cutoff).toTypedArray()
+            return where to args
+        }
+
+        private fun placeholders(statuses: List<String>): String = statuses.joinToString(",") { "?" }
 
         fun encodeDestinations(destinations: Map<VfsUri, VfsUri>): String =
             Json.encodeToString(destinationSerializer, destinations.entries.associate { it.key.toString() to it.value.toString() })

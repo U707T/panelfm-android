@@ -1,6 +1,7 @@
 package com.u707t.panelfm.ui.editor
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -77,6 +78,116 @@ class EditorValidateTest {
 
         assertNotNull(EditorValidate.validate("", "xml"))
         assertNotNull(EditorValidate.validate("<a><b></a>", "xml"))
+    }
+
+    // ------------------------------------------------------------------ XML 解析加固（不展开实体）
+
+    /**
+     * 校验用的工厂必须真的关掉实体展开：只设 `entityResolver` 时**内部**实体照样展开，
+     * 校验一个不可信的 XML 就能用递归实体（十亿笑气）把编辑器撑到 OOM。
+     */
+    @Test
+    fun `XML 校验不展开内部实体`() {
+        val factory = EditorValidate.secureXmlFactory()
+        // 桌面 JDK（Xerces）支持这个开关；这里直接对解析结果断言，而不是只信 feature 列表
+        assertFalse("必须关掉实体展开", factory.isExpandEntityReferences)
+
+        val doc = factory.newDocumentBuilder().parse(
+            org.xml.sax.InputSource(
+                java.io.StringReader("""<!DOCTYPE r [<!ENTITY big "EXPANDED-ENTITY">]><r>&big;</r>"""),
+            ),
+        )
+        val body = doc.documentElement.textContent.orEmpty()
+        assertFalse("内部实体被展开了：$body", body.contains("EXPANDED-ENTITY"))
+    }
+
+    /** 外部实体 / 外部 DTD 一律不联网、不读本地文件（离线校验）。 */
+    @Test
+    fun `XML 校验不解析外部实体`() {
+        val factory = EditorValidate.secureXmlFactory()
+        // feature 生效时解析器甚至会拒绝外部实体声明；不生效时也必须有 entityResolver 兜底。
+        val parsed = runCatching {
+            factory.newDocumentBuilder().parse(
+                org.xml.sax.InputSource(
+                    java.io.StringReader(
+                        """<!DOCTYPE r [<!ENTITY leak SYSTEM "file:///etc/passwd">]><r>&leak;</r>""",
+                    ),
+                ),
+            )
+        }
+        assertTrue("外部实体不能被读进结果", parsed.getOrNull()?.documentElement?.textContent.orEmpty().isEmpty())
+        // 带 DOCTYPE 的普通 XML（SVG / XHTML 导出）仍应判为「格式良好」，不能因为加固就被拒绝
+        assertNull(
+            EditorValidate.validate(
+                """<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+                   |<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>
+                """.trimMargin(),
+                "xml",
+            ),
+        )
+    }
+
+    /** 加固开关清单本身要被核对：`setFeature` 的失败会被静默忽略，清单错了等于没加固。 */
+    @Test
+    fun `XML 加固开关清单覆盖实体与 DTD`() {
+        val names = XML_FEATURES.map { it.first }.toSet()
+        assertTrue(names.contains(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING))
+        assertTrue(names.contains("http://xml.org/sax/features/external-general-entities"))
+        assertTrue(names.contains("http://xml.org/sax/features/external-parameter-entities"))
+        assertTrue(names.contains("http://apache.org/xml/features/nonvalidating/load-external-dtd"))
+        // 值为 true 的只有安全处理模式；实体 / DTD 相关全部关掉
+        assertEquals(setOf(true), XML_FEATURES.filterNot { it.first.contains("external") }.map { it.second }.toSet())
+        assertTrue(XML_FEATURES.filter { it.first.contains("external") }.all { !it.second })
+    }
+
+    /**
+     * 加固项不被平台支持时，校验必须照常按「语法对不对」判定，而不是全体误报「解析失败」。
+     *
+     * `DocumentBuilderFactory` 的默认实现对不认识的属性直接抛 `UnsupportedOperationException`；
+     * 这个 setter 一旦漏出 `secureXmlFactory()`，就会被 `validateXml` 的 `catch (e: Exception)`
+     * 收成「XML 解析失败」—— 于是该平台上**所有** XML 校验都是红的。
+     */
+    @Test
+    fun `加固项不支持时校验仍按语法结果判定`() {
+        val hostile = HostileXmlFactory()
+        // 基线：这个替身确实会让每个加固调用抛错，否则下一条断言证明不了任何东西
+        assertTrue(runCatching { hostile.isExpandEntityReferences = false }.isFailure)
+        assertTrue(
+            runCatching { hostile.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true) }.isFailure,
+        )
+        // 应用加固不能抛（抛了就是上面那种全体误报）
+        EditorValidate.hardenXmlFactory(hostile)
+        // 桌面 JDK 上加固仍要真的生效
+        assertFalse(EditorValidate.secureXmlFactory().isExpandEntityReferences)
+    }
+
+    /**
+     * 测试替身：模拟 Expat 系等「不认这些加固开关」的平台 factory。
+     *
+     * `DocumentBuilderFactory` 是抽象类，基类对属性 / feature 的默认实现本来就抛
+     * `UnsupportedOperationException`；这里显式覆写，让「替身会抛」成为断言过的前提。
+     */
+    private class HostileXmlFactory : javax.xml.parsers.DocumentBuilderFactory() {
+        override fun newDocumentBuilder(): javax.xml.parsers.DocumentBuilder =
+            throw UnsupportedOperationException("test double: no builder")
+
+        override fun setNamespaceAware(awareness: Boolean) =
+            throw UnsupportedOperationException("test double: namespaceAware unsupported")
+
+        override fun setExpandEntityReferences(value: Boolean) =
+            throw UnsupportedOperationException("test double: expandEntityReferences unsupported")
+
+        override fun setFeature(name: String, value: Boolean) =
+            throw UnsupportedOperationException("test double: feature $name unsupported")
+
+        override fun getFeature(name: String): Boolean =
+            throw UnsupportedOperationException("test double: feature $name unsupported")
+
+        override fun setAttribute(name: String, value: Any) =
+            throw UnsupportedOperationException("test double: attribute $name unsupported")
+
+        override fun getAttribute(name: String): Any =
+            throw UnsupportedOperationException("test double: attribute $name unsupported")
     }
 
     @Test

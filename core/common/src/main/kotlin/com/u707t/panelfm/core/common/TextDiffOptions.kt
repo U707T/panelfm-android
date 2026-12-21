@@ -16,13 +16,20 @@ enum class DiffIgnore(val label: String) {
     SPACES_AND_BLANK("忽略空格和空行"),
     ;
 
-    /** 把一行归一化成用于比较的键 */
+    /**
+     * 把一行归一化成用于比较的键。
+     *
+     * 行尾的 `'\r'` 属于 CRLF 换行符，不是行内容：四档都先去掉它。
+     * 否则同一份内容一份存成 CRLF、一份存成 LF 会被判成「每一行都不同」
+     * （「忽略空格和空行」档连空行都丢不掉 —— `"\r"` 归一化后不是空串）。
+     */
     fun key(line: String, caseSensitive: Boolean): String {
+        val body = line.removeSuffix("\r")
         val normalized = when (this) {
-            NONE -> line
-            TRIM -> line.trim()
-            ALL_SPACES -> line.filterNot { it == ' ' || it == '\t' }
-            SPACES_AND_BLANK -> line.filterNot { it == ' ' || it == '\t' }
+            NONE -> body
+            TRIM -> body.trim()
+            ALL_SPACES -> body.filterNot { it == ' ' || it == '\t' }
+            SPACES_AND_BLANK -> body.filterNot { it == ' ' || it == '\t' }
         }
         return if (caseSensitive) normalized else normalized.lowercase()
     }

@@ -198,7 +198,7 @@ class SmbVfs(
             val entries = try {
                 share.list(rel)
             } catch (e: Exception) {
-                throw mapError(e, "列目录失败：${uri.displayPath}")
+                throw mapError(e, "列目录失败：${uri.displayPath}", uri)
             }
             val filter = options.filter
             entries.asSequence()
@@ -239,7 +239,7 @@ class SmbVfs(
             val info = try {
                 share.getFileInformation(rel)
             } catch (e: Exception) {
-                throw mapError(e, "读取属性失败")
+                throw mapError(e, "读取属性失败", uri)
             }
             val std = info.standardInformation
             val isDir = std.isDirectory
@@ -271,14 +271,14 @@ class SmbVfs(
                         if (e is IllegalStateException) {
                             throw VfsException.Io("创建目录失败：$current", e)
                         }
-                        throw mapError(e, "创建目录失败：$current")
+                        throw mapError(e, "创建目录失败：$current", uri)
                     },
                 )
             } else {
                 try {
                     share.mkdir(rel)
                 } catch (e: Exception) {
-                    throw mapError(e, "创建目录失败")
+                    throw mapError(e, "创建目录失败", uri)
                 }
             }
         }
@@ -294,7 +294,7 @@ class SmbVfs(
                         rel, EnumSet.of(AccessMask.GENERIC_WRITE), null, SMB2ShareAccess.ALL,
                         SMB2CreateDisposition.FILE_CREATE, EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
                     ).use { }
-                } catch (e: Exception) { throw mapError(e, "创建文件失败") }
+                } catch (e: Exception) { throw mapError(e, "创建文件失败", uri) }
             }
         }
     }
@@ -308,7 +308,7 @@ class SmbVfs(
             val handle = try {
                 openHandle(share, rel, write = true)
             } catch (e: Exception) {
-                throw mapError(e, "设置修改时间失败")
+                throw mapError(e, "设置修改时间失败", uri)
             }
             try {
                 handle.setFileInformation(
@@ -321,7 +321,7 @@ class SmbVfs(
                     )
                 )
             } catch (e: Exception) {
-                throw mapError(e, "设置修改时间失败")
+                throw mapError(e, "设置修改时间失败", uri)
             } finally {
                 runCatching { handle.close() }
             }
@@ -346,9 +346,9 @@ class SmbVfs(
             share.list(rel).filter { isSmbChildName(it.fileName) }.forEach { child ->
                 deleteRecursive(share, "$rel\\${child.fileName}", uri.child(child.fileName))
             }
-            runCatching { share.rmdir(rel, false) }.getOrElse { throw mapError(it, "删除目录失败：$rel") }
+            runCatching { share.rmdir(rel, false) }.getOrElse { throw mapError(it, "删除目录失败：$rel", uri) }
         } else {
-            runCatching { share.rm(rel) }.getOrElse { throw mapError(it, "删除文件失败：$rel") }
+            runCatching { share.rm(rel) }.getOrElse { throw mapError(it, "删除文件失败：$rel", uri) }
         }
     }
 
@@ -365,11 +365,11 @@ class SmbVfs(
             val handle = try {
                 openEntry(share, relFrom, write = true, forDirectory = isDir, forRename = true)
             } catch (e: Exception) {
-                throw mapError(e, "重命名失败")
+                throw mapError(e, "重命名失败", from)
             }
             handle.use {
                 runCatching { it.rename(relTo, false) }
-                    .getOrElse { e -> throw mapError(e, "重命名失败") }
+                    .getOrElse { e -> throw mapError(e, "重命名失败", to) }
             }
             true
         }
@@ -439,25 +439,26 @@ class SmbVfs(
         } else share.openFile(rel, access, null, SMB2ShareAccess.ALL, disposition, options)
     }
 
-    private fun mapError(e: Throwable, prefix: String): VfsException = when (e) {
+    /**
+     * 原生 SMB 异常 → 统一异常。
+     *
+     * @param uri 出错的**具体路径**（有就一定要传）。[VfsException.NotFound] /
+     *   [VfsException.Conflict] 的文案由 uri 生成：旧实现拿共享根伪造（`smb://host/`），
+     *   名字部分是空的，用户只看到「文件不存在：」「已存在同名项：」后面什么都没有。
+     *   `null` = 路径未知（连接 / 打开共享等认证阶段）。
+     */
+    private fun mapError(e: Throwable, prefix: String, uri: VfsUri? = null): VfsException = when (e) {
         is VfsException -> e
-        is com.hierynomus.mssmb2.SMBApiException -> when (e.status) {
-            NtStatus.STATUS_LOGON_FAILURE,
-            NtStatus.STATUS_ACCESS_DENIED,
-            -> VfsException.Auth("$prefix：认证/权限被拒绝")
-            NtStatus.STATUS_OBJECT_NAME_NOT_FOUND,
-            NtStatus.STATUS_OBJECT_PATH_NOT_FOUND,
-            -> VfsException.NotFound(VfsUri.of("smb", cfg.host, "/"))
-            NtStatus.STATUS_OBJECT_NAME_COLLISION -> VfsException.Conflict(VfsUri.of("smb", cfg.host, "/"))
-            NtStatus.STATUS_DISK_FULL -> VfsException.Quota("共享空间不足")
-            else -> VfsException.ProtocolError("$prefix：${e.status}")
-        }
+        is com.hierynomus.mssmb2.SMBApiException -> smbStatusFailure(e.status, prefix, uri, unknownPathUri())
         is java.net.UnknownHostException -> VfsException.Network(VfsException.Network.Kind.DNS, "$prefix：域名解析失败")
         is java.net.ConnectException -> VfsException.Network(VfsException.Network.Kind.REFUSED, "$prefix：连接被拒绝")
         is java.net.SocketTimeoutException -> VfsException.Network(VfsException.Network.Kind.TIMEOUT, "$prefix：连接超时")
         is IOException -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "$prefix：${e.message}", e)
         else -> VfsException.ProtocolError("$prefix：${e.message}", e)
     }
+
+    /** 路径未知时兜底用的共享根（仅用于让文案不为空）。 */
+    private fun unknownPathUri(): VfsUri = VfsUri.of("smb", cfg.host, "/")
 
     /** 偏移读：独立 handle，可 seek（流媒体 / 断点续传） */
     private inner class SmbReader(private val uri: VfsUri, startOffset: Long) : VfsReader {
@@ -616,6 +617,36 @@ class SmbVfs(
 
 internal fun isSmbChildName(name: String): Boolean =
     name.isNotEmpty() && name != "." && name != ".." && '/' !in name && '\\' !in name
+
+/**
+ * SMB 的 NtStatus → 统一异常（纯逻辑，便于纯 JVM 单测；见 `SmbErrorMappingTest`）。
+ *
+ * @param uri 出错的**具体路径**。旧实现把所有 NotFound / Conflict 都伪造在共享根上，
+ *   `VfsException.NotFound` 的文案就变成「文件不存在：/」，用户看不出是哪个文件。
+ * @param fallback 路径未知（连接 / 打开共享等认证阶段）时的兜底 URI，避免文案为空。
+ *
+ * ACCESS_DENIED 分两种口径：已知路径 → 该文件 / 目录没权限（[VfsException.Permission]）；
+ * 路径未知（认证阶段）→ [VfsException.Auth]。否则用户会被引去反复重输密码。
+ */
+internal fun smbStatusFailure(
+    status: NtStatus,
+    prefix: String,
+    uri: VfsUri?,
+    fallback: VfsUri,
+): VfsException = when (status) {
+    NtStatus.STATUS_LOGON_FAILURE -> VfsException.Auth("$prefix：认证失败，请检查用户名 / 密码")
+    NtStatus.STATUS_ACCESS_DENIED -> if (uri != null) {
+        VfsException.Permission("$prefix：没有访问权限（${uri.displayPath}）")
+    } else {
+        VfsException.Auth("$prefix：认证/权限被拒绝")
+    }
+    NtStatus.STATUS_OBJECT_NAME_NOT_FOUND,
+    NtStatus.STATUS_OBJECT_PATH_NOT_FOUND,
+    -> VfsException.NotFound(uri ?: fallback)
+    NtStatus.STATUS_OBJECT_NAME_COLLISION -> VfsException.Conflict(uri ?: fallback)
+    NtStatus.STATUS_DISK_FULL -> VfsException.Quota("共享空间不足")
+    else -> VfsException.ProtocolError("$prefix：$status")
+}
 
 internal fun smbAccess(write: Boolean, forRename: Boolean): EnumSet<AccessMask> =
     EnumSet.of(AccessMask.GENERIC_READ).apply {

@@ -319,8 +319,10 @@ object DnsKit {
      *
      * @param server DNS 服务器地址（IP 字面量最稳；域名会走系统解析）
      * @param timeoutMs 单次等待上限
+     * @param port 服务器端口（默认 53；只在自测 / 非标准端口场景改）
      */
-    fun query(server: String, host: String, type: RType, timeoutMs: Int = 3000): Reply {
+    fun query(server: String, host: String, type: RType, timeoutMs: Int = 3000, port: Int = 53): Reply {
+        require(port in 1..65535) { "DNS 端口非法：$port" }
         val id = (System.nanoTime() and 0xFFFF).toInt()
         val request = runCatching { buildQuery(host, type, id) }
             .getOrElse { throw DnsException("查询名非法：${it.message}") }
@@ -329,14 +331,23 @@ object DnsKit {
         return try {
             DatagramSocket().use { socket ->
                 socket.soTimeout = timeoutMs.coerceIn(300, 20_000)
-                socket.send(DatagramPacket(request, request.size, address, 53))
+                // connect(服务器, 端口)：让内核只把这个对端的 UDP 报文交给本 socket。
+                // 不 connect 时 socket 收的是「发给本机任意端口的任意 UDP」，串台会被当成 DNS 应答。
+                socket.connect(address, port)
+                socket.send(DatagramPacket(request, request.size, address, port))
                 // 4KB 覆盖绝大多数应答；EDNS0 的大响应会被 TC 位标记
                 val buf = ByteArray(4096)
                 val packet = DatagramPacket(buf, buf.size)
                 socket.receive(packet)
                 val reply = runCatching { parseReply(buf.copyOf(packet.length)) }
                     .getOrElse { throw DnsException("响应解析失败：${it.message}") }
-                // ID 不匹配通常是旧应答串台；仍返回内容，由调用方决定是否采信
+                // ID 必须与本次请求一致：不一致说明是旧应答 / 伪造报文，不能当答案
+                val expected = id and 0xFFFF
+                if (reply.id != expected) {
+                    throw DnsException(
+                        "应答 ID 不匹配（请求 0x${expected.toString(16)}，收到 0x${reply.id.toString(16)}），已丢弃",
+                    )
+                }
                 reply
             }
         } catch (e: DnsException) {

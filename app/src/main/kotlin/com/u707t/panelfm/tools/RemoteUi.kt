@@ -1111,10 +1111,6 @@ private val REMOTE_JS = """
     key: document.documentElement.getAttribute('data-sort') || 'name',
     order: document.documentElement.getAttribute('data-order') === 'desc' ? 'desc' : 'asc'
   };
-  var state = {
-    key: document.documentElement.getAttribute('data-sort') || 'name',
-    order: document.documentElement.getAttribute('data-order') === 'desc' ? 'desc' : 'asc'
-  };
 
   rows.forEach(function (row) {
     row.remoteName = row.getAttribute('data-name') || '';

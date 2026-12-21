@@ -101,6 +101,21 @@ class CodeFormatterTest {
         assertEquals(true, CodeFormatter.supports("XML"))
     }
 
+    @Test
+    fun `已缩进的 XML 能被重排`() {
+        // 旧实现把标签间的缩进空白也算成「文本节点」，于是 child && text → 原样返回：
+        // 已经缩进过的 XML 点「格式化」等于什么也没发生（4 空格宽也不会被收成 2 空格）
+        val indented = "<a>\n    <b>t</b>\n    <c/>\n</a>"
+        assertEquals("<a>\n  <b>t</b>\n  <c/>\n</a>", CodeFormatter.formatXml(indented))
+    }
+
+    @Test
+    fun `混合内容仍原样返回`() {
+        // 真正的混合内容（文本 + 子元素）不能重排，否则会改变渲染结果
+        val mixed = "<p>a <b>c</b> d</p>"
+        assertEquals(mixed, CodeFormatter.formatXml(mixed))
+    }
+
     // ------------------------------------------------------------------ 预算（v2.8.8）
 
     private fun bigJson(elements: Int = 120_000): String =

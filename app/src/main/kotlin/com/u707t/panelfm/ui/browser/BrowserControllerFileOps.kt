@@ -136,7 +136,11 @@ fun BrowserController.deleteSelected(
         showStatus("没有可删除的项")
         return
     }
-    container.scope.launch {
+    // 🔵6（audit-browser#2）：删到回收站是**长任务**（大文件要整份搬运），旧实现是裸协程：
+    // 没有进度、不能取消、也不与压缩 / 校验等长操作互斥。这里包进 launchBusy —— 底部出现
+    // 不可消失的进度条 +「取消」，并且和其它长操作共用一个闸门。
+    // 取消点在 [BusyReporter.note]（每次都会 ensureActive）：回收站搬运与远端删除各自开始前一次。
+    launchBusy(if (fastDelete) "极速删除 ${sources.size} 项" else "删除 ${sources.size} 项") { report ->
         try {
             // 本地文件优先进回收站（可还原）；网络位置或「极速删除」直接删除
             val localOnly = if (fastDelete || !moveToTrash) emptyList() else sources.filter { it.scheme == "local" }
@@ -148,6 +152,7 @@ fun BrowserController.deleteSelected(
             // 否则用户只看到「已删除 0 项」。
             var trashRejected = 0
             if (localOnly.isNotEmpty()) {
+                report.note("移入回收站 ${localOnly.size} 项…")
                 val result = container.trash.moveToTrashDetailed(localOnly)
                 trashed = result.recoverable
                 trashCleanupFailed = result.sourceCleanupFailed
@@ -159,6 +164,7 @@ fun BrowserController.deleteSelected(
             var remoteFailed = 0
             var firstRemoteError: String? = null
             if (remoteOnly.isNotEmpty()) {
+                report.note("删除远端 ${remoteOnly.size} 项…")
                 // 按 VFS 会话分组删除（选中项可能来自不同会话，旧实现只用第一个的会话 → 其余报错）
                 val bySession = remoteOnly.groupBy { uri ->
                     container.locator.find(uri)?.let { System.identityHashCode(it) } ?: -1
@@ -186,7 +192,7 @@ fun BrowserController.deleteSelected(
                 clearSelection(side)
                 load(side)
                 showStatus("已删除 ${trashed + remoteDeleted} 项，$remoteFailed 项失败：${firstRemoteError.orEmpty()}")
-                return@launch
+                return@launchBusy
             }
             showStatus(
                 when {
@@ -201,6 +207,10 @@ fun BrowserController.deleteSelected(
             )
             clearSelection(side)
             load(side)
+        } catch (e: CancellationException) {
+            // 用户取消不是失败（与 launchBusy 同口径）：已经处理掉的部分要如实反映到列表上
+            load(side)
+            throw e
         } catch (e: Exception) {
             // 部分项可能已删除：失败后也要刷新，避免列表里留着已经不存在的项
             load(side)

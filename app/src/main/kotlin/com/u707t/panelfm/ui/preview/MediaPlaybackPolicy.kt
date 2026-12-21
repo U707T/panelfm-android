@@ -194,6 +194,100 @@ internal object MediaPlaybackPolicy {
         return WatchdogAction.None
     }
 
+    // ------------------------------------------------------------------ 看门狗：跨曲目复位
+
+    /**
+     * 看门狗是否该「从零开始」判定当前这一拍（纯函数，`MediaPlaybackPolicyTest` 直接锁行为）。
+     *
+     * 判据只有**装载代数**（[loadGeneration]：页面每次 `player.setMediaItem` 之后自增）。
+     *
+     * ## 为什么必须复位
+     *
+     * 第一首出过帧之后 `everAdvanced` 恒为 true，而它的作用是把判定窗口从
+     * [StallTimeoutMs]（8 秒）缩到 [AutoRecoverDelayMs]（1.2 秒）。换到第二首时若不复位，
+     * 新曲目**还在解首帧**就被按「已出帧」判定 —— 1.2 秒后 `seekTo` 一次、再过 1.2 秒又一次，
+     * 每次 seek 都把正在解码的首帧丢掉重排，用户观感就是「切到第二首就卡住」。
+     *
+     * ## 为什么不用 `playWhenReady` / `position` 当信号
+     *
+     * 那正是 v2.2.3 的写法（`LaunchedEffect(player, playWhenReady)`）：自救动作本身会改
+     * `playWhenReady`，effect 因此被取消重启，`retries` 一起清零 → 「最多两次」形同虚设，
+     * 变成每 0.9 秒 pause 一次的死循环。位置更不行：自动续播、原地恢复、拖进度条都会改它。
+     * 装载代数是**唯一**只随「新媒体项装载」变化的量。
+     *
+     * @param seenGeneration 看门狗上一拍记下的装载代数
+     * @param loadGeneration 页面当前的装载代数
+     */
+    fun watchdogNeedsReset(seenGeneration: Long, loadGeneration: Long): Boolean =
+        seenGeneration != loadGeneration
+
+    /** 看门狗轮询间隔；[frozenTick] 每拍累加的也是它（两处必须是同一个数）。 */
+    const val WatchdogTickMs = 500L
+
+    /**
+     * 看门狗「一次装载内」的判据状态（纯数据 + 纯推进函数，`MediaPlaybackPolicyTest` 直接锁）。
+     *
+     * ## 为什么要把它挪出 Composable
+     *
+     * 之前这些字段是 `MediaWatchdog` 的 `LaunchedEffect` 里的局部变量，复位那几行
+     * （清 `everAdvanced` / `frozenMs` / `retries`、对齐 `lastPosition`）**没有任何测试能咬住**：
+     * 删掉复位语句、甚至删掉页面的 `loadGeneration++`，纯 JVM 测试照样全绿。
+     * 现在循环里只做「读播放器 → 调下面的纯函数 → 按回调通知页面」，
+     * 推进语义全部落在可测的纯函数上。
+     *
+     * @param generation 这份判据属于哪一次装载（`setMediaItem` 的代数）
+     * @param lastPosition 上一拍看到的位置（「有没有前进」只能和它比）
+     * @param everAdvanced 本次装载是否**曾经**推进过（区分「首帧慢」与「中途冻住」）
+     * @param frozenMs 位置没有前进的累计时长
+     * @param retries 已自救次数
+     * @param stalled 已判定「自救也救不回来」（状态条 +「继续播放」）
+     */
+    internal data class WatchdogState(
+        val generation: Long,
+        val lastPosition: Long,
+        val everAdvanced: Boolean = false,
+        val frozenMs: Long = 0L,
+        val retries: Int = 0,
+        val stalled: Boolean = false,
+    )
+
+    /**
+     * 新媒体项装载（换曲 / 上一项 / 播放列表点选）→ 这一首的判据从零开始。
+     *
+     * 清 `everAdvanced`（否则第二首起沿用 1.2 秒「已出帧」窗口，首帧被两次 `seekTo` 打断）、
+     * `frozenMs` / `retries`（上一首的账不能带到这一首）、`stalled`（卡死提示不该跟过来）；
+     * `lastPosition` 对齐到新曲目当前位置 —— **不对齐就会出大问题**：新曲目从 0 起播，
+     * 位置相对上一首是个跳变，会被当成「前进了」而立刻把 `everAdvanced` 置回 true，等于没复位。
+     *
+     * 代数没变时**原样返回同一个对象**（不是 copy），调用方靠 `!=` 判断有没有发生复位。
+     */
+    fun resetOnNewLoad(state: WatchdogState, loadGeneration: Long, positionMs: Long): WatchdogState =
+        if (!watchdogNeedsReset(state.generation, loadGeneration)) state
+        else WatchdogState(generation = loadGeneration, lastPosition = positionMs)
+
+    /**
+     * 这一拍不判定也不动作（用户自己暂停 / 还没装载 / 播完了）：清冻结与自救预算，
+     * **保留** `everAdvanced`（暂停后再播还是同一首，首帧早出过了）。
+     */
+    fun idleTick(state: WatchdogState, positionMs: Long): WatchdogState =
+        state.copy(lastPosition = positionMs, frozenMs = 0L, retries = 0, stalled = false)
+
+    /** 位置前进了：记下「出过帧」，清冻结与自救预算，撤掉卡死提示。 */
+    fun advancedTick(state: WatchdogState, positionMs: Long): WatchdogState =
+        state.copy(lastPosition = positionMs, everAdvanced = true, frozenMs = 0L, retries = 0, stalled = false)
+
+    /** 位置没前进：只累加冻结时长（[WatchdogTickMs] 一拍）。 */
+    fun frozenTick(state: WatchdogState, positionMs: Long): WatchdogState =
+        state.copy(lastPosition = positionMs, frozenMs = state.frozenMs + WatchdogTickMs)
+
+    /** 原地自救一次：记一次账、冻结计时归零（下一次判定重新攒满窗口）。 */
+    fun recoverTick(state: WatchdogState): WatchdogState =
+        state.copy(retries = state.retries + 1, frozenMs = 0L)
+
+    /** 状态条判定结果（`WatchdogAction.giveUp`）。 */
+    fun stallTick(state: WatchdogState, giveUp: Boolean): WatchdogState =
+        state.copy(stalled = giveUp)
+
     // ------------------------------------------------------------------ 播放键图标 / 进度刷新
 
     /**

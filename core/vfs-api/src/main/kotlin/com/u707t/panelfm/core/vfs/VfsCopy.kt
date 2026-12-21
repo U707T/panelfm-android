@@ -78,7 +78,9 @@ suspend fun VirtualFileSystem.writeFileAtomically(
 ): VfsUri {
     val parent = target.parent ?: throw VfsException.IllegalArgument("不能写入根目录")
     val suffix = java.util.UUID.randomUUID().toString().replace("-", "").take(12)
-    val temp = parent.child(".${target.name}.$suffix.part")
+    // 临时名同样受 255 字节限制：超长目标名要截断主体 + 保留唯一后缀，否则导出会因为
+    // 「临时名太长」在真正创建文件时就失败（正式名本来还写得下）。
+    val temp = parent.child(atomicTempNameOf(target.name, suffix))
     val writer = try {
         openWrite(temp, size, 0L)
     } catch (e: Exception) {
@@ -112,13 +114,26 @@ suspend fun VirtualFileSystem.writeFileAtomically(
                 false
             }
             if (targetExists) throw VfsException.Conflict(target)
-            val copied = try {
-                serverSideCopy(temp, target)
+            // COPY 抛异常时**必须**把真实原因带出来（审计 R1）。旧实现把它压成 false，
+            // 于是 401 / 507 / 断网 全变成「服务器不支持 MOVE/COPY」——和刚修的 WebDAV
+            // 落位段完全同型：用户被指向改服务器，而真因是没权限 / 空间满了 / 网络断了。
+            var copied = false
+            val copyFailure = try {
+                copied = serverSideCopy(temp, target)
+                null
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                false
+                e
             }
+            if (copyFailure != null) {
+                throw VfsException.Io(
+                    "无法把临时文件改名为「${target.name}」：服务器不支持 MOVE，改用 COPY 也失败" +
+                        "（${copyFailure.userText()}）",
+                    copyFailure,
+                )
+            }
+            // COPY 正常返回 false：没有任何异常信息可用，才允许沿用「不支持」的口径。
             if (!copied) {
                 throw VfsException.Io("无法把临时文件改名为「${target.name}」（服务器不支持 MOVE/COPY）")
             }
@@ -141,3 +156,15 @@ private fun Exception.asWriteFailure(target: VfsUri): Exception = when (this) {
     is VfsException -> this
     else -> VfsException.Io("写入 ${target.name} 失败：${message ?: javaClass.simpleName}", this)
 }
+
+/**
+ * 取「一句话真实原因」，用于把底层失败拼进上层文案（不要吞成笼统结论）。
+ *
+ * 优先 [Throwable.getMessage]：VfsException 的具体原因都在那里（`服务器空间不足（507）`、
+ * `认证失败（401）`、`连接超时：host:port`）；[VfsException.userMessage] 只作兜底 ——
+ * 它对 Network 是笼统的「无法访问该地址」，会把「超时 / 断了」的细节抹掉。
+ */
+private fun Throwable.userText(): String =
+    message?.takeIf { it.isNotBlank() }
+        ?: (this as? VfsException)?.userMessage?.takeIf { it.isNotBlank() }
+        ?: javaClass.simpleName

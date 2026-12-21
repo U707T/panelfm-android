@@ -116,6 +116,13 @@ internal fun PingPane(container: AppContainer) {
     var output by remember { mutableStateOf("") }
     var stats by remember { mutableStateOf(PingStats()) }
     var running by remember { mutableStateOf(false) }
+    /** 用户点过「停止」：协程拿到进程后要补销毁，避免「点了停止但 ping 还在跑」 */
+    var stoppedByUser by remember { mutableStateOf(false) }
+    /**
+     * 「停止」是否**真的**作用到了进程（进程活着并被 destroy）。
+     * 只有它为 true 时收尾才敢显示「已停止」——`start()` 里进程创建完成前点停止会 destroy 落空。
+     */
+    var stopApplied by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
 
@@ -129,7 +136,14 @@ internal fun PingPane(container: AppContainer) {
     // 输出跟进：每来一行滚到底。先让出一帧，否则 maxValue 还是上一帧的高度，滚不到真正的末尾。
     LaunchedEffect(output) {
         kotlinx.coroutines.yield()
-        runCatching { scroll.scrollTo(scroll.maxValue) }
+        try {
+            scroll.scrollTo(scroll.maxValue)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 取消是控制流（输出在变 → 本效果被重启），不能当「滚动失败」吞掉
+            throw e
+        } catch (_: Exception) {
+            // 滚动失败（列表还没布局）不影响输出
+        }
     }
     DisposableEffect(Unit) { onDispose { procHolder[0]?.destroy() } }
 
@@ -142,12 +156,21 @@ internal fun PingPane(container: AppContainer) {
         }
         output = ""
         stats = PingStats()
+        stoppedByUser = false
+        stopApplied = false
         status = "Ping 中…"
         running = true
         scope.launch {
             // 状态旗标必须有 finally：写历史 / 起进程任何一步失败都不能把按钮永久卡在「Ping 中…」
             try {
-                runCatching { container.prefs.addInputHistory(PrefsStore.RecordKeys.NET_PING_HOST, target) }
+                // 写历史失败无所谓，但取消必须继续往上抛（runCatching 吞掉 CancellationException 会白跑一轮）
+                try {
+                    container.prefs.addInputHistory(PrefsStore.RecordKeys.NET_PING_HOST, target)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 历史写失败不影响本次 Ping
+                }
                 val args = NetToolboxKit.buildPingArgs(
                     host = target,
                     count = count.toIntOrNull() ?: 4,
@@ -163,6 +186,12 @@ internal fun PingPane(container: AppContainer) {
                     return@launch
                 }
                 procHolder[0] = p
+                // 用户在进程起来之前就点了「停止」（start() 与上面这行赋值之间有窗口）：
+                // 这里补上销毁，否则 ping 会一直跑完，界面却显示「已停止」
+                if (stoppedByUser && p.isAlive) {
+                    stopApplied = true
+                    runCatching { p.destroy() }
+                }
                 withContext(Dispatchers.IO) {
                     try {
                         p.inputStream.bufferedReader().useLines { lines ->
@@ -180,8 +209,12 @@ internal fun PingPane(container: AppContainer) {
                         // 用户点了「停止」：进程被 destroy、流关闭，属预期路径
                     }
                 }
-                status = if (stats.received == 0) "失败：没有任何应答（目标不可达 / 被防火墙丢弃）"
-                else "完成：" + stats.summary()
+                // 只有真的把进程停下来了才说「已停止」；否则按实际结果收尾（不能谎报）
+                status = when {
+                    stopApplied -> stoppedText(stats)
+                    stats.received == 0 -> "失败：没有任何应答（目标不可达 / 被防火墙丢弃）"
+                    else -> "完成：" + stats.summary()
+                }
             } finally {
                 val p = procHolder[0]
                 procHolder[0] = null
@@ -262,8 +295,17 @@ internal fun PingPane(container: AppContainer) {
             }
             TextButton(
                 onClick = {
-                    procHolder[0]?.destroy()
-                    status = "已停止（收到 ${stats.received} 个应答）"
+                    stoppedByUser = true
+                    val p = procHolder[0]
+                    // 进程可能还没起来（`ProcessBuilder.start()` 还在 IO 线程上），也可能刚刚自行结束：
+                    // 先按 p?.isAlive 判断，只对活着的进程说「已停止」，剩下的交给协程收尾
+                    if (p != null && p.isAlive) {
+                        stopApplied = true
+                        p.destroy()
+                        status = stoppedText(stats)
+                    } else {
+                        status = "正在停止…"
+                    }
                 },
                 enabled = running,
             ) { Text("停止") }
@@ -286,7 +328,16 @@ internal fun PingPane(container: AppContainer) {
                 },
                 enabled = !saving && output.isNotEmpty(),
             ) { Text("存到窗格") }
-            TextButton(onClick = { output = ""; stats = PingStats(); status = "" }, enabled = output.isNotEmpty()) {
+            TextButton(
+                onClick = {
+                    output = ""
+                    stats = PingStats()
+                    status = ""
+                    stoppedByUser = false
+                    stopApplied = false
+                },
+                enabled = output.isNotEmpty(),
+            ) {
                 Text("清空")
             }
         }
@@ -321,6 +372,9 @@ private fun round1(v: Double): String {
     val r = kotlin.math.round(v * 10) / 10
     return if (r == r.toLong().toDouble()) r.toLong().toString() else r.toString()
 }
+
+/** 「已停止」的状态行：点「停止」与协程收尾共用同一句，避免两处文案漂移。 */
+private fun stoppedText(stats: PingStats): String = "已停止（收到 ${stats.received} 个应答）"
 
 /** 只收 ASCII 数字的数值输入框（`Char.isDigit()` 会放过全角"４"，`toIntOrNull` 会静默回退默认值）。 */
 @Composable
@@ -361,5 +415,9 @@ internal suspend fun saveToPane(container: AppContainer, baseName: String, bytes
             }
             container.browser.refresh(state.focused)
             "已保存 ${dest.name} 到 ${pane.uri.displayPath}"
-        }.getOrElse { "失败：保存不了（${it.message ?: it.javaClass.simpleName}）" }
+        }.getOrElse { e ->
+            // 写文件 / 刷新都是 suspend：取消不能被包装成「保存不了」
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            "失败：保存不了（${e.message ?: e.javaClass.simpleName}）"
+        }
     }

@@ -612,16 +612,22 @@ fun BrowserController.syncPath() {
         else -> from.uri
     }
     val connId = if (target.scheme == "local") null else from.tab.connectionId
-    if (target.scheme != "local" && container.locator.find(target) == null) {
-        showStatus("对侧没有相同协议的存储，无法同步到 ${target.displayPath}")
-        return
-    }
     if (target.scheme == "local") {
         open(toSide, target, null, "内部存储")
-    } else {
-        open(toSide, target, connId, from.tab.label)
+        showStatus("已同步路径 → ${target.displayPath}")
+        return
     }
-    showStatus("已同步路径 → ${target.displayPath}")
+    // 🔵5：不能用 `locator.find` 判可达 —— 它**不会重连**，网络存储会话被空闲回收后
+    // 这里会误报「对侧没有相同协议的存储」（实际只是还没连上）。改走 resolveSession
+    // （与路径栏跳转 / 书签同口径：必要时自动重连一次）；仍不可用就让 open/load 报真实错误。
+    container.scope.launch {
+        if (container.resolveSession(target) == null) {
+            showStatus("对侧没有相同协议的存储，无法同步到 ${target.displayPath}")
+            return@launch
+        }
+        open(toSide, target, connId, from.tab.label)
+        showStatus("已同步路径 → ${target.displayPath}")
+    }
 }
 
 private fun BrowserController.parseArchiveHost(uri: VfsUri): VfsUri? {

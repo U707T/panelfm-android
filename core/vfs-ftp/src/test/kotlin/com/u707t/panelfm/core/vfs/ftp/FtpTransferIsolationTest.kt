@@ -157,4 +157,32 @@ class FtpTransferIsolationTest {
             assertEquals(1, clients.first().stores)
         } finally { vfs.close() }
     }
+
+    /**
+     * 审计 🟡4：上传独占控制连接时，浏览器刷新调用的 `connect()` 不能无限转圈。
+     *
+     * 旧实现用无上限的 `controlMutex.withLock`：传输期间（或某条异常路径没释放锁时）
+     * 「浏览」永远不返回，用户只能强杀应用。现在与命令入口同一口径，等不到就给「忙」文案。
+     */
+    @Test(timeout = 5000) fun connectReportsBusyInsteadOfWaitingForeverForControlLock() = runBlocking {
+        val env = VfsEnv(AppDirs(".", "."), PanelDispatchers(Dispatchers.IO, Dispatchers.IO, Dispatchers.Default, Dispatchers.Default))
+        val cfg = FtpConfig("test", 21, "test", null, "/", false, false, true, false, "UTF-8")
+        val vfs = FtpVfs(cfg, env, clientFactory = { Client() }, controlWaitMs = 150)
+        try {
+            vfs.connect()
+            val writer = vfs.openWrite(VfsUri.of("ftp", "test", "/destination"), 4)
+            try {
+                writer.write(ByteArray(1), 0, 1)   // 上传独占控制锁
+                val failure = runCatching { vfs.connect() }.exceptionOrNull()
+                assertTrue("控制连接被上传占住时必须报「忙」而不是一直等：$failure", failure is VfsException.ProtocolError)
+                assertTrue("文案要说明可能正在传输：${failure?.message}", failure?.message.orEmpty().contains("忙"))
+                assertEquals("等待超时不能把已就绪的会话状态改坏", VfsState.Ready, vfs.state.value)
+            } finally {
+                writer.commit()
+            }
+            // 超时路径绝不能把锁留在别人手里：传输结束后建连必须照常成功
+            vfs.connect()
+            assertEquals(VfsState.Ready, vfs.state.value)
+        } finally { vfs.close() }
+    }
 }

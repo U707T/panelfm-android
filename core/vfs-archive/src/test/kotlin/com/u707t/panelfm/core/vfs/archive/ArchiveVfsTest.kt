@@ -13,8 +13,12 @@ import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsWriter
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.apache.commons.compress.archivers.ar.ArArchiveEntry
 import org.apache.commons.compress.archivers.ar.ArArchiveOutputStream
@@ -609,6 +613,107 @@ class ArchiveVfsTest {
         assertTrue(root.all { it.isDirectory })
     }
 
+    /**
+     * 索引构建的并发语义（第 7 批 🔵3）：`connect()` 持锁 + 双重检查，`buildIndex` 在局部
+     * map 里建完再一次性替换。
+     *
+     * 这条用例必须能抓到「旧实现」的写法：`buildIndex` 先 `index.clear()` 再逐条塞，
+     * 于是「A 重建完成把 indexed 置 true 之后，B 还在原地填充」的那段时间里，
+     * 并发 `list()` 会直接读到半个索引 → 目录凭空少一批。
+     * 上一版用例先 `awaitAll()` 再 `list()`，从不交错，回退旧代码也照样通过（等于没测）。
+     */
+    @Test
+    fun `重建索引期间的并发 list 必须看到完整快照`() = runBlocking {
+        val dir = Files.createTempDirectory("arc-race").toFile()
+        val zip = File(dir, "big.zip")
+        // 500 个目录 × 8 个文件：条目按目录顺序写入，半个索引会直接体现成「目录数不够」
+        ZipOutputStream(zip.outputStream()).use { zos ->
+            repeat(500) { d ->
+                repeat(8) { f ->
+                    zos.putNextEntry(ZipEntry("d$d/f$f.txt"))
+                    zos.write(ByteArray(8) { f.toByte() })
+                    zos.closeEntry()
+                }
+            }
+        }
+        val host = VfsUri.of("local", "emulated", "/${zip.name}")
+        val vfs = ArchiveVfs(host, ArchiveVfs.ArchiveKind.ZIP, zip, env())
+        val rootUri = VfsUri.of("archive", "zip", "/" + VfsUri.encodeHost(host.toString()) + "!/")
+        val faults = java.util.Collections.synchronizedList(ArrayList<String>())
+        try {
+            vfs.connect()
+            val expected = vfs.list(rootUri).size
+            assertEquals("基线：500 个顶层目录", 500, expected)
+
+            // 一边反复 close + connect（每次都会重建索引），一边让 4 个读者不停 list()
+            val rebuild = launch(Dispatchers.Default) {
+                repeat(10) {
+                    vfs.close()
+                    vfs.connect()
+                }
+            }
+            val readers = (1..4).map {
+                async(Dispatchers.Default) {
+                    repeat(60) {
+                        runCatching { vfs.list(rootUri) }
+                            .onSuccess { got ->
+                                if (got.size != expected) faults += "看到 ${got.size} 项（应为 $expected）"
+                            }
+                            .onFailure { e ->
+                                // 重建的竞态不该把异常甩给读者；ConcurrentModificationException 同样是互踩
+                                if (e !is kotlinx.coroutines.CancellationException) {
+                                    faults += "${e.javaClass.simpleName}: ${e.message}"
+                                }
+                            }
+                    }
+                }
+            }
+            rebuild.join()
+            readers.awaitAll()
+
+            assertTrue(
+                "并发 list 只能看到「完整的旧快照」或「完整的新快照」，实际出现 ${faults.size} 次异常快照：" +
+                    faults.take(5),
+                faults.isEmpty(),
+            )
+        } finally { vfs.close(); dir.deleteRecursively() }
+    }
+
+    /**
+     * 失败路径必须丢掉旧索引（第 7 批 🔵3 返工）。
+     *
+     * `connect()` 失败会置 Error 挡住 list / stat，但 `openRead()` / `ArchiveReader.size`
+     * 是直接读 `index[path]` 的：同名包被换成坏包时，留着上一版索引就会把**旧元数据**
+     * 当成新包的内容（尺寸对不上、或读到同名的旧条目）。
+     */
+    @Test
+    fun `包被换成坏包后 connect 失败必须清空旧索引`() = runTest {
+        val dir = Files.createTempDirectory("arc-stale").toFile()
+        val zip = makeZip(dir)
+        val host = VfsUri.of("local", "emulated", "/${zip.name}")
+        val vfs = ArchiveVfs(host, ArchiveVfs.ArchiveKind.ZIP, zip, env())
+        val base = "/" + VfsUri.encodeHost(host.toString()) + "!/"
+        val oldUri = VfsUri.of("archive", "zip", base + "a.txt")
+        try {
+            vfs.connect()
+            assertEquals("先成功挂载", 9L, vfs.stat(oldUri).size)
+
+            // 同名包被换成坏包（不是 zip）：close 让它必须重建，再 connect 必然失败
+            vfs.close()
+            zip.writeBytes(ByteArray(96) { 0x7F })
+            val failure = runCatching { vfs.connect() }.exceptionOrNull()
+            assertTrue("坏包必须打开失败，实际 ${failure?.javaClass?.name}", failure != null)
+
+            // 旧索引必须已经没了：读侧不能再用上一版元数据
+            val reader = vfs.openRead(oldUri)
+            assertNull("旧条目尺寸不能再返回（旧实现会留下上一版 9 字节）", reader.size)
+            val read = runCatching { reader.read(ByteArray(16), 0, 16) }.exceptionOrNull()
+            runCatching { reader.close() }
+            assertTrue("读旧条目必须 NotFound，实际 ${read?.javaClass?.name}", read is VfsException.NotFound)
+            // list 也必须报错（Error 状态挡住），不能返回上一版的 2 项
+            assertTrue("失败后 list 不得返回旧快照", runCatching { vfs.list(VfsUri.of("archive", "zip", base)) }.isFailure)
+        } finally { vfs.close(); dir.deleteRecursively() }
+    }
     private class MemoryVfs : VirtualFileSystem {
         override val id = "mem"
         override val scheme = "mem"

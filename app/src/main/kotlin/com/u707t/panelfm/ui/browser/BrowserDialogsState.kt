@@ -62,6 +62,14 @@ internal class BrowserDialogsState {
     var searchFailedDirs by mutableStateOf(0)
     var searchContentFailures by mutableStateOf(0)
     var refineInput by mutableStateOf(false)
+    /**
+     * 「在当前结果中搜索」的细化关键字（审计 🟡2）。
+     *
+     * 为什么必须是状态、而不是点确认时 filter 一次：[searchResults] 会被后续 `onPartial`
+     * 与最终快照整体换掉，一次性 filter 的结果随即被覆盖，列表里又冒出不符合关键字的条目。
+     * 现在只在渲染/派生处过滤（见 [refinedSearchResults]），新到的批次同样受约束。
+     */
+    var refineQuery by mutableStateOf("")
     var searchAsk by mutableStateOf<Pair<Int, CompletableDeferred<Boolean>>?>(null)
     /** 本次搜索的起点路径（结果行显示相对路径用） */
     var searchRootPath by mutableStateOf<String?>(null)
@@ -94,15 +102,6 @@ internal class BrowserDialogsState {
      */
     var transferDialogOpen by mutableStateOf(false)
 
-    /**
-     * 已经自动弹过对话框的任务 id。
-     *
-     * 为什么需要它：只看「有没有在传」不行 —— 用户点「后台运行」关掉对话框后，任务仍在传，
-     * 条件恒为真，每 200ms 一次的快照发射会把对话框重新弹出来（等于关不掉）。
-     * 记住弹过的 id，就只有**新任务**才会再次自动弹出；列表清空时重置。
-     */
-    var autoOpenedTaskIds by mutableStateOf<Set<String>>(emptySet())
-
     /** 新任务被冲突框挡下的那次自动弹出（冲突解决后补弹一次，见 DualPaneScreen）。 */
     var pendingAutoOpen by mutableStateOf(false)
 
@@ -127,3 +126,20 @@ internal fun BrowserDialogsState.startRename(items: List<FileMetadata>, inArchiv
         RenameDispatch.None -> Unit
     }
 }
+
+/**
+ * 搜索结果**当前实际要显示的那批**：原始结果 + 细化关键字派生过滤（审计 🟡2）。
+ *
+ * 每次重组都重新算（列表本身不大，且 [refineQuery] 是 Compose 状态 → 关键字一变就重算），
+ * 所以「边搜边细化」时新到的批次也自动受关键字约束，不会出现「条件失效」的结果混进列表。
+ * 纯逻辑在 [refineResults]，单测在 `BrowserPureLogicTest`。
+ */
+internal fun BrowserDialogsState.refinedSearchResults(
+    controller: BrowserController,
+    items: List<FileMetadata>? = searchResults,
+): List<FileMetadata>? = refineResults(
+    items = items,
+    query = refineQuery,
+    nameOf = { item -> item.name },
+    matches = { name, query -> controller.matchesSearch(name, query) },
+)

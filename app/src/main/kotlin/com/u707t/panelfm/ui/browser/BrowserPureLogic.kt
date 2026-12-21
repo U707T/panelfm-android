@@ -100,3 +100,113 @@ internal fun resolveActiveIndex(survivingTabIndexes: List<Int>, activeTabIndex: 
     val atOrBefore = survivingTabIndexes.indexOfLast { it <= target }
     return if (atOrBefore >= 0) atOrBefore else 0
 }
+
+// ------------------------------------------------------------------------------------------------
+// 复制 / 移动 / 粘贴：**先入队、再提示、再清选择**（审计 🟡1）
+//
+// 旧实现在三个入口（startCrossPane / enqueueWithinPane / pasteFromClipboard）都是
+// 「先 showStatus("复制 N 项 → 目标") + clearSelection，再 enqueueChecked（异步）」：
+// 引擎门禁（「仅 Wi-Fi 下传输」）或空间预检拒绝时，用户先看到「复制 3 项 → /sdcard/x」，
+// 紧接着才看到「仅 Wi-Fi…已拒绝」，而选择集已经没了、任务列表里也没有任务 —— 提示自相矛盾，
+// 用户还得重新选一遍。结论不能靠猜：只能等 enqueue 真正返回后再决定提示与清空。
+// ------------------------------------------------------------------------------------------------
+
+/** 一次「复制 / 移动 / 粘贴」入队尝试的结论；调用方据此决定提示什么、要不要清空选择集。 */
+internal enum class EnqueueUiOutcome {
+    /** 新建了任务（正常路径）。 */
+    Queued,
+
+    /** 并入正在跑 / 排队中的相同任务；入队层已提示「已合并」，这里不要再补一句。 */
+    Merged,
+
+    /** 引擎门禁拒绝（仅 Wi-Fi 策略等）；原因已由入队层给出。 */
+    Rejected,
+
+    /** 空间不足，已进「待确认」队列（确认框本身就是提示，任务还没建）。 */
+    SpaceWarn,
+}
+
+/** 入队返回值 → UI 结论：[accepted] = 是否被接受，[merged] = 是否并入既有任务。 */
+internal fun enqueueUiOutcome(accepted: Boolean, merged: Boolean): EnqueueUiOutcome = when {
+    !accepted -> EnqueueUiOutcome.Rejected
+    merged -> EnqueueUiOutcome.Merged
+    else -> EnqueueUiOutcome.Queued
+}
+
+/**
+ * 入队成功后要提示的那一句（如 `"复制 3 项 → /sdcard/x"`），**与旧文案同信息量**（数量 + 目标路径）。
+ *
+ * 其余三种结论一律不给文案：
+ *  - [EnqueueUiOutcome.Rejected]：入队层已经弹过拒绝原因，再说「复制 N 项」自相矛盾；
+ *  - [EnqueueUiOutcome.Merged]：入队层已经弹过「已合并到进行中的任务」，不能被这句盖掉；
+ *  - [EnqueueUiOutcome.SpaceWarn]：空间不足确认框就是提示。
+ */
+internal fun enqueueStartedMessage(
+    outcome: EnqueueUiOutcome,
+    opText: String,
+    count: Int,
+    destPath: String,
+): String? = if (outcome == EnqueueUiOutcome.Queued) "$opText $count 项 → $destPath" else null
+
+/**
+ * 这次入队之后要不要清空选择集。
+ *
+ * 只在真的被接受（新建或合并）时清：被拒绝 / 空间告警（用户还没确认、也可能选择取消）时
+ * 必须保留 —— 否则用户对着空列表，还得把刚才那批文件重新选一遍。
+ */
+internal fun clearsSelectionAfterEnqueue(outcome: EnqueueUiOutcome): Boolean =
+    outcome == EnqueueUiOutcome.Queued || outcome == EnqueueUiOutcome.Merged
+
+// ------------------------------------------------------------------------------------------------
+// 搜索结果的派生过滤（审计 🟡2）
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * 「在当前结果中搜索」的**派生**过滤：把细化关键字应用到任意一批结果上。
+ *
+ * 旧实现只对点确认那一刻的 `searchResults` 做一次 `filter`：搜索还没结束时，后续
+ * `onPartial` / 最终快照会把结果整体换掉，细化条件当场失效（列表里冒出不符合关键字的条目）。
+ * 改成「关键字存状态 + 每次写结果都过一遍这个函数」，条目与条件就永远一致。
+ *
+ * 语义边界（复核 🟡2）：每次都是对**全量**搜索结果筛一遍，关键字是**替换**而非累积 ——
+ * 所以同一关键字重复应用是幂等的（同一批输入永远不会被筛两遍），「二次细化」等于换条件重筛。
+ * UI 文案已按这个语义写（见 `BrowserDialogHost` 的 refine 提示）。
+ *
+ * @param items 原始结果；null = 还没有搜索结果（原样返回 null）
+ * @param query 细化关键字；空白 = 不过滤（与目录过滤同口径：空白就是「不筛」）
+ */
+internal fun <T> refineResults(
+    items: List<T>?,
+    query: String,
+    nameOf: (T) -> String,
+    matches: (String, String) -> Boolean,
+): List<T>? {
+    if (items == null) return null
+    if (query.isBlank()) return items
+    return items.filter { matches(nameOf(it), query) }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 菜单文案 / 滚动记忆写回（审计 🔵3、🔵4）
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * 长按菜单「打开方式…」的文案：多选时这条动作只对**第一项**生效（菜单里是
+ * `picked.firstOrNull()`），旧文案让用户以为整批都会问。多选时把限制写进文案
+ * （比整条置灰更可用：至少第一项还能按用户意图打开）。
+ *
+ * ⚠️ **只改文案、不改行为**是刻意的：系统「打开方式」一次只能问一个文件，批量逐个弹
+ * 选择器会打断用户，也不符合 MT 的行为。这属于产品口径而非缺陷 —— 复核时不要再把它
+ * 当成「多选只对第一项生效」的 bug 反复提；要改就先改产品定义。
+ */
+internal fun openWithMenuLabel(count: Int): String =
+    if (count > 1) "打开方式（仅第一项）…" else "打开方式…"
+
+/**
+ * 过滤 / 目录内搜索期间要不要把列表位置写回滚动记忆。
+ *
+ * 过滤中 `items` 只是 `unfilteredItems` 的一个子集，`LazyListState` 的下标是**过滤后**的下标：
+ * 写回去等于把「目录里第 20 行」记成「过滤结果第 0 行」，清掉过滤后再回来就永远停在顶部。
+ * 过滤期间暂停写回，保留过滤前那次真实位置。
+ */
+internal fun shouldWriteScrollMemory(filtered: Boolean): Boolean = !filtered

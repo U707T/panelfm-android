@@ -37,7 +37,6 @@ import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.Logx
 import com.u707t.panelfm.core.data.TaskRecord
-import com.u707t.panelfm.core.data.TaskRecordStatus
 import com.u707t.panelfm.core.transfer.TaskState
 import com.u707t.panelfm.core.transfer.TransferTaskSnapshot
 import com.u707t.panelfm.core.transfer.hasFailures
@@ -96,10 +95,9 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
         snapshot.state is TaskState.Failed || done?.hasFailures == true
     }
     var confirmClear by remember { mutableStateOf(false) }
-    // 冷启动横幅的数据源：容器上读一次，用户关掉后本地清空
-    var unfinishedAtStartup by remember {
-        mutableStateOf(container.unfinishedTasksAtStartup)
-    }
+    // 冷启动横幅的数据源：容器上的 StateFlow（启动收敛在协程里跑，任务页可能先组合后拿到数据，
+    // 读一次普通字段会漏提示）。用户点「知道了」后由容器清空。
+    val unfinishedAtStartup by container.unfinishedTasksAtStartup.collectAsState()
     // Wave B · A2：任务历史（`task_record`）。引擎只保留进行中/失败的任务，完成的任务
     // 8 秒后从列表收走；没有这个区块，「再来一次」和「校验结果回看」都只能在那 8 秒里用。
     val clipboard = LocalClipboardManager.current
@@ -157,10 +155,7 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
         // 而这是进程被杀后用户唯一的现场线索。
         UnfinishedTasksBanner(
             tasks = unfinishedAtStartup,
-            onDismiss = {
-                container.unfinishedTasksAtStartup = emptyList()
-                unfinishedAtStartup = emptyList()
-            },
+            onDismiss = { container.dismissUnfinishedAtStartup() },
         )
 
         if (showEmpty) {
@@ -324,7 +319,9 @@ fun TasksScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: (() -
 /**
  * 冷启动「上次有未完成任务」的横幅（v2.7.0）。
  *
- * 数据来自 `task_record` 里非终态的行（进程被杀时任务停在 RUNNING/QUEUED…）。
+ * 数据来自 `AppContainer` 的启动收敛：`task_record` 里上次进程遗留的非终态行被降级成
+ * `INTERRUPTED`（终态）后，**这一批**留在内存里供本次启动提示一次；库里的行已经是历史，
+ * 所以下次冷启动不会再弹同一条（2026-12-22 审计：「每次冷启动复现」的修复点）。
  * 刻意做成**持久、可关闭**的横幅而不是 snackbar：
  *  - snackbar 会自动消失（2.6s），用户还没看到就没了；
  *  - 它在 AppContainer.init 的协程里发出，可能早于浏览器 UI 首次组合、或被挤掉；
@@ -511,35 +508,6 @@ private fun TaskHistoryRow(
             }
         },
     )
-}
-
-/** 历史行的副标题（纯函数，任务页与将来其它入口共用同一口径）。 */
-internal fun historySubtitle(record: TaskRecord): String {
-    val status = when (record.status) {
-        TaskRecordStatus.DONE -> "已完成"
-        TaskRecordStatus.FAILED -> "失败"
-        TaskRecordStatus.CANCELLED -> "已取消"
-        TaskRecordStatus.RUNNING -> "上次中断（传输中）"
-        TaskRecordStatus.PAUSED -> "上次中断（已暂停）"
-        TaskRecordStatus.QUEUED -> "上次中断（排队中）"
-        TaskRecordStatus.WAITING -> "上次中断（等待冲突）"
-        else -> record.status
-    }
-    val result = buildList {
-        add(status)
-        if (record.okCount > 0) add("成功 ${record.okCount}")
-        if (record.failedCount > 0) add("失败 ${record.failedCount}")
-        if (record.skippedCount > 0) add("跳过 ${record.skippedCount}")
-        record.destDir?.let { add("→ ${it.displayPath}") }
-    }.joinToString(" · ")
-    val time = if (record.endedAt > 0) Fmt.fullTime(record.endedAt) else "开始于 ${Fmt.fullTime(record.startedAt)}"
-    return buildString {
-        append(result)
-        append("\n$time")
-        // A1：历史里同样回看「实际校验结果」，不是只显示配置档位。
-        append("\n校验：${record.verifyResultText()}")
-        record.error?.takeIf { it.isNotBlank() }?.let { append("\n上次失败：$it") }
-    }
 }
 
 /**

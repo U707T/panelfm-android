@@ -162,7 +162,8 @@ fun TextDiffScreen(container: AppContainer, left: VfsUri, right: VfsUri, onBack:
             container.browser.showStatus("未找到任何差异")
             return
         }
-        hunkIndex = ((hunkIndex + dir) % hunks.size + hunks.size) % hunks.size
+        // 取模基准在 core 里（hunkIndex = -1 表示还没选中：下一个 → 首块，上一个 → 末块）
+        hunkIndex = TextDiffEngine.hunkIndexAfter(hunkIndex, dir, hunks.size)
         scope.launch { listState.animateScrollToItem(hunks[hunkIndex]) }
     }
 

@@ -157,6 +157,9 @@ internal fun BrowserDialogHost(
                             searching = true
                             searchStopped = false
                             searchResults = emptyList()
+                            // 新一轮搜索 = 新的结果集：旧的细化关键字必须一起清掉，
+                            // 否则用户上次的细化条件会静默作用在新搜索上（审计 🟡2）。
+                            refineQuery = ""
                             searchResultsOpen = true
                             searchResultsDismissed = false
                             searchFailedDirs = 0
@@ -222,9 +225,13 @@ internal fun BrowserDialogHost(
                                     if (!searchResultsDismissed) {
                                         searchResultsOpen = true
                                     } else {
-                                        controller.showStatus("搜索完成：${outcome.items.size} 条（可从 ⋮ →「搜索结果」查看）")
+                                        // 条数与对话框 / ⋮ 菜单同一口径（= 细化过滤后的显示条数，审计 🟡2 复核）
+                                        val shown = refinedSearchResults(controller)?.size ?: outcome.items.size
+                                        controller.showStatus("搜索完成：$shown 条（可从 ⋮ →「搜索结果」查看）")
                                     }
                                     when {
+                                        // 这条是「引擎上限」反馈：数字说的是**命中总数**撞到了上限，
+                                        // 与「当前显示多少行」无关，因此刻意用原始条数（不是派生过滤后的）。
                                         outcome.capped -> controller.showStatus("搜索结果达到上限（${outcome.items.size} 条），请缩小搜索范围")
                                         outcome.stopped && outcome.items.size >= 300 -> controller.showStatus("搜索结果数量过多，已停止搜索")
                                     }
@@ -236,7 +243,9 @@ internal fun BrowserDialogHost(
                 onDismiss = { showSearch = false },
             )
         }
-        if (searchResultsOpen) searchResults?.let { results ->
+        // 细化关键字参与派生过滤：搜索还在跑（onPartial 不断换掉 searchResults）时，
+        // 显示出来的条目仍然只包含符合关键字的那些（审计 🟡2）。
+        if (searchResultsOpen) refinedSearchResults(controller)?.let { results ->
             MtSearchResultsDialog(
                 results = results,
                 searching = searching,
@@ -254,7 +263,8 @@ internal fun BrowserDialogHost(
                     controller.showStatus("已停止搜索（已找到 ${results.size} 条）")
                 },
                 onRefine = {
-                    // MT 0x7f110619「在当前结果中搜索」：在现有结果里再筛（复用目录内过滤语法）
+                    // MT 0x7f110619「在当前结果中搜索」：按关键字筛选**全量**搜索结果
+                    // （复用目录内过滤语法）。关键字存状态、在渲染处派生，替换而非累积（审计 🟡2）。
                     refineInput = true
                 },
                 onClear = {
@@ -269,6 +279,7 @@ internal fun BrowserDialogHost(
                     searchResultsOpen = false
                     searchResultsDismissed = false
                     searchStopped = false
+                    refineQuery = ""
                     searchFailedDirs = 0
                     searchContentFailures = 0
                     searchRootPath = null
@@ -284,7 +295,10 @@ internal fun BrowserDialogHost(
                     searchResultsOpen = false
                     searchResultsDismissed = true
                     if (searching) {
-                        controller.showStatus("搜索继续中（已找到 ${searchResults?.size ?: 0} 条）：可从 ⋮ →「搜索结果」重新打开")
+                        // 同一口径：这里说的条数必须等于重新打开后列表的条数（派生过滤后），
+                        // 否则「已找到 120 条」点开只有 3 行（审计 🟡2 复核）。
+                        val shown = refinedSearchResults(controller)?.size ?: 0
+                        controller.showStatus("搜索继续中（已找到 $shown 条）：可从 ⋮ →「搜索结果」重新打开")
                     }
                 },
             )
@@ -294,10 +308,14 @@ internal fun BrowserDialogHost(
                 title = "在当前结果中搜索",
                 initial = "",
                 label = "关键字",
-                hint = "在当前 ${searchResults?.size ?: 0} 条结果里再筛（支持 /正则、!否定）",
+                // 文案与语义一致（审计 🟡2 复核）：筛选的是**全量搜索结果**，不是「当前这几条里再筛」；
+                // 再次输入会**替换**上一次的关键字（不是累积），所以不能说「在上一次的结果里再筛」。
+                hint = "按关键字筛选当前 ${refinedSearchResults(controller)?.size ?: 0} 条搜索结果（支持 /正则、!否定；再次输入会替换上次的关键字）",
                 onConfirm = { keyword ->
-                    val base = searchResults.orEmpty()
-                    searchResults = base.filter { controller.matchesSearch(it.name, keyword) }
+                    // 只记关键字、不做一次性 filter：结果集之后还会被 onPartial / 最终快照替换，
+                    // 一次性过滤出来的列表随即会被覆盖（审计 🟡2）。过滤在渲染处派生。
+                    // 语义 = **替换**关键字（refineQuery 直接赋值），不是在上一次过滤结果上再叠加。
+                    refineQuery = keyword
                     refineInput = false
                 },
                 onDismiss = { refineInput = false },

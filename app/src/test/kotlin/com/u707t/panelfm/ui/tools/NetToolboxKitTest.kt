@@ -110,4 +110,31 @@ class NetToolboxKitTest {
         assertTrue(text.startsWith("AAAA"))
         assertTrue(text.contains("已截断"))
     }
+
+    // ---------------------------------------------------------------- 存盘文件名
+
+    @Test
+    fun httpFileNameKeepsKnownSuffix() {
+        assertEquals("page.json", NetToolboxKit.httpFileName("https://api.example.com/v1/page.json", false))
+        // 没有已知扩展名 → 按内容类型补 .txt / .bin
+        assertEquals("api.example.com.txt", NetToolboxKit.httpFileName("https://api.example.com", false))
+        assertEquals("blob.bin", NetToolboxKit.httpFileName("https://example.com/blob", true))
+        assertEquals("example.com.txt", NetToolboxKit.httpFileName("https://example.com/", false))
+    }
+
+    @Test
+    fun httpFileNameTruncatesBodyNotSuffix() {
+        // 旧实现 (rawName + ext).take(80) 先拼后截：长名字会把 .txt/.json 一起截掉
+        val longText = NetToolboxKit.httpFileName("https://example.com/" + "a".repeat(200), false)
+        assertEquals(80, longText.length)
+        assertTrue(longText.endsWith(".txt"))
+
+        val longJson = NetToolboxKit.httpFileName("https://example.com/" + "b".repeat(200) + ".json", false)
+        assertTrue(longJson.endsWith(".json"))
+        assertTrue(longJson.length <= 80)
+
+        val longBin = NetToolboxKit.httpFileName("https://example.com/" + "c".repeat(200), true)
+        assertTrue(longBin.endsWith(".bin"))
+        assertTrue(longBin.length <= 80)
+    }
 }

@@ -152,6 +152,12 @@ object CodeFormatter {
      *
      * 「开标签 + 文本 + 对应闭标签」会**合并到一行**（`<b>t</b>`），与 MT / 常见格式化器一致；
      * 仅排版没有现存文本节点的元素容器；混合内容 / xml:space / CDATA / DTD 保留原文。
+     *
+     * 判定「有文本节点」的口径（见下面的 when）：**只含换行**的空白（标签之间的缩进）算排版、
+     * 不算内容 —— 否则一个已经缩进过的 XML 会被当成混合内容原样返回（点「格式化」静默无效）；
+     * 而**不含换行**的纯空白是 inline 词间空格（`<span>a</span> <span>b</span>`），算内容 ——
+     * 把它当排版丢掉，等于把 `<p><span>a</span> <span>b</span></p>` 重排成两行、吞掉词间空格，
+     * 那是改字而不是排版。
      */
     fun formatXml(
         text: String,
@@ -183,10 +189,13 @@ object CodeFormatter {
                     if (!token.endsWith("/>")) stack.addLast(Content())
                     if (stack.size > 128) return text
                 }
-                token.isNotEmpty() -> stack.lastOrNull()?.let {
-                    // Whitespace-only leaf content is retained by mergeInlineText.
-                    it.text = true
-                }
+                // 有实际字符的文本节点：算内容
+                token.isNotBlank() -> stack.lastOrNull()?.let { it.text = true }
+                // 纯空白文本节点要看「里面有没有换行」：含换行 = 标签之间的缩进排版，可以重排；
+                // 不含换行 = inline 词间空格（`<span>a</span> <span>b</span>`），那是内容，
+                // 重排时把它丢掉会改变渲染结果（词之间粘在一起），所以按文本节点处理。
+                token.contains('\n') -> Unit
+                else -> stack.lastOrNull()?.let { it.text = true }
             }
         }
         if (stack.isNotEmpty()) return text

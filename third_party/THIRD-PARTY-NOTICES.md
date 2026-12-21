@@ -99,3 +99,39 @@ https://github.com/U707T/panelfm-android —— 任何人都可以拿到本仓�
 | 版本 | `org.bouncycastle:bcprov-jdk18on:1.85`（Maven Central；纯 Java） |
 | 许可证 | **Bouncy Castle License**（MIT 式宽松许可，允许商用与再分发） |
 | 使用范围 | ① `core/vfs-sftp` / `core/vfs-smb` 的加密与密钥处理（既有）；② `core/apk` 里用其 ASN.1 API 直接产出 X.509 自签证书（避免再引 1 MB 的 bcpkix） |
+
+## 8. Maven 运行时依赖（网络协议 / 压缩 / 播放器）
+
+除上面逐条说明的库之外，APK 里还有一批**直接打进包**的 Java/Kotlin Maven 依赖（协议客户端、压缩编解码、
+媒体播放、日志门面）。它们全部是**宽松许可（Apache-2.0 / MIT / Public Domain），无 copyleft**，
+不涉及源码披露义务。坐标与版本以 [`gradle/libs.versions.toml`](../gradle/libs.versions.toml) 为准，
+各模块的实际引用见 `core/vfs-*` 与 `app/build.gradle.kts` 的 `dependencies`。
+
+| 坐标（版本来自 libs.versions.toml） | 许可证 | 用在哪 / 干什么 | 随 APK 分发 |
+|---|---|---|---|
+| `org.apache.sshd:sshd-core`、`org.apache.sshd:sshd-sftp`（2.20.0） | **Apache-2.0** | `core/vfs-sftp`：SFTP 客户端（口令 / 密钥认证） | 是 |
+| `com.hierynomus:smbj`（0.13.0） | **Apache-2.0** | `core/vfs-smb`：SMB2/3 客户端 | 是 |
+| `commons-net:commons-net`（3.13.0） | **Apache-2.0** | `core/vfs-ftp` + `app`：FTP / FTPS 客户端 | 是 |
+| `com.squareup.okhttp3:okhttp`（5.4.0） | **Apache-2.0** | `core/vfs-webdav`、`core/vfs-s3`、`app`：HTTP(S) 传输层 | 是 |
+| `org.apache.commons:commons-compress`（1.27.1） | **Apache-2.0** | `core/vfs-archive`：zip / tar / 7z 读写（与 §4 的 junrar 互补） | 是 |
+| `org.tukaani:xz`（1.12） | **Public Domain** | `core/vfs-archive`：`.xz` / 7z 的 xz 编码支持 | 是 |
+| `org.apache.commons:commons-lang3`（3.21.0） | **Apache-2.0** | `core/vfs-archive`：commons-compress 的运行时依赖；显式抬到修复版本（3.16.0 有递归类 GHSA 告警，见 toml 注释） | 是 |
+| `androidx.media3:media3-exoplayer`、`androidx.media3:media3-ui`（1.10.1） | **Apache-2.0** | `app`：音视频播放器（播放列表 / 倍速 / 后台播放） | 是 |
+| `org.slf4j:slf4j-api`（2.0.20，由 sshd / smbj / junrar 传递）、`org.slf4j:slf4j-nop`（2.0.20） | **MIT** | 上述库的日志门面；面板里用 nop 实现，日志不外泄 | 是 |
+
+另外，AndroidX（core-ktx / activity-compose / lifecycle / documentfile / datastore / compose-bom 全家桶）、
+Kotlin 标准库与 `kotlinx-coroutines` / `kotlinx-serialization` 也随包分发，均为 **Apache-2.0**；数量多且
+版本由 BOM 统一管理，不在此逐一列举，向上游 Apache-2.0 声明即可。
+
+上述库各自还有一层**传递依赖**（清单由它们的 POM 决定，如 sshd / smbj 带入的 slf4j-api、okhttp 带入的 okio），
+同样随包分发、同样走上游宽松许可（slf4j MIT、okio Apache-2.0）；这里不钉每个传递依赖的版本 ——
+要确认真实清单，以 `./gradlew :app:dependencies --configuration releaseRuntimeClasspath` 的解析结果为准。
+
+**打包规则会去掉上游的声明文件（事实说明）**：`app/build.gradle.kts` 的 `packaging.resources.excludes`
+排除了 `META-INF/LICENSE`、`META-INF/LICENSE.txt`、`META-INF/NOTICE`、`META-INF/NOTICE.txt`、
+`META-INF/{AL2.0,LGPL2.1}`、`META-INF/DEPENDENCIES`、`META-INF/INDEX.LIST` 等 —— 这些库各自带同名文件，
+不排除会在合并 APK 时直接冲突。因此 **上游自带的 LICENSE / NOTICE 文本不进 APK**，归属信息统一记录在本文件
+（以及 §1–§7 里逐条给出的来源链接与许可证全文路径）；本文件本身随仓库公开。
+
+> 维护提示：升级 `libs.versions.toml` 里上述任一版本、或新增 Maven 依赖（尤其是 copyleft 许可的）时，
+> 同步更新本表；判断依据是各模块 `build.gradle.kts` 的 `implementation(...)`，不是「看起来会用到」。

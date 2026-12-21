@@ -76,8 +76,14 @@ fun ConflictDialog(
     var policy by remember(info.token) { mutableStateOf(info.defaultPolicy()) }
     val verb = if (info.isMove) "移动" else "复制"
 
+    // 2026-12-22 审计：只有「确定」尊重复选框。
+    //
+    // 旧实现把 applyAll 一并传给取消 / 返回（onDismissRequest），于是「勾上『为后续冲突执行相同操作』
+    // 后又反悔点取消」被引擎当成「**对后续所有冲突都执行跳过**」—— 用户的一次误点变成了批量跳过，
+    // 而且没有任何撤销入口（对话框已经关了，后续冲突根本不弹）。
+    // 取消 / 返回的语义只能是「这次先跳过，下一个冲突继续问我」：applyAll 一律 false。
     AlertDialog(
-        onDismissRequest = { onDecision(ConflictPolicy.SKIP, applyAll) },
+        onDismissRequest = { onDecision(ConflictPolicy.SKIP, false) },
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 // MT 的「对话框图标」在冲突框也出现（深浅自适应）；图标换成 MT 的真实矢量
@@ -122,6 +128,6 @@ fun ConflictDialog(
             }
         },
         confirmButton = { TextButton(onClick = { onDecision(policy, applyAll) }) { Text("确定") } },
-        dismissButton = { TextButton(onClick = { onDecision(ConflictPolicy.SKIP, applyAll) }) { Text("取消") } },
+        dismissButton = { TextButton(onClick = { onDecision(ConflictPolicy.SKIP, false) }) { Text("取消") } },
     )
 }

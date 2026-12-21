@@ -4,7 +4,9 @@ package com.u707t.panelfm.ui.preview
 // MediaScreen 拆分（2026-10-08 重审 §2）：播放器的轻控件
 //  - PlayerButton：底栏图标按钮（触控区与绘制区分开）
 //  - LevelPanel + LevelIcons：音量 / 亮度中央浮层（与 IRIS 逐项同规格）
-//  - clock：秒表格式（m:ss / h:mm:ss）；PlayerSlider 在 MediaChrome.kt
+//  - 时间格式（clock / elapsedLabel）已移到 MediaTimeline.kt —— 那里只有纯函数，
+//    才能被隔离 JVM 单测真正跑到（本文件依赖 Compose，单测编不动）
+//  - PlayerSlider 在 MediaChrome.kt
 //
 // 图标本体统一在 MediaPlayerIcons.kt（矢量路径，24 网格）。这里曾有一份
 // 「drawPlay / drawSkip / drawReplay …」的旧绘制实现，和矢量图标各画一套时容易改漏一处，
@@ -181,15 +183,4 @@ private object LevelIcons {
         paths = listOf("M20 8.69V6c0-1.1-.9-2-2-2h-2.69l-1.9-1.9c-.78-.78-2.05-.78-2.83 0L8.69 4H6c-1.1 0-2 .9-2 2v2.69l-1.9 1.9c-.78.78-.78 2.05 0 2.83l1.9 1.9V18c0 1.1.9 2 2 2h2.69l1.9 1.9c.78.78 2.05.78 2.83 0l1.9-1.9H18c1.1 0 2-.9 2-2v-2.69l1.9-1.9c.78-.78.78-2.05 0-2.83L20 8.69zM12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6 6 2.69 6 6-2.69 6-6 6zm0-10c-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4-1.79-4-4-4z"),
         viewport = 24f,
     )
-}
-
-/** 秒表格式：m:ss / h:mm:ss */
-internal fun clock(ms: Long): String {
-    val total = (ms / 1000).coerceAtLeast(0)
-    val h = total / 3600
-    val m = (total % 3600) / 60
-    val s = total % 60
-    // Locale.ROOT：数字格式不能跟随系统 locale（如阿拉伯语会把 0 显示成 ٠）
-    return if (h > 0) "%d:%02d:%02d".format(java.util.Locale.ROOT, h, m, s)
-    else "%d:%02d".format(java.util.Locale.ROOT, m, s)
 }

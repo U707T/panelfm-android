@@ -2,6 +2,7 @@ package com.u707t.panelfm.ui.preview
 
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.vfs.VfsUri
+import com.u707t.panelfm.core.vfs.VirtualFileSystem
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
@@ -11,13 +12,23 @@ import java.io.InputStream
  *
  *  - 本地文件直读 [FileInputStream]（少一层 VFS 适配）；
  *  - 其余（压缩包内 / 远程 / 会话已回收）走 [vfsInputStream] 的顺序读桥接。
+ *
+ * ⚠️ 会话一律用 [AppContainer.resolveSession] 解析，**不用 `locator.find`**：
+ * `mounted` 只是历史缓存，网络存储被空闲回收后 `find` 返回 null，页面就整屏报
+ * 「会话不可用」且没有重试入口；`resolveSession` 会自动重连一次。这与
+ * `MaterializedCache` / `PreviewWeb` / 编辑器同一口径。
+ *
+ * 因此本函数是 **suspend** 的（重连要走 IO）：调用方都在 IO 协程里
+ * （`decodeSampled` 的 `withContext(Dispatchers.IO)`、`decodeSvg` 的 `withContext(Dispatchers.IO)`），
+ * 主线程不会有任何阻塞操作。
  */
-internal fun openPreviewStream(container: AppContainer, uri: VfsUri): InputStream {
+internal suspend fun openPreviewStream(container: AppContainer, uri: VfsUri): InputStream {
     if (uri.scheme == "local") {
         val path = runCatching { container.localVfs.absolutePath(uri) }.getOrNull()
         if (path != null && File(path).exists()) return FileInputStream(path)
     }
-    return vfsInputStream(container, uri)
+    val vfs = container.resolveSession(uri) ?: throw IllegalStateException("会话不可用")
+    return vfsInputStream(vfs, uri)
 }
 
 /**
@@ -32,8 +43,7 @@ internal fun openPreviewStream(container: AppContainer, uri: VfsUri): InputStrea
  *  - `available()` 返回 `min(剩余, Int.MAX_VALUE)`：部分解码器会用它估算缓冲，
  *    恒返回 0 会让它们退化（虽然多数情况下仍能工作）。
  */
-private fun vfsInputStream(container: AppContainer, uri: VfsUri): InputStream {
-    val vfs = container.locator.find(uri) ?: throw IllegalStateException("会话不可用")
+private fun vfsInputStream(vfs: VirtualFileSystem, uri: VfsUri): InputStream {
     return object : InputStream() {
         private val reader = vfs.openRead(uri)
         private val total = reader.size

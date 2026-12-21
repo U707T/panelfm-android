@@ -78,6 +78,19 @@ class BrowserController(internal val container: AppContainer) {
         PaneSide.RIGHT to com.u707t.panelfm.core.common.ScrollMemory(),
     )
 
+    /**
+     * 已经自动弹过传输对话框的任务 id（原 `BrowserDialogsState.autoOpenedTaskIds`，审计 🔵7/🟡4）。
+     *
+     * 为什么放在控制器而不是屏幕局部状态：控制器是应用级单例，离开浏览页再回来时，
+     * 屏幕局部状态（`BrowserDialogsState`）会被重建、记账清零 —— 正在跑的任务于是又被当成
+     * 「新任务」，进度框在用户明明点过「后台运行」之后重新弹出来。记账跟着控制器活才稳。
+     *
+     * 只被自动弹出规则读写（不是渲染数据）：`@Volatile` 够用，不必做成可观察状态 ——
+     * 它的读者是 `ui.tasks` 每次快照重组时的那次求值。
+     */
+    @Volatile
+    internal var autoOpenedTaskIds = emptySet<String>()
+
     /** Null until the initial paths have actually been read and restoration has settled. */
     @Volatile
     private var startupFallbacks: Pair<String?, String?>? = null
@@ -351,9 +364,11 @@ class BrowserController(internal val container: AppContainer) {
             showStatus("当前目录没有可操作的项")
             return
         }
-        showStatus("${if (op == com.u707t.panelfm.core.model.TransferOp.COPY) "复制" else "移动"} ${selection.sources.size} 项 → ${selection.destDir.displayPath}")
-        enqueueChecked(transferRequest(selection.sources, selection.destDir, op))
-        clearSelection(selection.sourceSide)
+        // 同审计 🟡1：先入队、按结论提示与清选择（否则门禁拒绝时先说「复制 N 项」、选择集已丢）。
+        val opText = if (op == com.u707t.panelfm.core.model.TransferOp.COPY) "复制" else "移动"
+        enqueueChecked(transferRequest(selection.sources, selection.destDir, op), side = selection.sourceSide) { outcome ->
+            finishEnqueueUi(selection.sourceSide, outcome, opText, selection.sources.size, selection.destDir.displayPath)
+        }
     }
 
     /**

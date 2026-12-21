@@ -174,9 +174,20 @@ fun PaneView(
      */
     val currentKey by rememberUpdatedState(loadedKey)
 
+    /**
+     * 当前列表是否处于客户端过滤 / 目录内搜索状态（审计 🔵4）。
+     *
+     * 过滤期间 `items` 只是 `unfilteredItems` 的子集，LazyListState 的下标是**过滤后**的下标：
+     * 这时写回记忆等于把「目录里第 20 行」改成「过滤结果第 0 行」（裁短时几乎总是 0），
+     * 清掉过滤再回到这个目录就永远停在顶部。规则见 [shouldWriteScrollMemory]。
+     */
+    val filteringNow by rememberUpdatedState(pane.filtered)
+
     /** 立刻把当前位置写回记忆（离开组合 / 切换目录前调用，防止极端时序下丢位置） */
     fun saveScrollNow(key: String?) {
         if (key == null) return
+        // 过滤中不写：下标口径不对（见 [filteringNow]）
+        if (!shouldWriteScrollMemory(filteringNow)) return
         controller.rememberScroll(
             side,
             VfsUri.parse(key),
@@ -314,6 +325,8 @@ fun PaneView(
             .distinctUntilChanged()
             .collect { (index, offset) ->
                 // 复核：只有「我仍是当前目录」才写（防止被取消的旧观察者擦掉旧目录的记忆）
+                // 且不在过滤中写：过滤后下标与全量列表不对应（审计 🔵4）
+                if (!shouldWriteScrollMemory(filteringNow)) return@collect
                 if (currentKey == key) controller.rememberScroll(side, VfsUri.parse(key), index, offset)
             }
     }

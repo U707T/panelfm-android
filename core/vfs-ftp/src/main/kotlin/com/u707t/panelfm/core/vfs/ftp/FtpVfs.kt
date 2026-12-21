@@ -28,7 +28,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.apache.commons.net.ftp.FTP
@@ -89,6 +88,8 @@ class FtpVfs(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + env.dispatchers.vfs),
     private val clientFactory: (() -> FTPClient)? = null,
     private val systemTrustManagerProvider: (() -> javax.net.ssl.X509TrustManager)? = null,
+    /** 控制连接锁的等待上限（默认 [CONTROL_WAIT_MS]；测试可缩短以验证「忙」文案）。 */
+    private val controlWaitMs: Long = CONTROL_WAIT_MS,
 ) : VirtualFileSystem {
 
     override val id: String = "${if (cfg.tls) "ftps" else "ftp"}:${cfg.host}:${cfg.port}"
@@ -202,7 +203,10 @@ class FtpVfs(
     }
 
     override suspend fun connect() {
-        controlMutex.withLock {
+        // 与命令入口同一口径：上传 / 播放正在独占控制连接时，浏览器刷新不能无限转圈等人
+        // （旧实现用无上限的 `controlMutex.withLock`，锁一旦被长传输占住，「浏览」就一直挂着）。
+        acquireControlLock()
+        try {
             _state.value = VfsState.Connecting
             try {
                 ensureClientLocked()
@@ -215,6 +219,8 @@ class FtpVfs(
                 _state.value = VfsState.Error(e.message ?: "连接失败")
                 throw e
             }
+        } finally {
+            controlMutex.unlock()
         }
     }
 
@@ -223,7 +229,7 @@ class FtpVfs(
      * 锁的语义：整条 FTP 控制连接同一时刻只允许一个使用方（发命令 + 读回复）。
      */
     private suspend fun acquireControlLock() {
-        withTimeoutOrNull(CONTROL_WAIT_MS) { controlMutex.lock() }
+        withTimeoutOrNull(controlWaitMs) { controlMutex.lock() }
             ?: throw VfsException.ProtocolError("FTP 控制连接忙（可能正在传输或播放），请稍后重试")
     }
 

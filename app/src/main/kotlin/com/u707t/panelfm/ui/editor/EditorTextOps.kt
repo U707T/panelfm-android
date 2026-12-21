@@ -187,7 +187,7 @@ internal fun editorFailureExtra(op: String, chars: Int, inArchive: Boolean, file
 
 /** 整篇操作的后台阶段结果。 */
 internal sealed interface WholeTextOutcome {
-    /** 计算成功；文本已按原文档的换行符风格还原。 */
+    /** 计算成功；`keepEol` 通道下文本已按原文档的换行符风格还原（否则就是 `op` 的原始输出）。 */
     data class Computed(val text: String) : WholeTextOutcome
 
     /** 操作本身失败（格式化语法 / 预算、行操作无结果）：保持既有提示文案。 */
@@ -205,9 +205,16 @@ internal sealed interface WholeTextOutcome {
  * `OutOfMemoryError` 会直接穿出 `withContext(Dispatchers.Default)` → 协程未捕获 → 闪退。
  *
  * 取消照常透传（协程按取消结束）；其余 Throwable 一律收成结果，由调用方给可见提示。
+ *
+ * @param keepEol 计算前后是否按原文档的换行符风格（CRLF）归一 + 还原。默认 true = 行操作 / 格式化
+ *   的既有口径；**换行符转换必须传 false** —— 那两步恰好把转换结果改回原样，详见下面的 eol 段。
  */
-internal fun wholeTextOutcome(before: String, op: (String) -> String?): WholeTextOutcome = try {
-    val crlf = before.contains("\r\n")
+internal fun wholeTextOutcome(
+    before: String,
+    keepEol: Boolean = true,
+    op: (String) -> String?,
+): WholeTextOutcome = try {
+    val crlf = keepEol && before.contains("\r\n")
     val source = if (crlf) before.replace("\r\n", "\n") else before
     when (val result = op(source)) {
         null -> WholeTextOutcome.Failed()
@@ -219,6 +226,106 @@ internal fun wholeTextOutcome(before: String, op: (String) -> String?): WholeTex
     WholeTextOutcome.OutOfMemory(e)
 } catch (t: Throwable) {
     WholeTextOutcome.Failed(t)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 换行符转换（LF / CRLF）的换算口径
+// ---------------------------------------------------------------------------------------------
+
+/*
+ * 为什么换算要单独抽成纯函数（审计 🔴）：换行符转换以前也走 [wholeTextOutcome] 的通用通道 ——
+ * 那一步先把 CRLF 归一成 LF，算完再把 LF 还原成 CRLF。可转换本身就是在改换行符，于是：
+ *  - 纯 CRLF 文件选 LF：算完又被还原回 CRLF，结果与原文相同 → 状态栏谎报「换行符已经是 LF」；
+ *  - 混合 CRLF + LF 选 LF：同样被还原成 CRLF，用户以为转成了 LF，存下去的却仍是 CRLF；
+ *  - 含孤立 CR（`\r` 单独出现）：归一后残留的 `\r` 又跟着「`\n` → `\r\n`」被重写，
+ *    出现 `\r\r\n`，等于凭空多一次换行 / 吞掉一行，保存后文件就坏了。
+ *
+ * 所以：换算只在这里做一次（单遍重建，只分配一份结果），通用通道用 keepEol = false 让开；
+ * 「已经是目标换行符」也按**换算结果**判定，而不是按「有没有出现过 CRLF」猜。
+ *
+ * 纯函数（不依赖 Android / Compose），回归见 `EditorTextOpsTest`。
+ */
+
+/** 目标换行符的展示名（状态栏文案用）。 */
+internal fun eolLabel(crlf: Boolean): String = if (crlf) "CRLF" else "LF"
+
+/**
+ * 文本的换行符风格：[eolLabel] 的两档，加上老 Mac 的纯 `CR` 与两种以上混用的「混合」。
+ *
+ * 只扫换行符形态、不分配整篇副本；给「从 X → Y」的文案用（混合文件以前会被说成单纯的 CRLF）。
+ */
+internal fun eolStyleName(text: String): String {
+    var crlf = false
+    var bareLf = false
+    var bareCr = false
+    var i = 0
+    while (i < text.length) {
+        when (text[i]) {
+            '\r' -> {
+                if (i + 1 < text.length && text[i + 1] == '\n') {
+                    crlf = true
+                    i++
+                } else {
+                    bareCr = true
+                }
+            }
+            '\n' -> bareLf = true
+        }
+        i++
+    }
+    return when {
+        crlf && (bareLf || bareCr) -> "混合"
+        crlf -> "CRLF"
+        bareCr && !bareLf -> "CR"
+        else -> "LF"
+    }
+}
+
+/**
+ * 是否还需要转换到目标换行符（false = 已经是目标风格，可以直接报「已经是…」）。
+ *
+ * 判据就是「换算会不会改到东西」：目标 LF 时任何 `\r` 都要转换；目标 CRLF 时任何「前面不是
+ * `\r` 的 `\n`」或「后面不是 `\n` 的 `\r`」都要转换。O(n) 扫描、不分配整篇副本 ——
+ * 大文件上「先算一遍再决定」不能又变成一次整篇复制。
+ */
+internal fun eolNeedsConversion(text: String, crlf: Boolean): Boolean {
+    if (!crlf) return text.indexOf('\r') >= 0
+    for (i in text.indices) {
+        when (text[i]) {
+            '\r' -> if (i + 1 >= text.length || text[i + 1] != '\n') return true
+            '\n' -> if (i == 0 || text[i - 1] != '\r') return true
+        }
+    }
+    return false
+}
+
+/**
+ * 转换到目标换行符（纯函数）：CRLF 与孤立 CR 都算**一次**换行，按目标重建。
+ *
+ * 单遍重建而不是「先归一成 LF 再展开 CRLF」：后者在大文件上是两份整篇副本
+ * （整篇操作的体积口径见 [wholeTextOpRefusal]），中间态漏一步就是上文那种 `\r\r\n`。
+ */
+internal fun convertEol(text: String, crlf: Boolean): String {
+    val sb = StringBuilder(text.length + 16)
+    var i = 0
+    while (i < text.length) {
+        when (val c = text[i]) {
+            '\r' -> {
+                sb.append(if (crlf) "\r\n" else "\n")
+                // `\r\n` 是一次换行：紧跟的 `\n` 一起消费掉，不能算成两次
+                i += if (i + 1 < text.length && text[i + 1] == '\n') 2 else 1
+            }
+            '\n' -> {
+                sb.append(if (crlf) "\r\n" else "\n")
+                i++
+            }
+            else -> {
+                sb.append(c)
+                i++
+            }
+        }
+    }
+    return sb.toString()
 }
 
 /**

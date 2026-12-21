@@ -137,7 +137,8 @@ internal fun BrowserMoreMenu(
                 MtMenuRow(MtIcon.SEARCH, "搜索") { showMoreMenu = false; showSearch = true }
                 // F13：结果被用户收起后，从这里重新打开（不再被中间结果自动弹回来）
                 if (searchResultsDismissed && searchResults != null) {
-                    MtMenuRow(MtIcon.SEARCH, "搜索结果（${searchResults?.size ?: 0}）${if (searching) " · 搜索中" else ""}") {
+                    // 计数用**派生过滤后**的条数：与打开后对话框里显示的列表一致（审计 🟡2）
+                    MtMenuRow(MtIcon.SEARCH, "搜索结果（${refinedSearchResults(controller)?.size ?: 0}）${if (searching) " · 搜索中" else ""}") {
                         showMoreMenu = false
                         searchResultsOpen = true
                         searchResultsDismissed = false
@@ -286,7 +287,13 @@ internal fun BrowserActionSheets(
                     if (twoFiles) add(MtAction("diff", "文件对比", MtIcon.COMPARE))
                     add(MtAction("properties", "属性", MtIcon.INFO))
                     add(MtAction("share", "分享", MtIcon.SHARE, enabled = !anyDirectory))
-                    add(MtAction("open_with", "打开方式…", MtIcon.CHECK, enabled = !anyDirectory))
+                    // 多选时这条动作只处理第一项（下方 `picked.firstOrNull()`）：把限制写进文案，
+                    // 否则用户以为整批都会被问一次（审计 🔵3）。
+                    //
+                    // ⚠️ 这是**产品口径**，不是待修 bug：系统「打开方式」每次只能问一个文件，
+                    // 批量问一轮既打断用户也不符合 MT 的行为，因此保留 `firstOrNull()`，
+                    // 只把「仅第一项」写进文案。请勿再把它当缺陷改回批量 / 改成置灰。
+                    add(MtAction("open_with", openWithMenuLabel(picked.size), MtIcon.CHECK, enabled = !anyDirectory))
                     add(MtAction("clipboard", "复制到剪贴板", MtIcon.PASTE))
                     add(MtAction("bookmark", "添加书签", MtIcon.BOOKMARK))
     
@@ -345,6 +352,7 @@ internal fun BrowserActionSheets(
                         }
                         "properties" -> controller.showProperties(picked)
                         "share" -> shareItems(container, context, picked) { msg -> controller.showStatus(msg) }
+                        // 只打开第一项：与上方文案「打开方式（仅第一项）…」一致（产品口径，见上）。
                         "open_with" -> picked.firstOrNull()?.let { openWithFor = it }
                         "clipboard" -> controller.copySelectionToClipboard(focusSide, overrideSources = pickedUris)
     

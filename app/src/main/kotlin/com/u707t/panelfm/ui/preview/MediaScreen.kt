@@ -247,6 +247,14 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
     var switchJob by remember { mutableStateOf<Job?>(null) }
     var requestedUri by remember { mutableStateOf<VfsUri?>(null) }
     var loadedUri by remember { mutableStateOf<VfsUri?>(null) }
+    /**
+     * 装载代数：每次 `player.setMediaItem` 之后自增（见 [startPlayback]）。
+     *
+     * 看门狗用它判断「换了一首」，从而按曲目复位 `everAdvanced`（[MediaPlaybackPolicy.watchdogNeedsReset]）。
+     * 不用 `playWhenReady` 当信号：播放键、卡死恢复、退后台都会改它，
+     * 重启看门狗 effect 会连自救预算一起清零（v2.2.3 复盘结论）。
+     */
+    var loadGeneration by remember { mutableStateOf(0L) }
     /** 最近一次播放失败的曲目（错误区「重试 / 外部打开」作用对象，而不是打开页面时的入参） */
     var failedUri by remember { mutableStateOf<VfsUri?>(null) }
 
@@ -366,6 +374,7 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
     // 卡死看门狗（判据 / 自救动作见 MediaWatchdog.kt 与 MediaPlaybackPolicy.watchdogAction）
     MediaStallWatchdog(
         player = player,
+        loadGeneration = loadGeneration,
         onStalledChange = { stalled = it },
         onRetryCountChange = { stallRetryCount = it },
     )
@@ -542,6 +551,8 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
             runCatching {
                 player.setMediaItem(itemFor(vfsUri))
                 loadedUri = vfsUri
+                // 新装载开始 → 装载代数 +1（看门狗据此把这半秒的 frozenMs / retries 清掉）
+                loadGeneration++
                 player.prepare()
                 armPlayback()
             }.exceptionOrNull()?.let(::describePlaybackError)

@@ -161,10 +161,21 @@ private fun PreviewRequestContent(
     val context = LocalContext.current
     var meta by remember { mutableStateOf<FileMetadata?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    /**
+     * 首屏 stat 失败（可重试）。
+     *
+     * 与 [error] 分开：`error` 是菜单动作的即时提示（「文件不存在」「没有可用的应用」…），
+     * 那些重试没有意义。首屏失败恰恰相反 —— 多半是网络会话刚被空闲回收，
+     * 重来一次就能连上；旧实现只给一屏死文案，用户唯一出路是退出重进。
+     */
+    var loadError by remember { mutableStateOf<String?>(null) }
+    /** 点「重试」自增 → 重新跑一次首屏装载（stat） */
+    var retryToken by remember { mutableStateOf(0) }
     var effective by remember { mutableStateOf(request.mode) }
     var modeMenu by remember { mutableStateOf(false) }
 
-    LaunchedEffect(uri) {
+    LaunchedEffect(uri, retryToken) {
+        loadError = null
         try {
             // resolveSession：会话被回收 / URI 丢过连接号时自动重连，避免整页变成
             // 「会话不可用」而用户什么都没法做
@@ -177,7 +188,7 @@ private fun PreviewRequestContent(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            error = (e as? com.u707t.panelfm.core.vfs.VfsException)?.userMessage ?: (e.message ?: "读取失败")
+            loadError = (e as? com.u707t.panelfm.core.vfs.VfsException)?.userMessage ?: (e.message ?: "读取失败")
         }
     }
 
@@ -392,6 +403,12 @@ private fun PreviewRequestContent(
 
         when {
             error != null -> ErrorState(error!!)
+            // 首屏装载失败：给「重试」而不是一屏死文案（retryToken 触发上面的 LaunchedEffect）
+            loadError != null -> ErrorState(
+                loadError!!,
+                actionLabel = "重试",
+                onAction = { retryToken++ },
+            )
             item == null -> LoadingState()
             item.isDirectory -> Text("这是一个文件夹：${uri.displayPath}", Modifier.padding(16.dp))
             else -> when (resolved) {
@@ -405,8 +422,6 @@ private fun PreviewRequestContent(
         }
     }
 }
-
-private const val MAX_IMAGE_SIZE = 32L * 1024 * 1024
 
 /**
  * 图片预览（复刻 MT）：
@@ -642,9 +657,10 @@ private suspend fun decodeSampled(container: AppContainer, uri: VfsUri): android
     val ext = uri.name.substringAfterLast('.', "").lowercase()
     if (ext == "svg" || ext == "svgz") return decodeSvg(container, uri)
     return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val openStream: () -> java.io.InputStream = { openPreviewStream(container, uri) }
+        // openPreviewStream 是 suspend 的：先 resolveSession（会话被空闲回收 → 自动重连一次），
+        // 再开流。两遍解码都在这条 IO 协程里，主线程不会被网络重连或读盘挡住。
         // 第一遍：读边界（BufferedInputStream 提供 mark/reset，BitmapFactory 需要）
-        val (w, h) = openStream().use { s ->
+        val (w, h) = openPreviewStream(container, uri).use { s ->
             val b = java.io.BufferedInputStream(s, 64 * 1024)
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeStream(b, null, opts)
@@ -655,7 +671,7 @@ private suspend fun decodeSampled(container: AppContainer, uri: VfsUri): android
         }
         // 第二遍：按边界采样解码（流式读入，解码后位图最长边 ≤ 2048px）
         val sample = sampleToFit(w, h, TARGET_MAX_EDGE)
-        openStream().use { s ->
+        openPreviewStream(container, uri).use { s ->
             val b = java.io.BufferedInputStream(s, 64 * 1024)
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
             BitmapFactory.decodeStream(b, null, opts) ?: throw IllegalStateException("无法解码图片")

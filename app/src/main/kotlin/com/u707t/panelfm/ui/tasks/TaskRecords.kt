@@ -1,5 +1,6 @@
 package com.u707t.panelfm.ui.tasks
 
+import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.data.TaskRecord
 import com.u707t.panelfm.core.data.TaskRecordStatus
 import com.u707t.panelfm.core.model.TransferOp
@@ -74,3 +75,42 @@ internal fun failureReportText(title: String, failures: List<FailedItem>, failur
 /** 整个任务失败（`TaskState.Failed`）时的可复制全文。 */
 internal fun failureReportText(title: String, message: String): String =
     "任务：$title\n失败原因：$message"
+
+/**
+ * 历史行的副标题（纯函数，任务页与将来其它入口共用同一口径）。
+ *
+ * 放在这里而不是 `TasksScreen.kt`：它是纯字符串逻辑，必须能在隔离纯 JVM runner 里跑
+ * （本机没有 Android SDK，Compose 文件编译不了），而状态文案与
+ * [TaskRecordStatus] 的集合划分是同一件事 —— 2026-12-22 审计新增
+ * [TaskRecordStatus.INTERRUPTED] 时，正需要这个映射跟着一起变。
+ */
+internal fun historySubtitle(record: TaskRecord): String {
+    val status = when (record.status) {
+        TaskRecordStatus.DONE -> "已完成"
+        TaskRecordStatus.FAILED -> "失败"
+        TaskRecordStatus.CANCELLED -> "已取消"
+        TaskRecordStatus.RUNNING -> "上次中断（传输中）"
+        TaskRecordStatus.PAUSED -> "上次中断（已暂停）"
+        TaskRecordStatus.QUEUED -> "上次中断（排队中）"
+        TaskRecordStatus.WAITING -> "上次中断（等待冲突）"
+        // 冷启动收敛后的终态：进程被杀，不是用户取消 —— 文案必须与「已取消」区分开，
+        // 同时写清「断点还在」，否则用户会以为必须从头重传（可续传靠 .part + 断点记录，与状态无关）。
+        TaskRecordStatus.INTERRUPTED -> "上次中断（进程被结束后未跑完，断点已保留）"
+        else -> record.status
+    }
+    val result = buildList {
+        add(status)
+        if (record.okCount > 0) add("成功 ${record.okCount}")
+        if (record.failedCount > 0) add("失败 ${record.failedCount}")
+        if (record.skippedCount > 0) add("跳过 ${record.skippedCount}")
+        record.destDir?.let { add("→ ${it.displayPath}") }
+    }.joinToString(" · ")
+    val time = if (record.endedAt > 0) Fmt.fullTime(record.endedAt) else "开始于 ${Fmt.fullTime(record.startedAt)}"
+    return buildString {
+        append(result)
+        append("\n$time")
+        // A1：历史里同样回看「实际校验结果」，不是只显示配置档位。
+        append("\n校验：${record.verifyResultText()}")
+        record.error?.takeIf { it.isNotBlank() }?.let { append("\n上次失败：$it") }
+    }
+}

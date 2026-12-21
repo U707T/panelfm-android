@@ -107,4 +107,17 @@ object TextDiffEngine {
             truncated = leftTruncated || rightTruncated,
         )
     }
+
+    /**
+     * 「上一个 / 下一个差异」的下标推进（环形，[size] = 差异块数量）。
+     *
+     * [current] = -1 表示「还没跳过任何差异块」：`dir > 0` 落到首块，`dir < 0` 落到末块。
+     * 直接把 -1 丢进取模会算出 `size - 2`（跳过最后一块再往前一格），这是旧的 off-by-one。
+     * 返回 -1 表示没有差异块可跳。
+     */
+    fun hunkIndexAfter(current: Int, dir: Int, size: Int): Int {
+        if (size <= 0) return -1
+        if (current < 0) return if (dir > 0) 0 else size - 1
+        return ((current + dir) % size + size) % size
+    }
 }

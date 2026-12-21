@@ -7,6 +7,7 @@ import com.u707t.panelfm.core.vfs.VfsFileIdentityResolver
 import com.u707t.panelfm.core.vfs.sameFileIdentity
 import com.u707t.panelfm.core.vfs.VfsLocator
 import com.u707t.panelfm.core.vfs.VfsUri
+import com.u707t.panelfm.core.vfs.copyTo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -302,17 +303,19 @@ class ArchiveCompressor(private val locator: VfsLocator) {
         out.putArchiveEntry(entry)
         val reader = vfs.openRead(file)
         try {
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                val n = reader.read(buf, 0, buf.size)
-                if (n < 0) break
-                out.write(buf, 0, n)
-            }
+            // 7z 的写对象不是 OutputStream，包一层才能复用带 0 读保护的 [copyTo]：
+            // 远端偶发 0 读时手写循环会无限空转（条目永远写不完，整包卡在「压缩中」）。
+            reader.copyTo(SevenZSink(out), bufferSize = 64 * 1024)
         } finally {
             runCatching { reader.close() }
             out.closeArchiveEntry()
         }
+    }
+
+    /** [SevenZOutputFile] → [OutputStream] 的最小适配（[copyTo] 只按块写，不会逐字节调用）。 */
+    private class SevenZSink(private val out: SevenZOutputFile) : OutputStream() {
+        override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+        override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
     }
 
     private suspend fun addSevenZDirectory(
@@ -394,18 +397,27 @@ class ArchiveCompressor(private val locator: VfsLocator) {
         @Suppress("UNCHECKED_CAST")
         (zip as ArchiveOutputStream<ArchiveEntry>).putArchiveEntry(entry)
         val reader = vfs.openRead(file)
+        var copied = false
         try {
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                val n = reader.read(buffer, 0, buffer.size)
-                if (n < 0) break
-                zip.write(buffer, 0, n)
-                onChunk?.invoke(n.toLong())
+            // 收给 [copyTo]（第 7 批 🟡2）：0 字节读 ≠ EOF，远端偶发 0 读时手写循环会永远转圈；
+            // 取消（每块 ensureActive）与「连续 3 次无进展判失败」也都在那里。
+            var reported = 0L
+            reader.copyTo(zip, bufferSize = 64 * 1024) { total ->
+                onChunk?.invoke(total - reported)
+                reported = total
             }
+            copied = true
         } finally {
             runCatching { reader.close() }
-            zip.closeArchiveEntry()
+            if (copied) {
+                // 正常结束：收尾失败必须照样上抛 —— TAR 声明大小与实际字节不符是真问题
+                zip.closeArchiveEntry()
+            } else {
+                // 读取已失败（0 读 / 取消）：收尾异常只是**附带的**，不能顶掉真正原因。
+                // TAR 在这种情况下会抛 `closed at 0 before 1024 bytes specified`，
+                // 把「读取无进展」整个盖掉，用户只会看到一句莫名其妙的「closed at…」。
+                runCatching { zip.closeArchiveEntry() }
+            }
         }
     }
 

@@ -84,6 +84,9 @@ data class BundleApk(
  *                    直接取出来即可，签名还是官方的
  * @param standalones bundletool 给的 `standalones/standalone-*.apk`（按 ABI + 密度预先合并好、官方签名）——
  *                    也能直接取，但要挑一个跟本机匹配的
+ * @param unreadableSplits 清单读不出来、**因此无法判定是不是分包**的条目（结构异常 / 扫描超预算）。
+ *                    旧实现把它们直接丢掉：列表里凭空少几个分包，用户既不知道原因，也看不出转出来的包缺东西。
+ *                    这里如实收集，由 [ApkPlanner] 放进计划里（UI 文案另行决定，见 [ConvertPlan.unknownSplits]）。
  */
 data class ApkBundle(
     val file: File,
@@ -91,6 +94,7 @@ data class ApkBundle(
     val splits: List<BundleApk>,
     val universal: BundleApk?,
     val standalones: List<BundleApk>,
+    val unreadableSplits: List<BundleApk> = emptyList(),
 ) {
     /** 有没有现成的单 APK 可以直接取出（不用合并、不用重签） */
     val hasReadyMade: Boolean get() = universal != null || standalones.isNotEmpty()
@@ -142,7 +146,13 @@ object ApkBundleReader {
                     .filter { it.splitName != null }
                     .filter { apk -> seenSplits.add(apk.splitName ?: apk.path) }
             }
-            return ApkBundle(file, base, splits, universal, standalones)
+            // 清单读不出来的候选：分不出 ABI / 密度 / 语言，旧实现在这里静默丢弃
+            // （见 [ApkBundle.unreadableSplits] 的说明）。
+            // 注意判据只能是「清单读不出来」本身：分包的名字就是 `base-hdpi.apk` 这种，
+            // 拿名字前缀去排除会把真正坏掉的分包又藏回去（第一版实现踩过）。
+            // 代价是「清单同样读不出来的 base 副本」也会列进来 —— 那也是事实，宁可多说。
+            val unreadable = candidates.filter { it != base && it.manifest == null }
+            return ApkBundle(file, base, splits, universal, standalones, unreadable)
         }
     }
 
@@ -152,7 +162,14 @@ object ApkBundleReader {
         }
     }.getOrNull()
 
-    /** 每个非目标条目都主动限量消费，不能让 nextEntry 隐式解压绕过预算。 */
+    /**
+     * 每个非目标条目都主动限量消费，不能让 nextEntry 隐式解压绕过预算。
+     *
+     * ⚠️ 「单条目超预算就跳过它继续找清单」是**做不到**的：`ZipInputStream.nextEntry()` 会
+     * 把当前条目剩下的数据整条解压掉（正是 [NESTED_SCAN_BUDGET] 要挡的 zip 炸弹路径），
+     * 想跳过就必须先把超预算的数据读出来。所以这里保持「总量预算用尽即返回 null」，
+     * 改由调用方（[inspect] 的 `unreadableSplits`）把「清单读不出来」如实暴露，不再静默丢分包。
+     */
     internal fun readNestedManifestBytes(input: java.io.InputStream): ByteArray? {
         ZipInputStream(BufferedInputStream(input)).use { nested ->
             var budget = NESTED_SCAN_BUDGET

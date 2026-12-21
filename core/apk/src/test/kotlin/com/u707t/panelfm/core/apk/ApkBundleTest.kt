@@ -156,4 +156,64 @@ class ApkBundleTest {
         assertTrue(error?.message.orEmpty().contains("没有 APK"))
     }
 
+    /**
+     * 分包清单读不出来时**不能静默丢分包**（第 7 批 · 可选项）。
+     *
+     * 旧行为：清单扫不出来 → `manifest == null` → `splitName == null` → 被 `filter { it.splitName != null }`
+     * 直接丢掉，界面上凭空少一个分包、转换结果缺东西也没有任何痕迹。
+     * 新行为：照旧不参与合并（清单不可信，不能猜类型），但要在 [ApkBundle.unreadableSplits]
+     * 和 [ConvertPlan.unknownSplits] 里如实列出来，交给计划层提示。
+     */
+    @Test
+    fun `清单读不出来的分包不再静默丢弃`() {
+        val file = bundleOf(
+            File(tmp.root, "broken.apks"),
+            mapOf(
+                "splits/base-master.apk" to mapOf("AndroidManifest.xml" to Fixtures.baseManifest),
+                "splits/base-af.apk" to mapOf("AndroidManifest.xml" to Fixtures.densityManifest),
+                // 清单之前塞一条 9MB（超过 8MB 扫描预算）的未知大小条目 → 清单读不出来
+                "splits/base-hdpi.apk" to mapOf(
+                    "assets/padding.bin" to dummy(9 * 1024 * 1024),
+                    "AndroidManifest.xml" to Fixtures.densityManifest,
+                ),
+            ),
+        )
+        val bundle = ApkBundleReader.inspect(file)
+        // 能读的分包照常识别（基线没有被「读不出来」的事件带偏）
+        assertEquals(1, bundle.splits.size)
+        assertEquals("config.xxhdpi", bundle.splits.first().splitName)
+        // 读不出来的那个必须留痕，而不是消失
+        assertEquals(
+            listOf("splits/base-hdpi.apk"),
+            bundle.unreadableSplits.map { it.path },
+        )
+
+        val plan = ApkPlanner.plan(bundle, ConvertOptions())
+        assertEquals("splits/base-master.apk", plan.base?.path)
+        assertEquals(listOf("splits/base-hdpi.apk"), plan.unknownSplits.map { it.path })
+        // 它没有参与合并，也没有被算进任何 skipped* 桶（那会让「跳过 N 个」的数字说谎）
+        assertTrue(plan.merging.none { it.path == "splits/base-hdpi.apk" })
+        assertTrue(plan.skippedRes.none { it.path == "splits/base-hdpi.apk" })
+    }
+
+    /** 能正常读出清单的「base 副本」（没有 split 属性）不是分包，也不该进 unknown。 */
+    @Test
+    fun `base 变体副本不会误报成清单读不出来的分包`() {
+        val file = bundleOf(
+            File(tmp.root, "basecopies.apks"),
+            mapOf(
+                "splits/base-master.apk" to mapOf("AndroidManifest.xml" to Fixtures.baseManifest),
+                // 副本的清单是可读的（真 bundletool 产物就是这样）：没有 split 属性 → base 副本，不是分包
+                "splits/base-master_2.apk" to mapOf(
+                    "AndroidManifest.xml" to Fixtures.baseManifest,
+                    "assets/x.bin" to dummy(16),
+                ),
+            ),
+        )
+        val bundle = ApkBundleReader.inspect(file)
+        assertEquals("splits/base-master.apk", bundle.base?.path)
+        assertTrue("base 副本不是分包", bundle.splits.isEmpty())
+        assertTrue("清单可读的 base 副本不该算「清单读不出来已跳过」", bundle.unreadableSplits.isEmpty())
+    }
+
 }

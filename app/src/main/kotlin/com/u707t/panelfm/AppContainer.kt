@@ -176,14 +176,37 @@ class AppContainer(val app: Application) {
     }
 
     /**
-     * 冷启动时发现的「未完成任务」（v2.7.0）。
+     * 本次进程启动的时刻（毫秒）。
      *
-     * 进程被杀时还在跑的任务会停在 RUNNING/QUEUED 等非终态，冷启动读出来放在这里，
-     * 由任务页渲染一条**持久、可关闭**的横幅 —— 不能走 snackbar（会自动消失、会被挤掉），
-     * 这是用户唯一的现场线索。用户关掉横幅后清空。
+     * 任务记录收敛（[com.u707t.panelfm.core.data.TaskRecordDao.demoteUnfinishedAtStartup]）用它
+     * 区分「上次进程留下的行」与「本次刚入队的行」：只有 `started_at` 早于它的非终态行才会被降级。
+     * 少了这个下界，启动瞬间刚入队的任务就有被写成「已中断」的风险。
      */
-    @Volatile
-    var unfinishedTasksAtStartup: List<com.u707t.panelfm.core.data.TaskRecord> = emptyList()
+    private val processStartedAt = System.currentTimeMillis()
+
+    private val _unfinishedAtStartup =
+        MutableStateFlow<List<com.u707t.panelfm.core.data.TaskRecord>>(emptyList())
+
+    /**
+     * 冷启动时发现的「上次没跑完的任务」（v2.7.0；2026-12-22 审计改为一次性）。
+     *
+     * 数据来自 init 里的启动收敛：读到非终态行 → 把它们降级成
+     * [com.u707t.panelfm.core.data.TaskRecordStatus.INTERRUPTED] → 把**这一批**留在内存里，
+     * 由任务页渲染一条**持久、可关闭**的横幅（不能走 snackbar：会自动消失、会被同时刻的其它状态挤掉，
+     * 而这是进程被杀后用户唯一的现场线索）。
+     *
+     * 为什么是 StateFlow 而不是普通字段：init 里的读库在协程里跑，任务页可能先组合、后拿到数据；
+     * 普通字段在那个时序下横幅会**永远不出现**，而此刻这些行已经降级成终态、下一次启动也不会再提示。
+     *
+     * 用户关掉横幅后清空（[dismissUnfinishedAtStartup]），本次进程内不再出现；因为行已经落成终态，
+     * 下次冷启动 `unfinished()` 也读不到它们 —— 横幅不会被反复推送。
+     */
+    val unfinishedTasksAtStartup: StateFlow<List<com.u707t.panelfm.core.data.TaskRecord>> = _unfinishedAtStartup
+
+    /** 用户点「知道了」：只清本次进程内的横幅数据（不动数据库里的历史）。 */
+    fun dismissUnfinishedAtStartup() {
+        _unfinishedAtStartup.value = emptyList()
+    }
 
     private val _connections = MutableStateFlow<List<ConnectionConfig>>(emptyList())
     val connections: StateFlow<List<ConnectionConfig>> = _connections
@@ -272,6 +295,10 @@ class AppContainer(val app: Application) {
     /**
      * 在 [parent] 下取一个不冲突的子目录名（MT 行为：同名自动加 (1)(2)…）。
      * 用于「解压到单独的文件夹」，避免直接覆盖已有目录。
+     *
+     * 编号插在**扩展名之前**（[com.u707t.panelfm.core.data.numberedChildName]）：
+     * 旧实现 `"$baseName ($i)"` 会把 `app.apk` 变成 `app.apk (1)`，产物类型不再被识别
+     * （APK 安装器 / 预览 / 解压都按最后一个 `.` 之后判类型）。目录名没有扩展名，仍得到 `dir (1)`。
      */
     suspend fun uniqueChild(parent: com.u707t.panelfm.core.vfs.VfsUri, baseName: String): com.u707t.panelfm.core.vfs.VfsUri {
         val vfs = locator.find(parent) ?: return parent.child(baseName)
@@ -279,7 +306,7 @@ class AppContainer(val app: Application) {
         if (baseName !in existing) return parent.child(baseName)
         var i = 1
         while (true) {
-            val candidate = "$baseName ($i)"
+            val candidate = com.u707t.panelfm.core.data.numberedChildName(baseName, i)
             if (candidate !in existing) return parent.child(candidate)
             i++
         }
@@ -417,25 +444,39 @@ class AppContainer(val app: Application) {
         scope.launch {
             runCatching { resumeDao.purgeStale(System.currentTimeMillis() - 7L * 24 * 3600 * 1000) }
         }
-        // 任务历史清理（v2.7.0）：只清 30 天前的**终态**记录；非终态一律保留 ——
-        // 它们正是「冷启动提示可继续」的依据，按时间清掉等于把用户的现场扔了。
-        scope.launch {
-            runCatching {
-                taskRecordDao.purgeFinishedBefore(System.currentTimeMillis() - 30L * 24 * 3600 * 1000)
-            }
-        }
-        // 冷启动恢复提示：进程被杀时还在跑的任务（v2.7.0）。
+        // 任务记录收敛 + 历史清理（v2.7.0；2026-12-22 审计 audit-transfer#1 / audit-editor-data#2）。
         //
-        // ⚠️ 不用 browser.showStatus：那是 snackbar 队列（自动消失、上限 8 条），
+        // 修复的问题：进程被杀后行会停在 RUNNING/QUEUED/PAUSED/WAITING，于是
+        //  ① 「上次有 N 个任务没有跑完」横幅**每次冷启动都复现**（用户点掉也没用）；
+        //  ② 历史区**永久多一条**（30 天清理原来只清终态，非终态永远轮不到）。
+        //
+        // 顺序刻意是「先清理、后收敛」，两步写在同一个协程里（结果才可预期）：
+        //  1) 先按保留期清理（终态按 ended_at、遗留非终态按 started_at，见 purgeFinishedBefore）：
+        //     超过保留期的遗留行在这里就被删掉，**根本不会进横幅**（它们的断点记录也早在 7 天前
+        //     被 resumeDao 清掉了，再提示「断点已保留」是假话）；
+        //  2) 再把**保留期内、且早于本次进程启动**的非终态行降级成 INTERRUPTED，这一批留在内存里当横幅数据。
+        //     先清理再收敛的好处：横幅与历史区里出现的行一定还在库里（点开历史能看到），不会「提示了却查不到」。
+        //  3) 降级后的行是终态：下一次冷启动 unfinished() 读不到 → 横幅只提示一次；
+        //     它们要等到自己的 ended_at/started_at 也超过保留期才被清掉，所以「历史永久多一条」不再增加。
+        //
+        // 「会不会丢可续传」的答案是**不会**：续传靠目标目录里的 `.part` + ResumeStore 的断点记录
+        // （按 source→dest 匹配），与 task_record.status 无关（见 TaskRecordStatus.INTERRUPTED 的 KDoc）。
+        // 所以这里只换状态，绝不删行、更不碰断点记录。
+        //
+        // ⚠️ 提示本身不用 browser.showStatus：那是 snackbar 队列（自动消失、上限 8 条），
         // 这条提示在 init 的协程里发出，时机可能早于浏览器 UI 首次组合，
         // 也可能被同时刻的连接加载 / 路径恢复挤掉。而它是「进程被杀后用户唯一的现场线索」，
-        // 丢了等于这个功能没做。改为存进 [unfinishedTasksAtStartup]，由任务页渲染持久横幅。
+        // 丢了等于这个功能没做。改为存进 [unfinishedTasksAtStartup]（StateFlow），由任务页渲染持久横幅。
         scope.launch {
+            val retentionCutoff = System.currentTimeMillis() - 30L * 24 * 3600 * 1000
+            // 两段各自 runCatching：清理失败（磁盘满 / 库被锁）不能连坐收敛 ——
+            // 收敛才是「横幅不再复现」的关键，清理晚一次没有代价。
+            runCatching { taskRecordDao.purgeFinishedBefore(retentionCutoff) }
             runCatching {
-                val unfinished = taskRecordDao.unfinished()
-                unfinishedTasksAtStartup = unfinished
-                if (unfinished.isNotEmpty()) {
-                    Logx.i("TaskRecord", "unfinished tasks at startup: ${unfinished.size}")
+                val interrupted = taskRecordDao.demoteUnfinishedAtStartup(processStartedAt)
+                if (interrupted.isNotEmpty()) {
+                    _unfinishedAtStartup.value = interrupted
+                    Logx.i("TaskRecord", "unfinished tasks converged at startup: ${interrupted.size}")
                 }
             }
         }

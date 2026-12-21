@@ -97,9 +97,10 @@ internal fun PlayerSlider(
     modifier: Modifier = Modifier,
 ) {
     var widthPx by remember { mutableStateOf(0f) }
-    val total = durationMs.coerceAtLeast(1L)
-    val posF = (positionMs.toFloat() / total).coerceIn(0f, 1f)
-    val bufF = (bufferedMs.toFloat() / total).coerceIn(0f, 1f)
+    // 比例换算统一走 MediaTimeline（纯函数、有单测）：轨道 / 点按 / 拖动 / 横滑预览
+    // 用的是同一套 0..1 口径，手指位置与画面不会各算各的。
+    val posF = timelineFraction(positionMs, durationMs)
+    val bufF = timelineFraction(bufferedMs, durationMs)
     var dragFraction by remember { mutableStateOf<Float?>(null) }
 
     Box(
@@ -113,7 +114,7 @@ internal fun PlayerSlider(
                 detectTapGestures { offset ->
                     if (durationMs > 0 && widthPx > 0f) {
                         onSeekStart()
-                        onSeek(((offset.x / widthPx).coerceIn(0f, 1f) * durationMs).toLong())
+                        onSeek(timelineTarget(offset.x / widthPx, durationMs))
                         onSeekEnd()
                     }
                 }
@@ -147,7 +148,7 @@ internal fun PlayerSlider(
                             change.consume()
                             val next = (change.position.x / widthPx).coerceIn(0f, 1f)
                             dragFraction = next
-                            onSeek((next * durationMs).toLong())
+                            onSeek(timelineTarget(next, durationMs))
                         }
                         if (!change.pressed) {
                             if (started) {
@@ -255,7 +256,8 @@ internal fun MediaTopBar(
             ClaudeDropdownMenu(expanded = menuOpen, onDismissRequest = { onMenuOpenChange(false) }) {
                 listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
                     ClaudeMenuItem(
-                        label = "倍速 ${s}x",
+                        // speedLabel：与顶栏倍速、长按 2 倍速指示统一成「1×」写法（去掉多余的 .0）
+                        label = "倍速 ${speedLabel(s)}",
                         icon = MtIcon.BOLT,
                         checked = userSpeed == s,
                     ) { onSpeedChange(s); onMenuOpenChange(false) }
@@ -314,7 +316,15 @@ internal fun MediaBottomBar(
             .then(modifier),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(clock(seekPreview ?: positionMs), color = Color.White, style = MaterialTheme.typography.labelLarge)
+            // 时间列走 elapsedLabel：补零宽度只看总时长 → 播到 9:59 → 10:00 不会多出一位，
+            // 进度条两端不会被文字挤动（旧实现直接把 clock() 塞进 Text）。
+            val shownMs = seekPreview ?: positionMs
+            Text(
+                elapsedLabel(shownMs, durationMs),
+                color = Color.White,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+            )
             // 进度条照 IRIS：4dp 圆角轨道 + 三层（未播 / **已缓冲** / 已播）+ 6dp 圆拇指。
             // 拖动期间暂停播放（IRIS 同款做法），松手后按拖动前的播放状态决定是否续播。
             PlayerSlider(
@@ -329,7 +339,13 @@ internal fun MediaBottomBar(
                     .weight(1f)
                     .padding(horizontal = 10.dp),
             )
-            Text(clock(durationMs), color = Color.White, style = MaterialTheme.typography.labelLarge)
+            // 右侧总时长用同一函数（入参即总长）→ 两列始终等宽
+            Text(
+                elapsedLabel(durationMs, durationMs),
+                color = Color.White,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+            )
         }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val mainSize = minOf(54.dp, maxWidth / 5)
@@ -395,7 +411,7 @@ internal fun MediaSeekPreview(targetMs: Long, durationMs: Long, modifier: Modifi
             val start = Offset(0f, center.y)
             drawLine(Color.White.copy(alpha = 0.3f), start, end, size.height, StrokeCap.Round)
             if (target > 0) {
-                drawLine(accent, start, Offset(size.width * (target.toFloat() / durationMs), center.y),
+                drawLine(accent, start, Offset(size.width * timelineFraction(target, durationMs), center.y),
                     size.height, StrokeCap.Round)
             }
         }
@@ -437,7 +453,10 @@ internal fun SpeedBoostIndicator(
             SpeedChevrons()
             Spacer(Modifier.width(9.dp))
             Text(
-                "2.0X",
+                // 与顶栏倍速菜单同一写法（speedLabel）：长按倍速固定 2×（MediaScreen 的
+                // `if (ui.speedBoost) 2f else userSpeed`），旧实现这里硬编码 "2.0X"、菜单写 "2x"，
+                // 同一个倍速在界面上有三种写法。
+                speedLabel(2f),
                 color = Color.White,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,

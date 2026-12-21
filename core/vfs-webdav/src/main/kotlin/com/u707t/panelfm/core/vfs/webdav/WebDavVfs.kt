@@ -276,6 +276,11 @@ class WebDavVfs(
             when {
                 r.isSuccessful -> true
                 r.code == 412 -> throw VfsException.Conflict(to)
+                // 409 在这里**故意**保持「返回 false」而不是抛 Conflict：`rename` 的 false
+                // 是「本后端不能服务端改名」的信号，调用方（`writeFileAtomically` /
+                // 传输引擎）据此退回流式复制；改成异常会把「目标集合缺失」这类可恢复情况
+                // 直接升级成失败。落位段（`publishFailure`）的 409 才是协议错误 ——
+                // 那里临时件已经上传完，退回复制没有意义。
                 r.code == 409 -> false
                 else -> throw httpError(r, from)
             }
@@ -472,12 +477,14 @@ class WebDavVfs(
             http = http,
             partUrl = DavHttp.url(cfg, partPathOf(uri.path, mode)),
             finalUrl = DavHttp.url(cfg, uri.path),
+            targetPath = uri.path,
             mode = mode,
             scope = scope,
             dispatcher = env.dispatchers.vfs,
             expectedSize = size,
             // Direct 档新建文件：失败时删掉半成品（路径本来是空的，删了不会丢用户数据）
             cleanUpFinalOnFailure = mode == UploadMode.Direct && targetExists == false,
+            executeRequest = ::execute,
             // 真实上传被 HTTP 拒绝 → 清掉该目录的探测缓存，下次重新探测（v2.7.6，审计 🔵1）
             onUploadRejected = { uploadModes.remove(dirOfPath(uri.path)) },
             // 上传中途断网 → 会话状态置 Error；上传成功 → 恢复 Ready（与只读请求同一口径）
@@ -591,13 +598,19 @@ class WebDavVfs(
         }
     }
 
-    private fun httpError(r: Response, uri: VfsUri): VfsException = when (r.code) {
-        401, 403 -> VfsException.Auth("认证失败（${r.code}）", r.code)
-        404 -> VfsException.NotFound(uri)
-        409 -> VfsException.Conflict(uri)
-        423 -> VfsException.Permission("资源被锁定（423）")
-        507 -> VfsException.Quota("服务器空间不足（507）")
-        else -> VfsException.ProtocolError("HTTP ${r.code} ${r.message}")
+    /**
+     * 普通请求（PROPFIND / GET / DELETE / MOVE…）的 HTTP 状态 → 异常。
+     *
+     * 分类与上传落位段共用 [classifyDavStatus]（审计 R6）：状态码 → 异常**类型**只有一份定义，
+     * 这里只负责「读请求」的文案（落位段见 [publishFailure]），两边不会各自漂移。
+     */
+    private fun httpError(r: Response, uri: VfsUri): VfsException = when (classifyDavStatus(r.code)) {
+        DavStatusKind.Auth -> VfsException.Auth("认证失败（${r.code}）", r.code)
+        DavStatusKind.NotFound -> VfsException.NotFound(uri)
+        DavStatusKind.Conflict -> VfsException.Conflict(uri)
+        DavStatusKind.Locked -> VfsException.Permission("资源被锁定（423）")
+        DavStatusKind.Quota -> VfsException.Quota("服务器空间不足（507）")
+        DavStatusKind.Other -> VfsException.ProtocolError("HTTP ${r.code} ${r.message}")
     }
 
     private fun wrap(e: Exception): VfsException = when (e) {
@@ -623,6 +636,11 @@ class WebDavVfs(
      * [DavReconnect.maxReaderReconnects] 次「没有任何字节进展」的失败才上报
      * `VfsException.Network`（文案说明已重连几次、可重试）；只要读到过字节就重置连续失败
      * 计数；已解析的总大小（[size]）跨重连保留。
+     *
+     * **续读必须是同一个版本**（审计 🟡2）：首读时记住 ETag，续读带上 `If-Range`；
+     * 服务器若回 200（资源已变 / 不支持 Range）或 Content-Range 里的总大小与首读不同，
+     * 说明这份文件已经在服务器上被换掉了 —— 直接报「文件已在服务器上变化，请重新打开」，
+     * 绝不把「前半旧版 + 后半新版」拼成一个看起来正常的文件。
      *
      * 并发：`response` / `stream` 与 position 只在 IO dispatcher 上访问（沿用旧结构），
      * [seek] / [close] 只同步丢弃旧流，不引入新的共享状态。
@@ -652,6 +670,22 @@ class WebDavVfs(
 
         override var size: Long? = null
             private set
+
+        /**
+         * 首读时绑定的资源版本（ETag）；首读之后**不再更新** —— 更新了就看不出资源变过。
+         * 原样暴露给上层（可能是弱 validator，如 `W/"v1"`）。
+         */
+        override var etag: String? = null
+            private set
+
+        /**
+         * `If-Range` 专用 validator：只接受**强** ETag。
+         *
+         * RFC 7233 要求服务端忽略弱 validator 的 `If-Range` 并直接回 200 全量内容 ——
+         * 弱 ETag 的服务器（部分 WebDAV / 反向代理会发 `W/"…"`）会因此**每次**续读都
+         * 被判成「文件已变化」。这类服务器不发 If-Range，改由总大小校验兜底（见 [ensureStream]）。
+         */
+        private var ifRangeValidator: String? = null
 
         override val supportsSeek: Boolean get() = true
         override val position: Long get() = pos
@@ -810,8 +844,16 @@ class WebDavVfs(
         private suspend fun ensureStream() = withContext(env.dispatchers.vfs) {
             if (stream != null && streamPos == pos) return@withContext
             closeStream()
+            val resuming = pos > 0L
             val req = Request.Builder().url(url)
-                .apply { if (pos > 0) header("Range", "bytes=$pos-") }
+                .apply {
+                    if (resuming) {
+                        header("Range", "bytes=$pos-")
+                        // 让服务器替我们判「还是不是同一个版本」：ETag 不匹配时它回 200 全量内容，
+                        // 而不是拿 Range 从新文件的这个偏移接着读（那才是拼坏文件的路径）。
+                        ifRangeValidator?.let { header("If-Range", it) }
+                    }
+                }
                 .get()
                 .build()
             // IO 异常交给 read()：可重试的会从当前位置重连，不可重试的再包成 VfsException.Network。
@@ -824,22 +866,56 @@ class WebDavVfs(
                     else -> VfsException.ProtocolError("GET 失败：HTTP ${r.code}")
                 }
             }
-            // 请求了 Range 却拿到 200：流会从文件头开始，与 pos 定位不符——
-            // 照读会把错位数据交给上层（编辑器 / 播放器），宁可直接报错
-            if (r.code == 200 && pos > 0L) {
+            // 续读请求拿到 200：两种可能必须分开说，别把「服务器不支持 Range」说成「文件变了」。
+            //  - 已经发过 If-Range（强 ETag）仍回 200 → 条件未命中，资源确实变了；
+            //  - 从未绑定 validator（首读就带 Range 的续传 / seek 重开）→ 只是服务器没响应 Range。
+            // 两种都不能把全量内容当成「从 pos 开始」，更不能把从头的内容悄悄接在前半段后面。
+            if (r.code == 200 && resuming) {
                 r.close()
-                throw VfsException.ProtocolError("服务器未响应 Range 请求（HTTP 200），无法从偏移 $pos 读取")
+                throw if (ifRangeValidator != null) {
+                    changedOnServer("续读请求返回了完整内容（HTTP 200），If-Range 未命中")
+                } else {
+                    VfsException.ProtocolError("服务器未响应 Range 请求（HTTP 200），无法从偏移 $pos 读取")
+                }
             }
             if (r.code == 206) {
                 try { validateDavRangeResponse(r.code, r.header("Content-Range"), pos, Long.MAX_VALUE) }
                 catch (e: Exception) { r.close(); throw e }
             }
+            // 版本只在首读时绑定，重连不覆盖 —— 覆盖了就再也看不出资源变过。
+            if (etag == null) {
+                val validator = r.header("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+                if (validator != null) {
+                    etag = validator
+                    // 弱 validator 不能用于 If-Range（服务端会忽略条件并回 200，见 [ifRangeValidator]）
+                    if (!validator.startsWith("W/", ignoreCase = true)) ifRangeValidator = validator
+                }
+            }
             response = r
             stream = r.body.byteStream()
             streamPos = pos
-            // size 只在未知时解析：重连后的新响应不得覆盖已经解析出的总大小。
-            if (size == null) size = parseTotal(r, pos, null)
+            // 总大小是资源版本的一部分：首读解析出来后固定，重连发现变了说明读的已是另一个文件，
+            // 继续拼只会产出「旧版 + 新版」的损坏内容。
+            val total = parseTotal(r, pos, null)
+            val known = size
+            if (total != null) {
+                if (known != null && known != total) {
+                    closeStream()
+                    throw changedOnServer("文件大小已从 $known 变成 $total")
+                }
+                size = total
+            }
         }
+
+        /**
+         * 续读时发现「服务器上已经是另一个版本」。
+         *
+         * 刻意报 [VfsException.ProtocolError] 而不是 Network：**不可重试** ——
+         * 再重连多少次，旧偏移也不会重新和内容对上（[readSequential] 对非 IO 异常不重试）。
+         */
+        private fun changedOnServer(detail: String): VfsException = VfsException.ProtocolError(
+            "文件已在服务器上变化，请重新打开（${uri.displayPath}：$detail）",
+        )
 
         private fun parseTotal(r: Response, start: Long, read: Long?): Long? {
             val cr = r.header("Content-Range")           // bytes 0-1023/4096
@@ -873,6 +949,8 @@ class WebDavVfs(
         private val http: OkHttpClient,
         private val partUrl: HttpUrl,
         private val finalUrl: HttpUrl,
+        /** 目标路径（只用于落位失败的文案：用户要能看出是哪个文件没保存成功）。 */
+        private val targetPath: String,
         /** 临时名策略；Direct = 服务器不接受任何临时名，直接写正式名（无原子替换）。 */
         private val mode: UploadMode,
         scope: CoroutineScope,
@@ -880,6 +958,12 @@ class WebDavVfs(
         private val expectedSize: Long?,
         /** Direct 档新建文件时为 true：失败清理可以直接删正式名（本次新建，删了不丢用户数据）。 */
         private val cleanUpFinalOnFailure: Boolean,
+        /**
+         * 统一请求入口（`WebDavVfs.execute`）：可取消，且把 IOException 归一成
+         * [VfsException.Network] 并同步会话状态。落位用的 MOVE / COPY 必须走它 ——
+         * 旧实现直接 `newCall(...).execute()`，既不可取消，也把「网络断了」说成「不支持 MOVE」。
+         */
+        private val executeRequest: suspend (Request) -> Response,
         /** HTTP 拒绝上传时回调（清探测缓存，让下次重探）。
          *  取消 / 用户 abort 不回调 —— 那不是「服务器行为变了」。 */
         private val onUploadRejected: () -> Unit,
@@ -1014,14 +1098,33 @@ class WebDavVfs(
                 Logx.d("WebDavVfs", "uploaded ${finalUrl.encodedPath} ($written bytes, direct)")
                 return
             }
-            // 原子落位：MOVE part → 目标；个别服务器不支持 MOVE 时退化为 COPY + DELETE
-            val moved = movePart(overwrite = true)
-            if (!moved) {
-                val copied = copyPart(overwrite = true)
-                if (!copied) {
+            // 原子落位：MOVE part → 目标；**只有方法级不支持（405/501）**才退化为 COPY + DELETE。
+            // 其余失败按真实状态上报（认证 / 锁定 / 配额 / 网关 5xx）：旧实现一律说
+            // 「服务器不支持 MOVE/COPY」，把「没权限」「空间满了」全糊成同一句话。
+            val move = try {
+                publishPart("MOVE")
+            } catch (e: Throwable) {
+                // 落位失败（含取消）：临时件已无价值，清掉别在服务器上留垃圾；
+                // 清理请求本身吞掉异常，绝不能盖住真正原因。
+                runCatching { cleanupAfterFailure() }
+                throw e
+            }
+            if (move.outcome == DavPublishOutcome.MethodUnsupported) {
+                val copy = try {
+                    publishPart("COPY")
+                } catch (e: Throwable) {
+                    // COPY 的真实原因必须带出来（认证 / 锁定 / 配额 / 网络），别再说「不支持」。
                     runCatching { cleanupAfterFailure() }
-                    throw VfsException.ProtocolError("保存失败：服务器不支持 MOVE/COPY")
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    throw VfsException.ProtocolError(copyFallbackFailure(move.code, e), e)
                 }
+                if (copy.outcome == DavPublishOutcome.MethodUnsupported) {
+                    runCatching { cleanupAfterFailure() }
+                    throw VfsException.ProtocolError(
+                        copyFallbackFailure(move.code, publishFailure("COPY", copy.code, targetPath)),
+                    )
+                }
+                // COPY 成功：源临时件不会被带走（那是 MOVE 的语义），显式删掉
                 runCatching { cleanupAfterFailure() }
             }
             onNetworkSuccess()
@@ -1044,26 +1147,31 @@ class WebDavVfs(
             )
         }
 
-        private fun movePart(overwrite: Boolean): Boolean = try {
-            http.newCall(
-                Request.Builder().url(partUrl).method("MOVE", null)
-                    .header("Destination", finalUrl.toString())
-                    .header("Overwrite", if (overwrite) "T" else "F")
-                    .build()
-            ).execute().use { it.isSuccessful }
-        } catch (e: Exception) {
-            false
-        }
+        /** 落位结果：[DavPublishOutcome.Ok] 或 [DavPublishOutcome.MethodUnsupported]（附带状态码）。 */
+        private data class PublishStep(val outcome: DavPublishOutcome, val code: Int)
 
-        private fun copyPart(overwrite: Boolean): Boolean = try {
-            http.newCall(
-                Request.Builder().url(partUrl).method("COPY", null)
-                    .header("Destination", finalUrl.toString())
-                    .header("Overwrite", if (overwrite) "T" else "F")
-                    .build()
-            ).execute().use { it.isSuccessful }
-        } catch (e: Exception) {
-            false
+        /**
+         * 把临时件发布成正式名（MOVE / COPY）。
+         *
+         * 走 [executeRequest]：可取消（用户 abort 立刻中断），IOException 归一成
+         * [VfsException.Network] 并同步会话状态。旧实现用同步 `newCall(...).execute()`
+         * 外加 `catch (e) { false }`，把网络失败 / 401 / 423 / 507 全部降级成
+         * 「服务器不支持 MOVE/COPY」—— 用户据此去改服务器，方向全错。
+         *
+         * @return 2xx → [DavPublishOutcome.Ok]；405/501 → [DavPublishOutcome.MethodUnsupported]
+         * @throws VfsException 其余状态按 [publishFailure] 归一后抛出（不再吞掉）
+         */
+        private suspend fun publishPart(method: String): PublishStep {
+            val request = Request.Builder().url(partUrl).method(method, null)
+                // 覆盖语义与上传意图一致（用户就是要保存到这个路径）
+                .header("Destination", finalUrl.toString())
+                .header("Overwrite", "T")
+                .build()
+            executeRequest(request).use { r ->
+                val outcome = classifyPublishResponse(r.code)
+                if (outcome == DavPublishOutcome.Failed) throw publishFailure(method, r.code, targetPath)
+                return PublishStep(outcome, r.code)
+            }
         }
 
         /** 探测缓存失效回调只触发一次（commit 的失败路径不会重复通知）。 */

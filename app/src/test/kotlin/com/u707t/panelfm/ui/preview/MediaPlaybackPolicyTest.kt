@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -362,6 +363,189 @@ class MediaPlaybackPolicyTest {
         )
         assertTrue(action.giveUp)
         assertFalse("BUFFERING 下 seek 只会重排队，不救", action.recoverInPlace)
+    }
+
+    // ------------------------------------------------------------------ 看门狗：跨曲目复位
+
+    /**
+     * 复位的唯一信号是**装载代数**（页面每次 `player.setMediaItem` 之后 +1）。
+     *
+     * 位置变化什么都不说明：自动续播、原地恢复（`seekTo(当前位置)`）、用户拖进度条都会改它；
+     * `playWhenReady` 更不能当信号 —— 那是 v2.2.3 的写法，自救动作一改它 effect 就重启，
+     * `retries` 跟着清零，「最多两次」形同虚设。
+     */
+    @Test
+    fun `同一次装载内代数不变 → 不复位`() {
+        assertFalse(
+            "播放意图 / 位置变化都不能被当成换曲",
+            MediaPlaybackPolicy.watchdogNeedsReset(seenGeneration = 3, loadGeneration = 3),
+        )
+    }
+
+    @Test
+    fun `装载代数变化 → 复位（换曲、上一项、播放列表点选）`() {
+        assertTrue(MediaPlaybackPolicy.watchdogNeedsReset(seenGeneration = 0, loadGeneration = 1))
+        assertTrue(MediaPlaybackPolicy.watchdogNeedsReset(seenGeneration = 7, loadGeneration = 8))
+        // 只做「不相等」判定：代数只增不减，逆向差异不该发生，一旦发生也必须复位而不是沿用旧账
+        assertTrue(MediaPlaybackPolicy.watchdogNeedsReset(seenGeneration = 8, loadGeneration = 7))
+    }
+
+    /**
+     * 本条是整个 bug 的现场：第一首出过帧（`everAdvanced = true`），用户点「下一项」。
+     *
+     * 不复位 → 新曲目仍在解首帧时，1.2 秒的「已出帧」窗口就到了 → `seekTo` 打断首帧，
+     * 再过 1.2 秒又一刀（自救上限两次），用户观感就是「切到第二首就卡住」。
+     */
+    @Test
+    fun `切到第二首后首帧窗口必须回到 8 秒（不能被 1_2 秒窗口误杀）`() {
+        var seenGeneration = 1L
+        var everAdvanced = true              // 第一首已经出过帧
+        val loadGeneration = 2L              // 点「下一项」→ setMediaItem → 代数 2
+        val frozenMs = MediaPlaybackPolicy.AutoRecoverDelayMs * 2
+
+        assertTrue("换曲必须复位", MediaPlaybackPolicy.watchdogNeedsReset(seenGeneration, loadGeneration))
+        seenGeneration = loadGeneration
+        everAdvanced = false                 // 复位后的状态（MediaStallWatchdog 同款清零）
+
+        val afterReset = MediaPlaybackPolicy.watchdogAction(
+            playWhenReady = true,
+            playbackState = Player.STATE_READY,
+            frozenMs = frozenMs,
+            retries = 0,
+            everAdvanced = everAdvanced,
+        )
+        assertFalse("新曲目首帧还在解码，此时 seek 只会把首帧丢掉", afterReset.recoverInPlace)
+        assertFalse(afterReset.giveUp)
+
+        // 反向确认（旧行为）：不复位就用 1.2 秒窗口判「已出帧冻住」，同一时刻已经开救
+        val notReset = MediaPlaybackPolicy.watchdogAction(
+            playWhenReady = true,
+            playbackState = Player.STATE_READY,
+            frozenMs = frozenMs,
+            retries = 0,
+            everAdvanced = true,
+        )
+        assertTrue("旧行为：跨曲目沿用 1.2 秒窗口 → 立刻 seek，打断首帧", notReset.recoverInPlace)
+    }
+
+    // ------------------------------------------------------------------ 看门狗：状态推进（复位本体）
+
+    /**
+     * 复位**本体**（`resetOnNewLoad` 返回的状态）必须逐个字段对上，而不只是「判据说要复位」。
+     *
+     * 这条补的是之前的洞：复位语句原先写在 `MediaWatchdog` 的 effect 里，
+     * 删掉它、或删掉页面的 `loadGeneration++`，纯 JVM 测试都还是全绿。
+     */
+    @Test
+    fun `换曲复位清掉上一首的全部判据`() {
+        val before = MediaPlaybackPolicy.WatchdogState(
+            generation = 1,
+            lastPosition = 100_000,
+            everAdvanced = true,
+            frozenMs = 2_400,
+            retries = 2,
+            stalled = true,
+        )
+        val after = MediaPlaybackPolicy.resetOnNewLoad(before, loadGeneration = 2, positionMs = 0)
+
+        assertEquals(2L, after.generation)
+        assertFalse("新曲目还没出帧 → 首帧窗口必须回到 8 秒", after.everAdvanced)
+        assertEquals("冻结计时不能带过来", 0L, after.frozenMs)
+        assertEquals("上一首用掉的自救次数不能带过来", 0, after.retries)
+        assertFalse("卡死提示不该跟到下一首", after.stalled)
+        assertEquals("lastPosition 必须对齐新曲目起点（否则位置跳变会被当成前进）", 0L, after.lastPosition)
+    }
+
+    /** 代数没变 → **原样返回同一个对象**：一个字段都不许动。 */
+    @Test
+    fun `代数不变时原样返回同一个状态`() {
+        val state = MediaPlaybackPolicy.WatchdogState(
+            generation = 3,
+            lastPosition = 5_000,
+            everAdvanced = true,
+            frozenMs = 1_000,
+            retries = 1,
+            stalled = false,
+        )
+        assertSame(
+            "代数没变就不能顺手清掉这一首的出帧记录",
+            state,
+            MediaPlaybackPolicy.resetOnNewLoad(state, loadGeneration = 3, positionMs = 9_999),
+        )
+    }
+
+    /** 复位后的第二首必须重新攒满 8 秒首帧窗口（复位 + 冻结累加 + 判定串起来看）。 */
+    @Test
+    fun `复位后的第二首重新攒满 8 秒首帧窗口`() {
+        var state = MediaPlaybackPolicy.WatchdogState(
+            generation = 1,
+            lastPosition = 100_000,
+            everAdvanced = true, // 第一首出过帧
+            frozenMs = MediaPlaybackPolicy.AutoRecoverDelayMs,
+        )
+        state = MediaPlaybackPolicy.resetOnNewLoad(state, loadGeneration = 2, positionMs = 0)
+        // 新曲目起播后 2 秒还没出帧（4 拍 × 500ms）
+        repeat(4) { state = MediaPlaybackPolicy.frozenTick(state, 0) }
+
+        assertEquals(2_000L, state.frozenMs)
+        assertFalse(
+            "2 秒还在首帧窗口内（8 秒），此时 seek 会打断首帧",
+            MediaPlaybackPolicy.watchdogAction(
+                playWhenReady = true,
+                playbackState = Player.STATE_READY,
+                frozenMs = state.frozenMs,
+                retries = state.retries,
+                everAdvanced = state.everAdvanced,
+            ).recoverInPlace,
+        )
+
+        // 补到 8 秒才允许自救
+        repeat(12) { state = MediaPlaybackPolicy.frozenTick(state, 0) }
+        val late = MediaPlaybackPolicy.watchdogAction(
+            playWhenReady = true,
+            playbackState = Player.STATE_READY,
+            frozenMs = state.frozenMs,
+            retries = state.retries,
+            everAdvanced = state.everAdvanced,
+        )
+        assertTrue("8 秒仍不出帧才自救", late.recoverInPlace)
+
+        state = MediaPlaybackPolicy.recoverTick(state)
+        assertEquals(1, state.retries)
+        assertEquals("自救后冻结计时归零，窗口重新攒", 0L, state.frozenMs)
+    }
+
+    /** 前进 / 暂停各自保留该保留的字段：暂停不算新装载，出帧记录必须留着。 */
+    @Test
+    fun `前进与暂停各自保留该保留的字段`() {
+        var state = MediaPlaybackPolicy.WatchdogState(generation = 1, lastPosition = 1_000)
+
+        state = MediaPlaybackPolicy.advancedTick(state, 1_500)
+        assertTrue("出过帧", state.everAdvanced)
+        assertEquals(0L, state.frozenMs)
+        assertEquals(1_500L, state.lastPosition)
+
+        state = MediaPlaybackPolicy.idleTick(state, 2_000)
+        assertTrue("用户暂停不算新装载，出帧记录必须保留", state.everAdvanced)
+        assertEquals(0L, state.frozenMs)
+        assertEquals(0, state.retries)
+        assertEquals(1L, state.generation)
+        assertEquals(2_000L, state.lastPosition)
+    }
+
+    /** 冻结时长按轮询间隔累加；卡死提示只由判定（giveUp）驱动，不顺手改判据。 */
+    @Test
+    fun `冻结一拍累加轮询间隔且卡死提示只由判定驱动`() {
+        var state = MediaPlaybackPolicy.WatchdogState(generation = 1, lastPosition = 0)
+        state = MediaPlaybackPolicy.frozenTick(state, 0)
+        assertEquals(MediaPlaybackPolicy.WatchdogTickMs, state.frozenMs)
+        state = MediaPlaybackPolicy.frozenTick(state, 0)
+        assertEquals(MediaPlaybackPolicy.WatchdogTickMs * 2, state.frozenMs)
+        assertFalse("判定没给 giveUp 就不许亮提示", state.stalled)
+
+        state = MediaPlaybackPolicy.stallTick(state, true)
+        assertTrue(state.stalled)
+        assertEquals("亮提示不该改判据", MediaPlaybackPolicy.WatchdogTickMs * 2, state.frozenMs)
     }
 
     // ------------------------------------------------------------------ describeStall

@@ -56,29 +56,64 @@ import java.util.concurrent.atomic.AtomicLong
  * - 空间足够 → 直接入队；不够 → 进「待确认」队列（[SpaceWarning]），由 UI 二选一。
  *
  * 整段串行在一个 Mutex 里：空间检查是异步的，不串行化会让连续两次操作倒序入队。
+ *
+ * 🔵1（审计 🟡1）：**结论要回传给调用方**。旧签名是 fire-and-forget，调用方只能「先提示、
+ * 后入队」，被拒绝时就成了「先说复制 N 项、再说仅 Wi-Fi 拒绝」。现在通过 [onOutcome]
+ * 把 [EnqueueUiOutcome] 交回去，由调用方决定提示文案与是否清空选择集。
  */
-internal fun BrowserController.enqueueChecked(request: TransferRequest, clipboardRevision: Long? = null) {
+internal fun BrowserController.enqueueChecked(
+    request: TransferRequest,
+    clipboardRevision: Long? = null,
+    /** 发起侧窗格：只用于「空间不足确认」通过后清掉那一侧的选择集（可空 = 不处理选择集） */
+    side: PaneSide? = null,
+    onOutcome: ((EnqueueUiOutcome) -> Unit)? = null,
+) {
     container.scope.launch {
-        var accepted = false
-        try {
-            spaceGate.withLock {
-                val destVfs = container.locator.find(request.destDir)
-                val sameVfsMove = request.op == TransferOp.MOVE && destVfs != null &&
-                    request.sources.isNotEmpty() && request.sources.all { container.locator.find(it) === destVfs }
-                val free = if (skipsSpacePrecheck(request.op, sameVfsMove)) -1L else withContext(container.dispatchers.vfs) {
-                    runCatching { destVfs?.space(request.destDir) }.getOrNull()?.free ?: -1L
-                }
-                val need = if (free > 0L) knownFileBytes(request.sources) else -1L
-                currentCoroutineContext().ensureActive()
-                when (spaceCheckOutcome(request.op, sameVfsMove, need, free)) {
-                    SpaceCheck.Enqueue -> enqueueConfirmedTransfer(request, clipboardRevision)
-                    SpaceCheck.Warn -> pushSpaceWarning(SpaceWarning(request, need, free, clipboardRevision))
-                }
-                accepted = true
+        val outcome = enqueueCheckedOutcome(request, clipboardRevision, side)
+        onOutcome?.invoke(outcome)
+    }
+}
+
+/**
+ * [enqueueChecked] 的同步内核：跑完空间预检 + 入队，返回结论（供调用方决定提示与选择集）。
+ *
+ * 「先提示、后入队」的根因就在这里：以前这段是孤立的 `launch { }`，调用方拿不到任何结果。
+ */
+private suspend fun BrowserController.enqueueCheckedOutcome(
+    request: TransferRequest,
+    clipboardRevision: Long?,
+    side: PaneSide? = null,
+): EnqueueUiOutcome {
+    var accepted = false
+    try {
+        return spaceGate.withLock {
+            val destVfs = container.locator.find(request.destDir)
+            val sameVfsMove = request.op == TransferOp.MOVE && destVfs != null &&
+                request.sources.isNotEmpty() && request.sources.all { container.locator.find(it) === destVfs }
+            val free = if (skipsSpacePrecheck(request.op, sameVfsMove)) -1L else withContext(container.dispatchers.vfs) {
+                runCatching { destVfs?.space(request.destDir) }.getOrNull()?.free ?: -1L
             }
-        } finally {
-            if (!accepted && clipboardRevision != null) fileClipboard.releaseMove(clipboardRevision)
+            val need = if (free > 0L) knownFileBytes(request.sources) else -1L
+            currentCoroutineContext().ensureActive()
+            val outcome = when (spaceCheckOutcome(request.op, sameVfsMove, need, free)) {
+                SpaceCheck.Enqueue -> {
+                    // 引擎门禁的拒绝由 enqueueDetailed 自己提示（并已 releaseMove）：
+                    // 调用方只拿结论，不再补「已开始」。
+                    val enqueued = enqueueConfirmedTransfer(request, clipboardRevision)
+                    accepted = true
+                    enqueueUiOutcome(accepted = enqueued != null, merged = enqueued?.merged == true)
+                }
+                SpaceCheck.Warn -> {
+                    // 进「待确认」队列：任务还没建，剪贴板移动语义继续由确认 / 取消两条路负责释放。
+                    pushSpaceWarning(SpaceWarning(request, need, free, clipboardRevision, side))
+                    accepted = true
+                    EnqueueUiOutcome.SpaceWarn
+                }
+            }
+            outcome
         }
+    } finally {
+        if (!accepted && clipboardRevision != null) fileClipboard.releaseMove(clipboardRevision)
     }
 }
 
@@ -120,7 +155,21 @@ private suspend fun BrowserController.knownFileBytes(sources: List<VfsUri>): Lon
 fun BrowserController.confirmSpaceWarning() {
     val warn = popSpaceWarning() ?: return
     try {
-        enqueueConfirmedTransfer(warn.request, warn.clipboardRevision)
+        // 确认之后任务才真正建立：这里补一条与普通入队路径**同信息量**的提示
+        // （旧实现是在请求那一刻就提示 + 清选择，而那时确认框还没弹出来 —— 提示早于事实）。
+        val enqueued = enqueueConfirmedTransfer(warn.request, warn.clipboardRevision)
+        if (enqueued != null) {
+            if (!enqueued.merged) {
+                val opText = if (warn.request.op == TransferOp.MOVE) "移动" else "复制"
+                enqueueStartedMessage(
+                    EnqueueUiOutcome.Queued,
+                    opText,
+                    warn.request.sources.size,
+                    warn.request.destDir.displayPath,
+                )?.let { message -> showStatus(message) }
+            }
+            warn.side?.let { startSide -> clearSelection(startSide) }
+        }
     } catch (e: Exception) {
         warn.clipboardRevision?.let(fileClipboard::releaseMove)
         showStatus("传输未入队：${e.message ?: "未知错误"}")
@@ -164,13 +213,21 @@ internal fun BrowserController.enqueueDetailed(request: TransferRequest): Enqueu
 internal fun BrowserController.enqueueGuarded(request: TransferRequest): TransferTask? =
     enqueueDetailed(request)?.task
 
-private fun BrowserController.enqueueConfirmedTransfer(request: TransferRequest, clipboardRevision: Long?) {
+/**
+ * 真正入队并把「移动语义」挂到任务终态上；返回入队结论，null = 被引擎门禁拒绝（已提示、
+ * 已释放移动占位）。
+ */
+private fun BrowserController.enqueueConfirmedTransfer(
+    request: TransferRequest,
+    clipboardRevision: Long?,
+): EnqueueResult? {
     // 引擎门禁可能拒绝（「仅 Wi-Fi」）：被拒时不入队、不占用剪贴板移动语义。
-    val task = enqueueDetailed(request)?.task ?: run {
+    val enqueued = enqueueDetailed(request) ?: run {
         clipboardRevision?.let(fileClipboard::releaseMove)
-        return
+        return null
     }
-    if (clipboardRevision == null) return
+    if (clipboardRevision == null) return enqueued
+    val task = enqueued.task
     container.scope.launch {
         try {
             // Direct subscription also handles a task finishing before the observer starts.
@@ -187,6 +244,7 @@ private fun BrowserController.enqueueConfirmedTransfer(request: TransferRequest,
             fileClipboard.releaseMove(clipboardRevision)
         }
     }
+    return enqueued
 }
 
 /** 用户选「取消」：丢弃请求（源文件与目标都不动）。 */
@@ -378,14 +436,15 @@ fun BrowserController.pasteFromClipboard(side: PaneSide, move: Boolean = false) 
     }
     val op = if (move) TransferOp.MOVE else TransferOp.COPY
     val opText = if (move) "移动" else "复制"
-    showStatus("$opText ${reachable.size} 项 → ${dest.displayPath}")
-    update { it.copy(highlight = true) }
-    container.scope.launch {
-        kotlinx.coroutines.delay(1600)
-        update { it.copy(highlight = false) }
+    // 先入队 → 再提示 → 再清选择（审计 🟡1）：被拒绝时 enqueueDetailed 已给出原因，
+    // 空间不足时确认框本身就是提示 —— 两种情况下都不该先说「复制 N 项」、也不该清掉选择集。
+    enqueueChecked(
+        transferRequest(reachable, dest, op),
+        clipboardRevision = snapshot.revision.takeIf { move },
+        side = side,
+    ) { outcome ->
+        finishEnqueueUi(side, outcome, opText, reachable.size, dest.displayPath, highlight = true)
     }
-    enqueueChecked(transferRequest(reachable, dest, op), clipboardRevision = snapshot.revision.takeIf { move })
-    clearSelection(side)
 }
 
 fun BrowserController.copyWithinPane(side: PaneSide, destDir: VfsUri, overrideSources: List<VfsUri>? = null) =
@@ -407,9 +466,9 @@ private fun BrowserController.enqueueWithinPane(side: PaneSide, op: TransferOp, 
         return
     }
     val opText = if (op == TransferOp.COPY) "复制" else "移动"
-    showStatus("$opText ${sources.size} 项 → ${destDir.displayPath}")
-    enqueueChecked(transferRequest(sources, destDir, op))
-    clearSelection(side)
+    enqueueChecked(transferRequest(sources, destDir, op), side = side) { outcome ->
+        finishEnqueueUi(side, outcome, opText, sources.size, destDir.displayPath, highlight = false)
+    }
 }
 
 private fun BrowserController.startCrossPane(
@@ -436,16 +495,40 @@ private fun BrowserController.startCrossPane(
         return
     }
 
-    // ① 两侧路径高亮 + 中央文案（操作前可见性）
-    showStatus("$opText ${sources.size} 项 → ${destDir.displayPath}")
-    update { it.copy(highlight = true) }
-    container.scope.launch {
-        kotlinx.coroutines.delay(1600)
-        update { it.copy(highlight = false) }
+    // ① 入队 → ② 按结论提示 + 两侧高亮 + 清选择（审计 🟡1）。
+    //    旧实现是「先提示 / 先高亮 / 先清选择，最后入队」：引擎门禁拒绝时提示自相矛盾、
+    //    选择集已经丢了，任务列表里却什么都没有。
+    enqueueChecked(transferRequest(sources, destDir, op), side = side) { outcome ->
+        finishEnqueueUi(side, outcome, opText, sources.size, destDir.displayPath, highlight = true)
     }
+}
 
-    // ② 入队
-    enqueueChecked(transferRequest(sources, destDir, op))
+/**
+ * 入队后的收尾（审计 🟡1）：**只按入队结论**决定提示、高亮与选择集。
+ *
+ * - [EnqueueUiOutcome.Queued]：提示 `"复制 N 项 → 目标"`（与旧文案同信息量）+ 闪高亮 + 清选择；
+ * - [EnqueueUiOutcome.Merged]：入队层已提示「已合并」，这里不再补文案，但任务确实存在 → 清选择；
+ * - [EnqueueUiOutcome.Rejected] / [EnqueueUiOutcome.SpaceWarn]：不动提示、不动高亮、
+ *   **保留选择集**（用户可能要换个目标重试，重新选一遍很烦）。
+ */
+internal fun BrowserController.finishEnqueueUi(
+    side: PaneSide,
+    outcome: EnqueueUiOutcome,
+    opText: String,
+    count: Int,
+    destPath: String,
+    /** 是否闪一下两侧路径高亮（跨窗格 / 粘贴为 true，单窗格操作没有「两侧」） */
+    highlight: Boolean = false,
+) {
+    enqueueStartedMessage(outcome, opText, count, destPath)?.let { message -> showStatus(message) }
+    if (!clearsSelectionAfterEnqueue(outcome)) return
+    if (highlight) {
+        update { it.copy(highlight = true) }
+        container.scope.launch {
+            kotlinx.coroutines.delay(1600)
+            update { it.copy(highlight = false) }
+        }
+    }
     clearSelection(side)
 }
 

@@ -1,10 +1,12 @@
 package com.u707t.panelfm.core.vfs.archive
 
 import com.u707t.panelfm.core.common.Logx
+import com.u707t.panelfm.core.common.copyStreamTo
 import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.VfsLocator
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
+import com.u707t.panelfm.core.vfs.copyTo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -14,6 +16,8 @@ import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream
 import org.apache.commons.compress.archivers.zip.ZipFile
 import org.apache.commons.compress.archivers.zip.ZipMethod
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 
 /**
  * 压缩包内部改写的两个阶段（Wave B · A4）。
@@ -54,6 +58,15 @@ class ZipEditor(
         onStage: ((ZipEditStage) -> Unit)? = null,
         onProgress: com.u707t.panelfm.core.vfs.ProgressCallback? = null,
     ) {
+        // 安装包（.apk / .apks / .xapk / .apkm）本身也是 ZIP，但**不能**按普通 ZIP 整包重写：
+        // 重写会丢掉 v1/v2/v3 签名块与 zip 对齐（Android 直接拒绝安装），而回传是「原子替换」，
+        // 原包一旦被覆盖就不可恢复 —— 且界面上没有任何提示。所以必须在**写入口**拒绝。
+        // 判据是「打开的那个压缩包文件自身的名字」（大小写不敏感），与包内条目名无关：
+        // outer.zip 里放一个 app.apk 仍然照常可写 —— 内嵌 APK 只是数据，宿主才是 outer.zip。
+        if (isInstallerPackage(archive.host.name)) {
+            throw VfsException.Unsupported(INSTALLER_PACKAGE_READONLY)
+        }
+
         val host = archive.host
         val hostVfs = locator.find(host) ?: throw VfsException.Unsupported("压缩包所在位置不可写")
         if (!hostVfs.capabilities.writable) throw VfsException.Unsupported("该位置不可写，无法修改压缩包")
@@ -220,17 +233,16 @@ class ZipEditor(
 
     /** 复制流并逐块回调（进度上报与协作式取消都经 [onChunk] 检查）。 */
     private suspend fun copyStream(
-        input: java.io.InputStream,
-        out: ZipArchiveOutputStream,
+        input: InputStream,
+        out: OutputStream,
         onChunk: (Long) -> Unit,
     ) {
-        val buf = ByteArray(128 * 1024)
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            val n = input.read(buf)
-            if (n < 0) break
-            out.write(buf, 0, n)
-            onChunk(n.toLong())
+        // 不再手写 read 循环：0 字节读 ≠ EOF，源偶发卡住时手写循环会无限空转。
+        // 取消（每块 ensureActive）与「连续 3 次无进展判失败」都在 [copyStreamTo] 里，与本仓同口径。
+        var reported = 0L
+        input.copyStreamTo(out, bufferSize = 128 * 1024) { total ->
+            onChunk(total - reported)
+            reported = total
         }
     }
 
@@ -318,17 +330,36 @@ class ZipEditor(
         out.putArchiveEntry(entry)
         val reader = vfs.openRead(source)
         try {
-            val buf = ByteArray(128 * 1024)
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val n = reader.read(buf, 0, buf.size)
-                if (n < 0) break
-                out.write(buf, 0, n)
-                onChunk(n.toLong())
+            // 同样收给 [copyTo]：远端偶发 0 读时手写循环会永远转圈（压缩包里的条目也就永远写不完）。
+            var reported = 0L
+            reader.copyTo(out, bufferSize = 128 * 1024) { total ->
+                onChunk(total - reported)
+                reported = total
             }
         } finally {
             runCatching { reader.close() }
             out.closeArchiveEntry()
+        }
+    }
+
+    companion object {
+        /**
+         * 安装包内写的拒绝文案：既要说明**为什么**（签名会失效），也要给出可执行动作
+         * （复制出来在本地处理）。UI 直接展示 [VfsException.Unsupported.userMessage]。
+         */
+        internal const val INSTALLER_PACKAGE_READONLY =
+            "安装包内不支持修改：签名会失效，请复制出来后在本地处理"
+
+        /**
+         * 宿主是不是安卓安装包容器（大小写不敏感）。
+         *
+         * 只判**宿主文件名**：`outer.zip` 里的 `app.apk` 是可写的普通条目，
+         * 把判据从条目名上挪到这里是本条修复的关键（否则普通 zip 的内嵌 APK 也改不了）。
+         */
+        internal fun isInstallerPackage(name: String): Boolean {
+            val n = name.lowercase()
+            return n.endsWith(".apk") || n.endsWith(".apks") ||
+                n.endsWith(".xapk") || n.endsWith(".apkm")
         }
     }
 }

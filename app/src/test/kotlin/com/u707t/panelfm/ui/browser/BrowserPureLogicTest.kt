@@ -152,4 +152,88 @@ class BrowserPureLogicTest {
         // 下标比所有存活项都小（记录的是已被删掉的最前面那条）→ 0
         assertEquals(0, resolveActiveIndex(listOf(3, 4), 0))
     }
+
+    // ---------------------------------------------------------------- 先入队、再提示（审计 🟡1）
+
+    @Test
+    fun `入队返回值到 UI 结论的映射`() {
+        assertEquals(EnqueueUiOutcome.Queued, enqueueUiOutcome(accepted = true, merged = false))
+        assertEquals(EnqueueUiOutcome.Merged, enqueueUiOutcome(accepted = true, merged = true))
+        // 引擎门禁拒绝（「仅 Wi-Fi」）：调用方不许再补「已开始」
+        assertEquals(EnqueueUiOutcome.Rejected, enqueueUiOutcome(accepted = false, merged = false))
+    }
+
+    @Test
+    fun `只有真的建了任务才提示已开始且保留数量与目标`() {
+        assertEquals("复制 3 项 → /sdcard/Download", enqueueStartedMessage(EnqueueUiOutcome.Queued, "复制", 3, "/sdcard/Download"))
+        assertEquals("移动 1 项 → dav://nas:5244/dav", enqueueStartedMessage(EnqueueUiOutcome.Queued, "移动", 1, "dav://nas:5244/dav"))
+        // 被拒绝：入队层已经弹过原因，这里再说「复制 N 项」就是自相矛盾
+        assertNull(enqueueStartedMessage(EnqueueUiOutcome.Rejected, "复制", 3, "/sdcard/Download"))
+        // 已合并：不能盖掉入队层的「已合并到进行中的任务」
+        assertNull(enqueueStartedMessage(EnqueueUiOutcome.Merged, "复制", 3, "/sdcard/Download"))
+        // 空间告警：确认框本身就是提示，任务还没建
+        assertNull(enqueueStartedMessage(EnqueueUiOutcome.SpaceWarn, "复制", 3, "/sdcard/Download"))
+    }
+
+    @Test
+    fun `被拒绝与空间告警都保留选择集`() {
+        assertTrue(clearsSelectionAfterEnqueue(EnqueueUiOutcome.Queued))
+        // 合并进既有任务 = 任务确实存在，选择集可以收
+        assertTrue(clearsSelectionAfterEnqueue(EnqueueUiOutcome.Merged))
+        assertFalse(clearsSelectionAfterEnqueue(EnqueueUiOutcome.Rejected))
+        // 用户可能点「取消」，也可能去别的目标重试：选择集必须还在
+        assertFalse(clearsSelectionAfterEnqueue(EnqueueUiOutcome.SpaceWarn))
+    }
+
+    // ---------------------------------------------------------------- 细化搜索的派生过滤（审计 🟡2）
+
+    private val names: (String) -> String = { it }
+    private val contains: (String, String) -> Boolean = { name, q -> name.contains(q, ignoreCase = true) }
+
+    @Test
+    fun `细化关键字对后续到达的批次同样生效`() {
+        // 旧实现只对「点确认那一刻」的列表 filter 一次：next batch 一来，条件就失效了
+        val first = refineResults(listOf("a.jpg", "b.png"), "jpg", names, contains)
+        assertEquals(listOf("a.jpg"), first)
+        val second = refineResults(listOf("a.jpg", "b.png", "c.jpg"), "jpg", names, contains)
+        assertEquals(listOf("a.jpg", "c.jpg"), second)
+    }
+
+    @Test
+    fun `没有结果或没有关键字时按原样给出`() {
+        // 还没有搜索结果：保持 null，不伪造一个空列表（对话框据此决定是否显示）
+        assertNull(refineResults(null, "jpg", names, contains))
+        // 关键字为空 = 不筛（与目录过滤同口径：空白就是「不筛」）
+        assertEquals(listOf("a.jpg", "b.png"), refineResults(listOf("a.jpg", "b.png"), "", names, contains))
+        assertEquals(listOf("a.jpg", "b.png"), refineResults(listOf("a.jpg", "b.png"), "   ", names, contains))
+        assertEquals(emptyList<String>(), refineResults(emptyList<String>(), "jpg", names, contains))
+    }
+
+    @Test
+    fun `细化关键字是替换而不是累积`() {
+        // 复核 🟡2：关键字每次都对**全量**结果筛一遍 —— 同一关键字重复应用必须幂等，
+        // 否则「二次细化」会越筛越窄（用户在对话框里看到 0 条却不知道为什么）。
+        val all = listOf("a.jpg", "b.png", "c.jpg", "d.JPG")
+        val once = refineResults(all, "jpg", names, contains)
+        assertEquals(listOf("a.jpg", "c.jpg", "d.JPG"), once)
+        assertEquals(once, refineResults(once, "jpg", names, contains))
+        // 换关键字 = 换条件重筛（不是在上一次结果里再筛）
+        assertEquals(listOf("b.png"), refineResults(all, "png", names, contains))
+    }
+
+    // ---------------------------------------------------------------- 菜单文案 / 滚动记忆（🔵3、🔵4）
+
+    @Test
+    fun `多选时打开方式文案说明只对第一项生效`() {
+        assertEquals("打开方式…", openWithMenuLabel(1))
+        assertEquals("打开方式（仅第一项）…", openWithMenuLabel(2))
+        assertEquals("打开方式（仅第一项）…", openWithMenuLabel(9))
+    }
+
+    @Test
+    fun `过滤期间不写回滚动记忆`() {
+        // 过滤中列表下标是「过滤后」的口径：写回去会把真实位置擦成 0（审计 🔵4）
+        assertFalse(shouldWriteScrollMemory(filtered = true))
+        assertTrue(shouldWriteScrollMemory(filtered = false))
+    }
 }

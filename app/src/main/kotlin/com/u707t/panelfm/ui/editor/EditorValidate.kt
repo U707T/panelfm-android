@@ -9,10 +9,12 @@ import javax.xml.parsers.DocumentBuilderFactory
 /*
  * 「校验语法」（NP `edit_menu.xml` 的 `menu_xml_valid_check`）。
  *
- * panelfm 不做完整语言工具链（见 `CodeFormatter` 的口径）：只校验两种**有确定语法**的格式，
- * 且复用平台自带的解析器（Android 上是 org.json / Expat 系 XML 解析），比手写更可信：
- *  - JSON：org.json（顶层对象 / 数组都收；报错带偏移）；
- *  - XML：`DocumentBuilderFactory`（只做「格式良好」校验，不做 DTD / 外部实体解析）。
+ * panelfm 不做完整语言工具链（见 `CodeFormatter` 的口径）：只校验两种**有确定语法**的格式：
+ *  - JSON：**自写的严格递归下降扫描器**（`JsonScanner`，不建对象树）。刻意不用 org.json ——
+ *    它宽容到把 `{a:1}`（键没引号）、`[1,]`（尾逗号）都当合法，作为「校验」会给出与 JSON 规范
+ *    相反的回答（见 validateJson 的说明）；
+ *  - XML：平台自带的 `DocumentBuilderFactory`（Android 上是 Expat 系实现）。只做「格式良好」
+ *    校验：DTD / Schema 不验证，实体一律不展开、不联网（见 validateXml / XML_FEATURES）。
  *
  * 其余语言返回 null → 菜单里的「校验语法」置灰（不静默失败）。
  */
@@ -239,14 +241,22 @@ internal object EditorValidate {
 
     // ------------------------------------------------------------------ XML
 
+    /**
+     * XML 校验用「格式良好」判定（不验证 DTD / Schema），但**任何实体都不展开、不联网、不读本地文件**。
+     *
+     * 为什么不能只设 `entityResolver`（旧实现）：它只挡**外部**实体（`SYSTEM` / `PUBLIC`），
+     * `<!DOCTYPE r [<!ENTITY a "…">]><r>&a;</r>` 这种**内部**实体仍由解析器展开；递归引用
+     * （十亿笑气）就是一次可控的内存放大 —— 校验一个不可信的 XML 文件足以把编辑器 OOM。
+     * 所以：不展开实体引用 + 不加载外部 DTD + 安全处理模式，三样一起开。
+     */
     private fun validateXml(text: String): String? {
         if (text.isBlank()) return "内容是空的"
         return try {
-            val factory = DocumentBuilderFactory.newInstance()
-            factory.isNamespaceAware = false
+            val factory = secureXmlFactory()
             val builder = factory.newDocumentBuilder()
-            // 不解析外部实体 / DTD（离线校验，不做网络请求；也避免 XXE）
-            builder.setEntityResolver { _, _ -> InputSource(StringReader("")) }
+            // 外部实体 / DTD 再兜一层：解析器不认 feature 时也不能发出网络请求或读本地文件。
+            // 同样包 runCatching：加固项出错不能变成「所有 XML 都校验失败」（见 secureXmlFactory 的 KDoc）。
+            runCatching { builder.setEntityResolver { _, _ -> InputSource(StringReader("")) } }
             var problem: String? = null
             builder.setErrorHandler(object : DefaultHandler() {
                 override fun error(e: SAXParseException) {
@@ -266,6 +276,53 @@ internal object EditorValidate {
         }
     }
 
+    /**
+     * 校验用的 DOM 工厂：只做「格式良好」判断，实体一律不展开。
+     *
+     * 逐个 `setFeature` / 逐个属性 setter 都包 `runCatching`：Android 的 `DocumentBuilderFactory`
+     * （Expat 系）与桌面 JDK（Xerces）支持的开关集合不一样，`DocumentBuilderFactory` 的默认实现
+     * 对不认识的属性**直接抛 `UnsupportedOperationException`**。这些异常不能冒到 [validateXml] 的
+     * `catch (e: Exception)` 里 —— 那会把「加固项不支持」误报成「解析失败」，该平台所有 XML 校验
+     * 全部假红。不支持的开关跳过，剩下的照样生效。
+     *
+     * 刻意**不**开 `disallow-doctype-decl`：带 `<!DOCTYPE …>` 的 XML（SVG / XHTML / 各种导出文件）
+     * 是合法且格式良好的，直接拒绝会让「校验语法」对这些文件给出错误结论。真正要防的是
+     * **实体展开**，而这一点由 [XML_FEATURES] + `isExpandEntityReferences = false` 覆盖。
+     */
+    internal fun secureXmlFactory(): DocumentBuilderFactory =
+        hardenXmlFactory(DocumentBuilderFactory.newInstance())
+
+    /**
+     * 把加固开关应用到任意 factory 上（**不抛**）：平台不认识的项跳过。
+     *
+     * 单独抽出来是为了能被单测用一个「所有 setter 都抛 UnsupportedOperationException」的
+     * factory 替身验证（见 `EditorValidateTest`）—— 否则这段代码在桌面 JDK 上永远走不到 catch 分支。
+     */
+    internal fun hardenXmlFactory(factory: DocumentBuilderFactory): DocumentBuilderFactory {
+        // 命名空间解析不影响「格式良好」判定，只影响层级；不支持就沿用默认值
+        runCatching { factory.isNamespaceAware = false }
+        // 实体引用保留为节点、不展开内容：内部实体就是内存放大的入口。
+        // 这个 setter 在部分平台实现里会抛 UnsupportedOperationException（见上方 KDoc）。
+        runCatching { factory.isExpandEntityReferences = false }
+        XML_FEATURES.forEach { (name, value) ->
+            runCatching { factory.setFeature(name, value) }
+        }
+        return factory
+    }
+
     private fun describe(e: SAXParseException): String =
         (e.message ?: "XML 解析失败") + "（第 ${e.lineNumber} 行，第 ${e.columnNumber} 列）"
 }
+
+/**
+ * XML 校验的加固开关清单（feature 名 → 开关值）。
+ *
+ * 单独列成常量：`setFeature` 的失败被 `runCatching` 吞掉，所以「到底试图开过哪些」必须能被
+ * 单测核对，否则注释说「已加固」而实际一个都没生效时没人发现（见 `EditorValidateTest`）。
+ */
+internal val XML_FEATURES: List<Pair<String, Boolean>> = listOf(
+    javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING to true,
+    "http://xml.org/sax/features/external-general-entities" to false,
+    "http://xml.org/sax/features/external-parameter-entities" to false,
+    "http://apache.org/xml/features/nonvalidating/load-external-dtd" to false,
+)

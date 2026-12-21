@@ -397,6 +397,16 @@ private fun PlanSummary(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
+    // 清单读不出来的条目：core 只把它们列进计划（不猜类型、不参与合并），
+    // 旧实现在这里什么都不显示，用户看不出「转换出来的包为什么缺东西」。
+    if (plan.unknownSplits.isNotEmpty()) {
+        Text(
+            "${plan.unknownSplits.size} 个条目的清单读不出来，已跳过（可能是非标准分包）" +
+                nameHint(plan.unknownSplits.map { it.displayName }),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
 
     if (abiFolders.size > 1 && deviceAbi != null && deviceAbiUsable) {
         Spacer(Modifier.size(6.dp))

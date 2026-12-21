@@ -1,6 +1,6 @@
 package com.u707t.panelfm.core.vfs.webdav
 
-import com.u707t.panelfm.core.vfs.PART_SUFFIX
+import com.u707t.panelfm.core.vfs.plainPartNameOf
 import com.u707t.panelfm.core.vfs.partNameOf
 
 /**
@@ -34,7 +34,7 @@ enum class UploadMode {
 /** 按模式生成临时文件名；[UploadMode.Direct] 返回原名。 */
 internal fun partNameOfFor(name: String, mode: UploadMode): String = when (mode) {
     UploadMode.DotPart -> partNameOf(name)
-    UploadMode.PlainPart -> "$name$PART_SUFFIX"
+    UploadMode.PlainPart -> plainPartNameOf(name)
     UploadMode.Direct -> name
 }
 

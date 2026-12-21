@@ -357,7 +357,7 @@ internal fun HttpPane(container: AppContainer) {
                     onClick = {
                         saving = true
                         scope.launch {
-                            val name = httpFileName(url, binaryBody)
+                            val name = NetToolboxKit.httpFileName(url, binaryBody)
                             status = saveToPane(container, name, (respBytes ?: ByteArray(0)))
                             saving = false
                         }
@@ -472,34 +472,4 @@ internal fun HttpPane(container: AppContainer) {
         }
         Box(Modifier.padding(bottom = 12.dp))
     }
-}
-
-/**
- * 保存响应体时的文件名。
- *
- * 旧写法按「URL 里有点就不加扩展名」判断，`https://api.github.com` 会存成 `api_github.com` ——
- * 一个没有扩展名的文件，在文件管理器里点开也没法预览。现在只认**已知的尾缀**，
- * 其余一律补 `.txt`（二进制补 `.bin`），保证存下来的东西双击能打开。
- */
-private fun httpFileName(url: String, binary: Boolean): String {
-    val path = NetToolboxKit.normalizeUrl(url)
-        .substringAfter("://", url)
-        .substringBefore('?')
-        .substringBefore('#')
-    val rawName = path.substringAfterLast('/', "")
-        .ifEmpty { path.substringBefore('/') }
-        .replace(Regex("[^A-Za-z0-9._-]"), "_")
-        .trim('_')
-        .ifEmpty { "http-response" }
-    val known = listOf(
-        ".json", ".xml", ".html", ".htm", ".txt", ".css", ".js",
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".zip", ".gz", ".bin",
-    )
-    val hasKnownExt = known.any { rawName.endsWith(it, ignoreCase = true) }
-    val ext = when {
-        hasKnownExt -> ""
-        binary -> ".bin"
-        else -> ".txt"
-    }
-    return (rawName + ext).take(80)
 }

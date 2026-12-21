@@ -1,6 +1,7 @@
 package com.u707t.panelfm.ui.preview
 
 import android.database.sqlite.SQLiteDatabase
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -80,6 +81,13 @@ fun SqliteScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit
     var rows by remember(item.uri) { mutableStateOf<SqliteRows?>(null) }
     var cellDialog by remember(item.uri) { mutableStateOf<Pair<String, String>?>(null) }
 
+    /** 退出表内视图，回到表列表（顶栏返回与系统返回共用，两处语义必须一致）。 */
+    fun backToTables() {
+        selectedTable = null
+        rows = null
+        error = null
+    }
+
     // 退出页面：关连接 + 删临时副本（网络数据库的副本可能几百 MB）
     DisposableEffect(item.uri) {
         onDispose {
@@ -87,6 +95,12 @@ fun SqliteScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit
             runCatching { handle?.tempFile?.delete() }
         }
     }
+
+    // 表内系统返回 = 回到表列表，与顶栏返回一致。
+    // 旧实现没接管，系统返回直接弹掉整个预览页 —— 用户在表里按一下返回，连页面一起没了。
+    // 单元格弹窗打开时不接管（BackHandler 只在 selectedTable != null 时生效，
+    // 此时弹窗会先吃掉返回事件，关掉后再按一次才回到列表）。
+    BackHandler(enabled = selectedTable != null) { backToTables() }
 
     LaunchedEffect(item.uri) {
         var opening: SqliteHandle? = null
@@ -136,13 +150,7 @@ fun SqliteScreen(container: AppContainer, item: FileMetadata, onBack: () -> Unit
             },
             onBack = {
                 // 表内返回 → 回到表列表；再返回 → 退出预览
-                if (selectedTable != null) {
-                    selectedTable = null
-                    rows = null
-                    error = null
-                } else {
-                    onBack()
-                }
+                if (selectedTable != null) backToTables() else onBack()
             },
         )
         when {

@@ -313,6 +313,42 @@ object NetToolboxKit {
             com.u707t.panelfm.core.common.CodeFormatter.formatJson(s, checkCancelled = checkCancelled)
         } catch (e: IllegalArgumentException) { null }
     }
+
+    /** 「存到窗格」的文件名长度上限（不含目录）。 */
+    private const val FILE_NAME_MAX = 80
+
+    /** 认得的扩展名：命中就不再补 `.txt` / `.bin`（旧写法按「URL 里有点」判断，`api.github.com` 会存成没扩展名的文件）。 */
+    private val KNOWN_EXT = listOf(
+        ".json", ".xml", ".html", ".htm", ".txt", ".css", ".js",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".zip", ".gz", ".bin",
+    )
+
+    /**
+     * 保存响应体时的文件名：URL 末段 → 安全字符 → 补扩展名，总长不超过 [FILE_NAME_MAX]。
+     *
+     * 截断按**主体**做、扩展名后拼：旧实现 `(rawName + ext).take(80)` 先拼后截，
+     * 长文件名会把刚补上的 `.txt` / `.bin` 一起截掉（存下来又没有扩展名，双击打不开）。
+     */
+    fun httpFileName(url: String, binary: Boolean): String {
+        val path = normalizeUrl(url)
+            .substringAfter("://", url)
+            .substringBefore('?')
+            .substringBefore('#')
+        val rawName = path.substringAfterLast('/', "")
+            .ifEmpty { path.substringBefore('/') }
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trim('_')
+            .ifEmpty { "http-response" }
+        // 已有的已知扩展名原样保留（大小写也不改），否则按内容类型补一个
+        val ownExt = KNOWN_EXT.firstOrNull { rawName.endsWith(it, ignoreCase = true) }
+            ?.let { rawName.takeLast(it.length) }
+        val suffix = ownExt ?: if (binary) ".bin" else ".txt"
+        val body = (if (ownExt != null) rawName.dropLast(ownExt.length) else rawName)
+            .take((FILE_NAME_MAX - suffix.length).coerceAtLeast(1))
+            .trimEnd('.', '_')
+            .ifEmpty { "http-response" }
+        return body + suffix
+    }
 }
 
 /** 十六进制查表：避免逐字节 `String.format`。 */

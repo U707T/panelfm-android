@@ -341,12 +341,16 @@ fun EditorScreen(
      *  - 计算期间用户继续输入时（修订号变化）丢弃结果，不覆盖新内容；
      *  - 超过整篇操作上限直接拒绝（压缩包内是 [ARCHIVE_WHOLE_TEXT_OP_LIMIT_CHARS]，
      *    普通文档是 [WHOLE_TEXT_OP_LIMIT_CHARS]）：最后那一次替换搬不到后台。
+     *
+     * [keepEol] = false 只给换行符转换用：它自己就是在改换行符，再被归一 + 还原一次会互相抵消
+     * （纯 CRLF 选 LF 被改回 CRLF、孤立 CR 出现 `\r\r\n`，见 `EditorTextOps` 的 eol 段落）。
      */
     fun runWholeTextOp(
         action: String,
         done: String = "已$action",
         unchanged: String = "「$action」没有可操作的内容",
         failure: String = "「$action」失败",
+        keepEol: Boolean = true,
         op: (text: String, cursorLine: Int) -> String?,
     ) {
         val ed = editorHolder[0] ?: return
@@ -376,8 +380,9 @@ fun EditorScreen(
             try {
                 // 后台阶段：CRLF 归一 / 计算 / 还原都在 wholeTextOutcome 里，OOM 也收成结果
                 // （旧实现只把 op 包在 catch 里，归一与还原的两次整篇分配在 catch 之外 → 闪退）。
+                // keepEol = false 时不归一也不还原：换行符转换要的就是原样进出（见 applyEol）。
                 val outcome = withContext(Dispatchers.Default) {
-                    wholeTextOutcome(before) { source -> op(source, cursorLine) }
+                    wholeTextOutcome(before, keepEol) { source -> op(source, cursorLine) }
                 }
                 val computed = when (outcome) {
                     is WholeTextOutcome.Computed -> outcome.text
@@ -431,8 +436,10 @@ fun EditorScreen(
     /**
      * 换行符转换（LF / CRLF）。
      *
-     * CR 单独出现（老 Mac 文件）先归一成 LF 再转目标：sora 的行模型以 LF 为准，
-     * 直接把 `\r` 留在文本里会让行号 / 跳转全错。
+     * CR 单独出现（老 Mac 文件）也按一次换行处理：sora 的行模型以 LF 为准，把 `\r` 留在文本里
+     * 会让行号 / 跳转全错。换算走 `EditorTextOps.convertEol` 的单遍重建，**并且必须 keepEol = false**：
+     * 通用通道的「CRLF 归一 → 计算 → 还原」会把转换结果改回原样（纯 CRLF 选 LF 谎报「已经是 LF」、
+     * 混合 / 孤立 CR 被还原成错误结果），那正是本次修复的缺陷本身。
      */
     fun applyEol(crlf: Boolean) {
         val ed = editorHolder[0] ?: return
@@ -442,12 +449,11 @@ fun EditorScreen(
             status = refusal
             return
         }
-        // 先用一份快照判断「当前是什么换行符」；这份整篇分配同样可能 OOM。
+        // 先用一份快照判断「当前是什么换行符 / 还需不需要转换」；这份整篇分配同样可能 OOM。
+        // 只把结论（一个 Boolean + 一个风格名 + 长度）带出闭包，整篇副本随即释放。
         val probe = runEditorSafe {
             val before = ed.text.toString()
-            val hadCrlf = before.contains("\r\n")
-            val hadCr = !hadCrlf && before.contains('\r')
-            Triple(hadCrlf, hadCr, before.length)
+            Triple(eolNeedsConversion(before, crlf), eolStyleName(before), before.length)
         }
         val probeFailure = probe.exceptionOrNull()
         if (probeFailure != null) {
@@ -455,25 +461,19 @@ fun EditorScreen(
             status = editorFailureText("转换换行符", probeFailure, chars, inArchive)
             return
         }
-        val (hadCrlf, hadCr, _) = probe.getOrThrow()
-        val target = if (crlf) "CRLF" else "LF"
-        if ((crlf && hadCrlf && !hadCr) || (!crlf && !hadCrlf && !hadCr)) {
+        val (needsConversion, from, _) = probe.getOrThrow()
+        val target = eolLabel(crlf)
+        // 「已经是」按换算结果判定：旧实现按「有没有出现过 CRLF」猜，纯 CRLF 选 LF 会被误判成已达成。
+        if (!needsConversion) {
             status = "换行符已经是 $target"
             return
-        }
-        val from = when {
-            hadCrlf -> "CRLF"
-            hadCr -> "CR"
-            else -> "LF"
         }
         runWholeTextOp(
             action = "转换换行符",
             done = "换行符：$from → $target",
             unchanged = "换行符已经是 $target",
-        ) { text, _ ->
-            val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
-            if (crlf) normalized.replace("\n", "\r\n") else normalized
-        }
+            keepEol = false,
+        ) { text, _ -> convertEol(text, crlf) }
     }
 
     /** 光标移到某行行首 / 行尾（NP `jump2header` / `jump2end`）；行号越界自动夹取。 */
@@ -643,6 +643,25 @@ fun EditorScreen(
         if (value == "\t") ed.indentOrCommitTab() else ed.insertText(value, 1)
     }
 
+    /**
+     * 菜单里的设置开关：**等 [PrefsStore][com.u707t.panelfm.core.data.PrefsStore] 的写入结果**
+     * 再决定状态栏文案。
+     *
+     * 旧实现先报「已开启 / 已关闭」再去异步写：`set*` 返回 false（磁盘满 / 数据目录不可写）时，
+     * 状态栏与磁盘上的实际值正好相反。失败文案与设置页（`SettingsScreen`）保持同一句口径。
+     *
+     * 两种开关的状态来源不同，失败后的处理也不同：
+     *  - 「显示空白符号 / 等宽字体 / 符号输入栏 / 缩进参考线 / 放大镜 / 流畅模式」的值直接来自
+     *    `settings` 流 —— 写失败时流没变，开关本来就停在原样，只要文案不说谎；
+     *  - 「自动换行」有本地状态（[wordwrap]，会话内立即生效），写失败必须**显式翻回去**，
+     *    否则文案说「未保存」而本次会话的换行显示已经变了（见 WORDWRAP 分支）。
+     *
+     * @param saved `prefs.setX(...)` 的返回值：false = 没写进磁盘
+     * @param applied 写入成功时展示的文案（带上**目标**状态，而不是读还没刷新的旧值）
+     */
+    fun settingStatus(saved: Boolean, applied: String): String =
+        if (saved) applied else "设置未保存：存储不可写"
+
     /** 菜单动作分发（内容见 [editorMenuSections]）。 */
     fun onMenuAction(action: EditorMenuAction) {
         val ed = editorHolder[0]
@@ -714,41 +733,69 @@ fun EditorScreen(
             EditorMenuAction.EOL_LF -> applyEol(crlf = false)
             EditorMenuAction.EOL_CRLF -> applyEol(crlf = true)
             EditorMenuAction.WORDWRAP -> {
-                wordwrap = !wordwrap
-                scope.launch { container.prefs.setEditorWordwrap(wordwrap) }
-                status = "自动换行：${if (wordwrap) "开" else "关"}"
+                val next = !wordwrap
+                // 先翻本地状态让界面立即响应，写失败再翻回来（见下面的 saved 分支）
+                wordwrap = next
+                scope.launch {
+                    val saved = container.prefs.setEditorWordwrap(next)
+                    // 写失败要把本地值翻回去：`settings` 流没变，不翻的话「未保存」的提示与屏幕上
+                    // 已经生效的换行显示互相矛盾（下一次进编辑器又会变回来，等于状态自己抖）。
+                    if (!saved) wordwrap = !next
+                    status = settingStatus(saved, "自动换行：${if (next) "开" else "关"}")
+                }
             }
             EditorMenuAction.FLUENT_MODE -> {
                 val next = !fluent
-                scope.launch { container.prefs.setEditorFluentMode(next) }
-                status = if (next) "已开启流畅模式（关闭语法高亮，大文本更流畅）" else "已关闭流畅模式"
+                scope.launch {
+                    status = settingStatus(
+                        container.prefs.setEditorFluentMode(next),
+                        if (next) "已开启流畅模式（关闭语法高亮，大文本更流畅）" else "已关闭流畅模式",
+                    )
+                }
             }
-            EditorMenuAction.FLUENT_AUTO -> {
-                scope.launch { container.prefs.setEditorFluentMode(null) }
-                status = "流畅模式：按文件大小自动（> ${Fmt.size(AUTO_FLUENT_BYTES)} 自动开启）"
+            EditorMenuAction.FLUENT_AUTO -> scope.launch {
+                status = settingStatus(
+                    container.prefs.setEditorFluentMode(null),
+                    "流畅模式：按文件大小自动（> ${Fmt.size(AUTO_FLUENT_BYTES)} 自动开启）",
+                )
             }
             EditorMenuAction.CHARSET_RELOAD -> charsetReloadDialog = true
             EditorMenuAction.CHARSET_SAVE -> charsetSaveDialog = true
             EditorMenuAction.FONT_SIZE -> fontSizeDialog = true
             EditorMenuAction.WHITESPACE -> scope.launch {
-                container.prefs.setEditorShowWhitespace(!showWhitespace)
-                status = "显示空白符号：${if (!showWhitespace) "开" else "关"}"
+                val next = !showWhitespace
+                status = settingStatus(
+                    container.prefs.setEditorShowWhitespace(next),
+                    "显示空白符号：${if (next) "开" else "关"}",
+                )
             }
             EditorMenuAction.MONOSPACE -> scope.launch {
-                container.prefs.setEditorMonospace(!monospace)
-                status = "等宽字体：${if (!monospace) "开" else "关"}"
+                val next = !monospace
+                status = settingStatus(
+                    container.prefs.setEditorMonospace(next),
+                    "等宽字体：${if (next) "开" else "关"}",
+                )
             }
             EditorMenuAction.SYMBOL_BAR -> scope.launch {
-                container.prefs.setEditorSymbolBar(!symbolBar)
-                status = "符号输入栏：${if (!symbolBar) "开" else "关"}"
+                val next = !symbolBar
+                status = settingStatus(
+                    container.prefs.setEditorSymbolBar(next),
+                    "符号输入栏：${if (next) "开" else "关"}",
+                )
             }
             EditorMenuAction.INDENT_GUIDE -> scope.launch {
-                container.prefs.setEditorIndentGuide(!indentGuide)
-                status = "缩进参考线：${if (!indentGuide) "开" else "关"}"
+                val next = !indentGuide
+                status = settingStatus(
+                    container.prefs.setEditorIndentGuide(next),
+                    "缩进参考线：${if (next) "开" else "关"}",
+                )
             }
             EditorMenuAction.MAGNIFIER -> scope.launch {
-                container.prefs.setEditorMagnifier(!magnifier)
-                status = "放大镜：${if (!magnifier) "开" else "关"}"
+                val next = !magnifier
+                status = settingStatus(
+                    container.prefs.setEditorMagnifier(next),
+                    "放大镜：${if (next) "开" else "关"}",
+                )
             }
             EditorMenuAction.FORMAT -> {
                 val language = formatName

@@ -187,29 +187,53 @@ class ArchiveVfs(
     /** ZIP：是否存在 AES 加密条目（本实现只有 ZipCrypto：可浏览不可读，别让口令探测把它挡在门外） */
     private var zipHasAesEntries = false
 
-    /** 条目索引：`/dir/file` → 元数据 */
-    private val index = LinkedHashMap<String, Entry>()
+    /**
+     * 条目索引：`/dir/file` → 元数据。
+     *
+     * **整表替换，不原地改**（第 7 批 🔵3）：[buildIndex] 在局部表里建完才赋给这里，
+     * 读侧（[list] / [stat] / [openEntryStream]）永远看到一个完整快照，
+     * 不会读到「已清空但还没重建完」的半个索引。
+     */
+    private var index: LinkedHashMap<String, Entry> = LinkedHashMap()
 
     /**
-     * 所有「目录路径」集合（含合成目录）。构建索引时一次性算好：
-     * 旧实现在 list() 里对每个条目做 `items.none { ... }` 线性扫描 → O(n²)，
+     * 所有「目录路径」集合（含合成目录），与 [index] 同一次赋值。
+     * 构建索引时一次性算好：旧实现在 list() 里对每个条目做 `items.none { ... }` 线性扫描 → O(n²)，
      * 几万条目的压缩包列目录会卡住。
      */
-    private val dirPaths = HashSet<String>()
+    private var dirPaths: Set<String> = emptySet()
 
-    private fun rebuildDirPaths() {
-        dirPaths.clear()
-        index.values.forEach { entry ->
-            if (entry.isDirectory) dirPaths.add(entry.path.trimEnd('/'))
+    private fun dirPathsOf(entries: Map<String, Entry>): Set<String> {
+        val dirs = HashSet<String>()
+        entries.values.forEach { entry ->
+            if (entry.isDirectory) dirs.add(entry.path.trimEnd('/'))
             // 逐级补全中间目录（zip 里可能没有显式目录条目）
             var p = entry.path.trimEnd('/')
             var idx = p.lastIndexOf('/')
             while (idx > 0) {
                 p = p.substring(0, idx)
-                if (!dirPaths.add(p)) break // 已存在则上级也已存在，提前退出
+                if (!dirs.add(p)) break // 已存在则上级也已存在，提前退出
                 idx = p.lastIndexOf('/')
             }
         }
+        return dirs
+    }
+
+    /**
+     * 丢掉当前索引与相关标志（失败路径专用）。
+     *
+     * 为什么失败时必须显式清空：`connect()` 失败会置 [VfsState.Error] 挡住 list / stat，
+     * 但 [openRead] / [ArchiveReader.size] 是**直接读 `index[path]`** 的。同名包被换成坏包时，
+     * 如果留着上一版索引，读侧就会拿着旧元数据去读新文件（尺寸对不上、甚至命中同名的旧条目）。
+     * 旧实现靠 buildIndex 开头的 `index.clear()` + 三个标志复位顺带做到了这件事，
+     * 改成「局部构造后一次性发布」之后必须在这里补回来。
+     */
+    private fun clearIndex() {
+        index = LinkedHashMap()
+        dirPaths = emptySet()
+        zipHasEncryptedEntries = false
+        zipHasAesEntries = false
+        uncheckableEntries = false
     }
 
     data class Entry(
@@ -226,20 +250,30 @@ class ArchiveVfs(
         if (indexed) return
         _state.value = VfsState.Connecting
         try {
-            withContext(env.dispatchers.io) { buildIndex() }
-            indexed = true
+            // 持锁 + 双重检查（第 7 批 🔵3）：旧实现在锁外建索引，close() 之后并发 list()
+            // 会和「清空字段 → 重新扫」撞在一起（读到半个索引 / 用已关闭的句柄）。
+            // 锁只覆盖建索引本身，list()/stat() 的读仍走各自的既有路径。
+            mutex.withLock {
+                if (!indexed) {
+                    withContext(env.dispatchers.io) { buildIndex() }
+                    indexed = true
+                }
+            }
             _state.value = VfsState.Ready
         } catch (e: kotlinx.coroutines.CancellationException) {
             close()
+            clearIndex()
             _state.value = VfsState.Idle
             throw e
         } catch (e: VfsException) {
             close()
+            clearIndex()
             // 口令类错误原样上抛：应用侧据此弹「输入压缩包口令」（第 5 批 🔴1）
             _state.value = VfsState.Error(e.message ?: "无法打开压缩包")
             throw e
         } catch (e: Exception) {
             close()
+            clearIndex()
             _state.value = VfsState.Error(e.message ?: "无法打开压缩包")
             throw VfsException.ProtocolError("无法打开压缩包：${e.message}", e)
         }
@@ -252,10 +286,12 @@ class ArchiveVfs(
         runCatching { sevenZ?.close() }
         zipFile = null
         sevenZ = null
-        zipHasEncryptedEntries = false
-        zipHasAesEntries = false
-        index.clear()
-        uncheckableEntries = false
+        // 索引在**局部**容器里建完、最后一次性赋给字段（第 7 批 🔵3）：
+        // 边扫边往共享的 index 里塞时，并发的 list() 会看到「清空了一半」的索引。
+        val newIndex = LinkedHashMap<String, Entry>()
+        var hasEncrypted = false
+        var hasAes = false
+        var uncheckable = false
         when (kind) {
             ArchiveKind.ZIP -> {
                 // 列目录只需中央目录，加密包也能列出（但内容读不出来 → 由 openEntryStream 解密）
@@ -264,12 +300,12 @@ class ArchiveVfs(
                 zf.entries.asSequence().forEach { e ->
                     // 大包（几万条目）建索引是秒级到分钟级：每个条目给协程一次取消机会
                     currentCoroutineContext().ensureActive()
-                    if (e.generalPurposeBit.usesEncryption()) zipHasEncryptedEntries = true
-                    if (e.isAesEncrypted()) zipHasAesEntries = true
+                    if (e.generalPurposeBit.usesEncryption()) hasEncrypted = true
+                    if (e.isAesEncrypted()) hasAes = true
                     val path = normalize(e.name, e.isDirectory)
-                    if (path == null || index.containsKey(path)) uncheckableEntries = true
+                    if (path == null || newIndex.containsKey(path)) uncheckable = true
                     if (path != null) {
-                        index[path] = Entry(
+                        newIndex[path] = Entry(
                             path = path,
                             name = path.trimEnd('/').substringAfterLast('/'),
                             size = if (e.isDirectory) -1L else e.size,
@@ -290,9 +326,9 @@ class ArchiveVfs(
                 while (e != null) {
                     currentCoroutineContext().ensureActive()
                     val path = normalize(e.name, e.isDirectory)
-                    if (path == null || index.containsKey(path)) uncheckableEntries = true
+                    if (path == null || newIndex.containsKey(path)) uncheckable = true
                     if (path != null) {
-                        index[path] = Entry(
+                        newIndex[path] = Entry(
                             path = path,
                             name = path.trimEnd('/').substringAfterLast('/'),
                             size = if (e.isDirectory) -1L else e.size,
@@ -313,9 +349,9 @@ class ArchiveVfs(
                     while (e != null) {
                         currentCoroutineContext().ensureActive()
                         val path = normalize(e.name, e.isDirectory)
-                        if (path == null || index.containsKey(path)) uncheckableEntries = true
+                        if (path == null || newIndex.containsKey(path)) uncheckable = true
                         if (path != null) {
-                            index[path] = Entry(
+                            newIndex[path] = Entry(
                                 path = path,
                                 name = path.trimEnd('/').substringAfterLast('/'),
                                 size = if (e.isDirectory) -1L else e.size,
@@ -338,9 +374,9 @@ class ArchiveVfs(
                         while (e != null) {
                             currentCoroutineContext().ensureActive()
                             val path = normalize(e.name, e.isDirectory)
-                            if (path == null || index.containsKey(path)) uncheckableEntries = true
+                            if (path == null || newIndex.containsKey(path)) uncheckable = true
                             if (path != null) {
-                                index[path] = Entry(
+                                newIndex[path] = Entry(
                                     path = path,
                                     name = path.trimEnd('/').substringAfterLast('/'),
                                     size = if (e.isDirectory) -1L else e.size,
@@ -364,9 +400,9 @@ class ArchiveVfs(
                         while (e != null) {
                             currentCoroutineContext().ensureActive()
                             val path = normalize(e.name, e.isDirectory)
-                            if (path == null || index.containsKey(path)) uncheckableEntries = true
+                            if (path == null || newIndex.containsKey(path)) uncheckable = true
                             if (path != null) {
-                                index[path] = Entry(
+                                newIndex[path] = Entry(
                                     path = path,
                                     name = path.trimEnd('/').substringAfterLast('/'),
                                     size = if (e.isDirectory) -1L else e.size,
@@ -390,9 +426,9 @@ class ArchiveVfs(
                     while (e != null) {
                         currentCoroutineContext().ensureActive()
                         val path = normalize(e.fileName, e.isDirectory)
-                        if (path == null || index.containsKey(path)) uncheckableEntries = true
+                        if (path == null || newIndex.containsKey(path)) uncheckable = true
                         if (path != null) {
-                            index[path] = Entry(
+                            newIndex[path] = Entry(
                                 path = path,
                                 name = path.trimEnd('/').substringAfterLast('/'),
                                 size = if (e.isDirectory) -1L else e.fullUnpackSize,
@@ -408,7 +444,7 @@ class ArchiveVfs(
                     // 头加密的 RAR4：junrar 会「打开成功但一个条目都读不出来」（不抛异常）。
                     // 用 isPasswordProtected 识别这种状态，走与 7z 相同的「输入口令」路径（第 5 批 🔴1 的接线复用）。
                     // 注意：确认不了保护状态（老版本 / 异常）时**不**当加密处理，避免把正常的空包误判成加密。
-                    if (index.isEmpty() && runCatching { ra.isPasswordProtected }.getOrDefault(false)) {
+                    if (newIndex.isEmpty() && runCatching { ra.isPasswordProtected }.getOrDefault(false)) {
                         throw VfsException.Auth(
                             if (password.isNullOrEmpty()) "该压缩包已加密，请输入口令"
                             else "压缩包口令不正确或文件已损坏"
@@ -421,7 +457,7 @@ class ArchiveVfs(
                 // 名字 = 去掉压缩后缀的原名（file.txt.gz → file.txt），解出即可直接复制走。
                 check(kind.isSingleStream) { "未处理的压缩类型：$kind" }
                 val name = normalize(singleStreamName(host.name), isDir = false) ?: "data"
-                index[name] = Entry(
+                newIndex[name] = Entry(
                     path = name,
                     name = name,
                     size = -1L, // 解压后大小未知（gz 的 ISIZE 只对单成员 < 4 GiB 可靠，宁缺勿错）
@@ -431,8 +467,13 @@ class ArchiveVfs(
                 )
             }
         }
-        Logx.i("ArchiveVfs", "index ${host.name}: ${index.size} entries (${Fmt.size(localFile.length())})")
-        rebuildDirPaths()
+        // 一次性发布：索引 + 目录集合 + 加密标志（读侧只看这三个）
+        index = newIndex
+        dirPaths = dirPathsOf(newIndex)
+        zipHasEncryptedEntries = hasEncrypted
+        zipHasAesEntries = hasAes
+        uncheckableEntries = uncheckable
+        Logx.i("ArchiveVfs", "index ${host.name}: ${newIndex.size} entries (${Fmt.size(localFile.length())})")
     }
 
     /** 单文件压缩流的解出名字：file.txt.gz → file.txt（没有可剥后缀则原样返回） */

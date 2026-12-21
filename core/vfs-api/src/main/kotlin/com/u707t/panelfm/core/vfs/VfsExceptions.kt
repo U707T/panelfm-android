@@ -6,9 +6,9 @@ sealed class VfsException(message: String, val code: Int? = null, cause: Throwab
 
     class Auth(message: String, code: Int? = null) : VfsException(message, code)
 
-    class NotFound(val uri: VfsUri) : VfsException("文件不存在：${uri.name.ifEmpty { uri.path }}")
+    class NotFound(val uri: VfsUri) : VfsException("文件不存在：${uri.namedOrPath()}")
 
-    class Conflict(val uri: VfsUri) : VfsException("已存在同名项：${uri.name}")
+    class Conflict(val uri: VfsUri) : VfsException("已存在同名项：${uri.namedOrPath()}")
 
     class Permission(message: String = "没有权限访问该位置") : VfsException(message)
 
@@ -59,8 +59,10 @@ sealed class VfsException(message: String, val code: Int? = null, cause: Throwab
                 // 有具体原因时用具体原因：认证失败未必是「用户名/密码」问题
                 // （例如压缩包口令、主机密钥变化、私钥口令），固定文案会把用户引向错误的方向。
                 is Auth -> msg.ifEmpty { "认证失败：请检查用户名 / 密码 / 密钥" }
-                is NotFound -> "文件不存在：${uri.name}"
-                is Conflict -> "已存在同名项：${uri.name}"
+                // 与 message 用同一套兜底（审计 R2）：UI 只走 userMessage，名字为空时
+                // 必须退到路径，否则 SMB「路径未知」档只显示「文件不存在：」后面什么都没有。
+                is NotFound -> "文件不存在：${uri.namedOrPath()}"
+                is Conflict -> "已存在同名项：${uri.namedOrPath()}"
                 is Permission -> msg.ifEmpty { "没有权限" }
                 is Network -> when (kind) {
                     Network.Kind.LOCAL_NETWORK_DENIED -> "系统未允许访问局域网（Android 17 需要单独授权）"
@@ -82,3 +84,12 @@ sealed class VfsException(message: String, val code: Int? = null, cause: Throwab
             }
         }
 }
+
+/**
+ * 文案里的资源名：文件名优先，名字为空（挂载点根 / SMB 共享根等）时退到展示路径。
+ *
+ * [VfsException.NotFound] / [VfsException.Conflict] 的 `message` 与 `userMessage` **必须**
+ * 用同一套规则（审计 R2）：UI 只读 `userMessage`，两边不一致时「只有前缀、没有名字」的
+ * 文案就会绕过所有断言直接出现在真机上。
+ */
+internal fun VfsUri.namedOrPath(): String = name.ifEmpty { displayPath }

@@ -48,6 +48,8 @@ class VfsAtomicWriteTest {
         private val failWriteAfter: Int? = null,
         private val renameResult: Boolean = true,
         private val copyResult: Boolean = false,
+        /** serverSideCopy 直接抛出的异常（模拟 401 / 507 / 断网）。 */
+        private val copyFailure: Exception? = null,
     ) : VirtualFileSystem {
         val files = linkedMapOf<String, ByteArray>()
         var deleted = mutableListOf<String>()
@@ -87,6 +89,7 @@ class VfsAtomicWriteTest {
         }
 
         override suspend fun serverSideCopy(from: VfsUri, to: VfsUri): Boolean {
+            copyFailure?.let { throw it }
             if (!copyResult) return false
             val data = files[from.path] ?: return false
             files[to.path] = data
@@ -187,5 +190,42 @@ class VfsAtomicWriteTest {
         }.exceptionOrNull()
         assertTrue("应抛写入失败，实际 $error", error is VfsException.Io)
         assertTrue("临时文件必须清理：${vfs.files.keys}", vfs.files.isEmpty())
+    }
+
+    /**
+     * 审计 R1：COPY 兜底抛出的真实原因不能被吞成「服务器不支持 MOVE/COPY」。
+     *
+     * 旧实现 `catch (e) { false }` 让 401 / 507 / 断网和「不支持」变成同一句话 ——
+     * 用户看着「服务器不支持」，实际是空间满了 / 没权限 / 网络断了，改服务器也没用。
+     */
+    @Test
+    fun `COPY 兜底的真实失败原因要带进文案而不是说不支持`() = runTest {
+        val quota = VfsException.Quota("服务器空间不足（507）")
+        val vfs = FakeVfs(renameResult = false, copyFailure = quota)
+        val error = runCatching {
+            vfs.writeFileAtomically(target(), size = 2) { w ->
+                w.write(byteArrayOf(3, 3), 0, 2)
+            }
+        }.exceptionOrNull()
+        assertTrue("应抛写入失败，实际 $error", error is VfsException.Io)
+        val message = error?.message.orEmpty()
+        assertTrue("文案要带出真实原因（空间 / 配额）：$message", message.contains("空间") || message.contains("配额"))
+        assertTrue("文案要说明是 COPY 也失败，而不是只说不支持：$message", message.contains("COPY 也失败"))
+        assertFalse("不能再说「服务器不支持 MOVE/COPY」：$message", message.contains("（服务器不支持 MOVE/COPY）"))
+        assertTrue("必须保留原始异常（UI/日志要能看出是配额）：${error?.cause}", error?.cause === quota)
+        assertTrue("临时文件仍要清理：${vfs.files.keys}", vfs.files.isEmpty())
+    }
+
+    @Test
+    fun `COPY 抛认证失败时同样带出原因`() = runTest {
+        val vfs = FakeVfs(renameResult = false, copyFailure = VfsException.Auth("认证失败（401）", 401))
+        val error = runCatching {
+            vfs.writeFileAtomically(target(), size = 2) { w ->
+                w.write(byteArrayOf(4, 4), 0, 2)
+            }
+        }.exceptionOrNull()
+        val message = error?.message.orEmpty()
+        assertTrue("文案要带出 401 / 认证：$message", message.contains("401") || message.contains("认证"))
+        assertFalse("不能笼统说不支持：$message", message.contains("（服务器不支持 MOVE/COPY）"))
     }
 }

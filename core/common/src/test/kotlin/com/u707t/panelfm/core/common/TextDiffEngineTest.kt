@@ -74,4 +74,46 @@ class TextDiffEngineTest {
         val r = TextDiffEngine.diff("a\nb\nc", "a\nb", maxLines = 2)
         assertTrue(r.truncated)
     }
+
+    // ---------------------------------------------------------------- CRLF（行尾 \r）
+
+    @Test
+    fun `CRLF 与 LF 的同内容不算差异`() {
+        // 旧实现：NONE 档把行尾 '\r' 当内容，CRLF vs LF 每行都是「删一行 + 加一行」
+        val r = TextDiffEngine.diff("a\r\nb\r\n", "a\nb\n")
+        assertEquals(0, r.added + r.removed)
+        assertEquals(3, r.sameCount)
+    }
+
+    @Test
+    fun `CRLF 文件里的空行也能被忽略空行档丢掉`() {
+        // "\r" 归一化后曾经不是空串，于是 CRLF 的空行一条都丢不掉
+        val r = TextDiffEngine.diff("a\r\n\r\nb", "a\nb", ignore = DiffIgnore.SPACES_AND_BLANK)
+        assertEquals(0, r.added + r.removed)
+    }
+
+    @Test
+    fun `去掉行尾 CR 只影响比较 展示仍是原文`() {
+        val r = TextDiffEngine.diff("a\r\nb", "a\nb")
+        assertEquals("a\r", r.lines.first().text)
+    }
+
+    // ---------------------------------------------------------------- 差异块跳转
+
+    @Test
+    fun `差异块跳转在未选中时落到首块或末块`() {
+        // -1 = 还没跳过任何块：下一个 → 首块（旧实现 0 是对的），上一个 → 末块（旧实现是 size-2）
+        assertEquals(0, TextDiffEngine.hunkIndexAfter(-1, 1, 3))
+        assertEquals(2, TextDiffEngine.hunkIndexAfter(-1, -1, 3))
+        assertEquals(1, TextDiffEngine.hunkIndexAfter(-1, -1, 2))
+        assertEquals(0, TextDiffEngine.hunkIndexAfter(-1, -1, 1))
+    }
+
+    @Test
+    fun `差异块跳转环形回绕`() {
+        assertEquals(1, TextDiffEngine.hunkIndexAfter(0, 1, 3))
+        assertEquals(0, TextDiffEngine.hunkIndexAfter(2, 1, 3))
+        assertEquals(2, TextDiffEngine.hunkIndexAfter(0, -1, 3))
+        assertEquals(-1, TextDiffEngine.hunkIndexAfter(0, 1, 0))
+    }
 }

@@ -110,4 +110,36 @@ class TaskRecordsTest {
         val text = failureReportText("复制 1 项", "目标空间不足")
         assertTrue(text.contains("失败原因：目标空间不足"))
     }
+
+    // ------------------------------------------------------------------ 历史行文案（2026-12-22 审计）
+
+    @Test
+    fun `冷启动收敛的 INTERRUPTED 有独立文案 不与已取消混淆`() {
+        val interrupted = historySubtitle(record(status = TaskRecordStatus.INTERRUPTED))
+        assertTrue("应说明是进程被结束", interrupted.contains("上次中断"))
+        assertTrue("不能让用户以为是主动取消", !interrupted.contains("已取消"))
+        assertTrue("应说明断点还在，避免用户以为要全量重传", interrupted.contains("断点已保留"))
+        // 已取消仍是它自己的文案
+        assertTrue(historySubtitle(record(status = TaskRecordStatus.CANCELLED)).contains("已取消"))
+    }
+
+    @Test
+    fun `每个状态都有可读文案 且未收敛的非终态仍标出上次中断`() {
+        val statuses = (TaskRecordStatus.UNFINISHED + TaskRecordStatus.FINISHED).toList()
+        statuses.forEach { status ->
+            val text = historySubtitle(record(status = status))
+            assertTrue("$status 不能原样吐英文常量", !text.startsWith(status))
+        }
+        assertTrue(historySubtitle(record(status = TaskRecordStatus.RUNNING)).contains("上次中断"))
+        assertTrue(historySubtitle(record(status = TaskRecordStatus.DONE)).contains("已完成"))
+    }
+
+    @Test
+    fun `历史文案包含计数 目标 与校验结果`() {
+        val text = historySubtitle(record(status = TaskRecordStatus.INTERRUPTED).copy(okCount = 3, failedCount = 1))
+        assertTrue(text.contains("成功 3"))
+        assertTrue(text.contains("失败 1"))
+        assertTrue(text.contains("/backup"))
+        assertTrue(text.contains("校验："))
+    }
 }

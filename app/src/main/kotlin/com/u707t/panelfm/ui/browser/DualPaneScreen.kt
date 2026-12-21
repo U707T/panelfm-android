@@ -402,23 +402,25 @@ fun DualPaneScreen(
                 // 对话框关掉后底部只留一行胶囊（[TransferCapsule]）当重开入口。
                 //
                 // 自动弹出规则：
-                //  - 只对**新出现**的在传任务弹（[BrowserDialogsState.autoOpenedTaskIds] 记账），
+                //  - 只对**新出现**的在传任务弹（[BrowserController.autoOpenedTaskIds] 记账），
                 //    否则用户点「后台运行」之后每 200ms 的快照都会把它重新弹出来；
                 //  - 暂停 / 失败 / 等待冲突不主动打断：冲突有专门的冲突框，暂停和失败等用户自己叫；
                 //  - 任务列表清空时收起重开入口并清空记账。
+                // 记账在控制器上（审计 🔵7）：离开浏览页再回来时不会被清零，点过「后台运行」的
+                // 任务不会因为屏幕状态重建又被当成新任务弹一次。
                 val newRunning = ui.tasks.firstOrNull {
-                    it.state is TaskState.Running && it.id !in ds.autoOpenedTaskIds
+                    it.state is TaskState.Running && it.id !in controller.autoOpenedTaskIds
                 }
                 LaunchedEffect(newRunning?.id, ui.tasks.isEmpty()) {
                     if (ui.tasks.isEmpty()) {
                         ds.transferDialogOpen = false
-                        ds.autoOpenedTaskIds = emptySet()
+                        controller.autoOpenedTaskIds = emptySet()
                         ds.pendingAutoOpen = false
                     } else if (newRunning != null) {
                         // 记账时顺手裁掉已经不在列表里的 id：失败任务会长期留在列表，
                         // 列表可能很久都不清空，不裁就会无限增长。
                         val live = ui.tasks.mapTo(HashSet()) { it.id }
-                        ds.autoOpenedTaskIds = (ds.autoOpenedTaskIds + newRunning.id) intersect live
+                        controller.autoOpenedTaskIds = (controller.autoOpenedTaskIds + newRunning.id) intersect live
                         // 冲突框优先：必须让用户先做选择，进度框等它解决后再弹（见下一个 effect）。
                         if (ui.conflict == null) ds.transferDialogOpen = true else ds.pendingAutoOpen = true
                     }

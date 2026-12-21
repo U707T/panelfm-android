@@ -83,9 +83,12 @@ class TaskRecordCodecTest {
         val all = listOf(
             TaskRecordStatus.QUEUED, TaskRecordStatus.RUNNING, TaskRecordStatus.PAUSED,
             TaskRecordStatus.WAITING, TaskRecordStatus.DONE, TaskRecordStatus.FAILED,
-            TaskRecordStatus.CANCELLED,
+            TaskRecordStatus.CANCELLED, TaskRecordStatus.INTERRUPTED,
         )
-        assertEquals(7, all.size)
+        // 2026-12-22 审计新增 INTERRUPTED（冷启动收敛出来的终态）：必须落在终态一侧，
+        // 否则「横幅每次冷启动复现 + 历史永久多一条」两个症状都会回来。
+        assertEquals(8, all.size)
+        assertEquals(TaskRecordStatus.FINISHED, TaskRecordStatus.FINISHED + TaskRecordStatus.INTERRUPTED)
         all.forEach { status ->
             val unfinished = status in TaskRecordStatus.UNFINISHED
             val finished = status in TaskRecordStatus.FINISHED

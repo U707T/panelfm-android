@@ -483,7 +483,9 @@ private suspend fun exportApk(
                 ?: return@runCatching ExportResult("目标目录不可写：${destDir.displayPath}")
             val total = source.length()
             // 本地 / 支持 space() 的目标：写前预检，避免写到一半才发现空间不够
-            val free = runCatching { vfs.space(destDir)?.free }.getOrNull()
+            val free = runCatching { vfs.space(destDir)?.free }
+                .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                .getOrNull()
             if (free != null) {
                 exportSpaceError(total, free)?.let { return@runCatching ExportResult(it) }
             }
@@ -533,7 +535,11 @@ private suspend fun exportApk(
         } finally {
             if (isBundle) runCatching { source.delete() }
         }
-    }.getOrElse { ExportResult("提取失败：${it.message ?: it::class.java.simpleName}") }
+    }.getOrElse { e ->
+        // 写文件 / 刷新都是 suspend：取消不能被包装成「提取失败」（会把 canceled 状态显示成错误）
+        if (e is kotlinx.coroutines.CancellationException) throw e
+        ExportResult("提取失败：${e.message ?: e::class.java.simpleName}")
+    }
 }
 
 /**

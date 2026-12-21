@@ -15,8 +15,9 @@ permissions:
   contents: read
 
 # 同一 ref 互斥，但**只取消 PR 的旧任务**。
-# main 的 push 一律排队：cancel-in-progress 砍掉正在发布的 run 会留下缺 ABI 的半成品 Release，
-# 而下一个 run 的 exists 检查会看到「Release 已存在」永久跳过补传 → 只能人工删 tag + Release 才能恢复。
+# main 的 push 一律排队：cancel-in-progress 砍掉正在发布的 run 会留下缺 ABI 的半成品 Release。
+# （Release 已存在时的补传现在由下面的幂等 upsert 自愈，但「上传到一半被 SIGKILL」仍可能留下
+#   部分附件 + 与下一 run 并发写同一个 Release 的竞态，所以 main 依旧不取消。）
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -98,6 +99,9 @@ jobs:
   # ------------------------------------------------------------------ 构建 APK
   # PR：只出 debug（fork / Dependabot 拿不到 secrets，碰 release 会硬失败 → 永远红）
   # push / dispatch：debug + release；缺 keystore 时 release 依旧硬失败（禁止发 debug 签名的 release）
+  # **故意不把 lint 放进这里的 needs**：PR 的 debug APK 是手测唯一来源，lint 单独成 job 之后
+  # 环境偶发问题（SDK 下载 / sdkmanager）不该连带把 debug 产物一起废掉；apk 与 lint 并行也更快。
+  # 「lint 红不许发 Release」由 release job 的 needs: [android, lint] 保证。
   android:
     needs: [test, preview]
     runs-on: ubuntu-latest
@@ -231,16 +235,29 @@ jobs:
           PY
 
   # ------------------------------------------------------------------ 发布
-  # 仅当 app/build.gradle.kts 的 versionName 还没有对应 tag 时创建 Release
+  # 目标：versionName → tag vX.Y.Z 的**幂等**发布。
+  # · tag / Release 都不存在 → 创建（tag 钉在本 run 的 GITHUB_SHA）。
+  # · Release 已存在且 tag 就指在本 run 的提交上 → 补传附件（--clobber）+ 刷新备注与 prerelease 标记，
+  #   修掉上一次 run 被取消 / 附件缺 ABI 后「永久无法自愈」的问题。
+  # · Release 已存在但 tag 指在别的提交上 → 说明改了代码没 bump versionName，只打 ::warning:: 不发布
+  #   （不覆盖已发布版本的附件，也不因此把流水线变红）。
+  # · 只在「真要创建 Release」那一条路径上做 versionCode 单调校验（见下方 step 的 if）。
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: android
+    # 门禁放在这里而不是 android 的 needs 里：lint 红 → 不发 Release，但 debug APK 照出（PR 手测要用）。
+    # 代价是 lint 与 android 并行跑，lint 慢/失败时本次 Release 白等一场（可接受：发布本来就少）。
+    needs: [android, lint]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      # versionCode 单调校验 + 「tag 指向哪个提交」都要 git 历史与 tag ref：
+      # 默认浅克隆（depth 1、不带 tag）这两件事都做不到，会退化成「永远跳过校验」。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - uses: actions/download-artifact@v4
         with:
           name: PanelFM-apks
@@ -271,30 +288,99 @@ jobs:
           set -euo pipefail
           if out=$(gh release view "$TAG" --json tagName 2>&1); then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-          elif printf '%s' "$out" | grep -qiE 'not found|could not find'; then
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+            # 已存在时再判断「这个 tag 是否就指向本 run 的构建提交」：
+            #   相同 → 上一次 run 没发完（缺附件 / 中途取消），本次补传即可自愈；
+            #   不同 → versionName 没 bump，本次不发布（只警告），避免把新 APK 挂到旧版本的 tag 下。
+            # ⚠️ 用 show-ref --verify 判存在 + rev-list 取提交：`git rev-parse "refs/tags/x^{commit}"`
+            #    在 tag 不存在时会把参数**回显到 stdout**（exit 128），配 `|| true` 会拿到假的非空 SHA。
+            TAG_SHA=""
+            if git show-ref --verify --quiet "refs/tags/$TAG"; then
+              TAG_SHA=$(git rev-list -n 1 "refs/tags/$TAG")
+            fi
+            if [ -z "$TAG_SHA" ]; then
+              echo "upsert=false" >> "$GITHUB_OUTPUT"
+              echo "::warning::Release $TAG 已存在但本地取不到 tag 指向的提交，按「版本号未 bump」处理，本次不发布"
+            elif [ "$TAG_SHA" = "${GITHUB_SHA}" ]; then
+              echo "upsert=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "upsert=false" >> "$GITHUB_OUTPUT"
+              echo "::warning::Release $TAG 已存在且 tag 指向 ${TAG_SHA}（非本次构建的 ${GITHUB_SHA}）：versionName 未 bump，本次不发布。要发布请先改 versionName 并加 CHANGELOG 段。"
+            fi
           else
-            # 401 / 网络 / 限流不能当成「没有 Release」，否则会去创建一个已存在的 Release
-            echo "::error::查询 Release 失败：$out"
+            # 用 case 而不是 `printf | grep`：`set -o pipefail` 下 grep -q 命中即退出会让 printf 收到
+            # SIGPIPE（141），错误文案一长整条管道就变成非 0 —— 于是「Release 不存在」被误判成查询失败。
+            case "$out" in
+              *"not found"*|*"Not Found"*|*"could not find"*|*"Could not find"*)
+                echo "exists=false" >> "$GITHUB_OUTPUT"
+                # 反向的坑：Release 被手工删了、tag 还留着 → gh release create 会沿用那个旧 tag，
+                # 于是新 APK 挂到了旧版本的 tag 下。这种情况不能「创建完再说」，必须当场拦住。
+                STALE_TAG_SHA=""
+                if git show-ref --verify --quiet "refs/tags/$TAG"; then
+                  STALE_TAG_SHA=$(git rev-list -n 1 "refs/tags/$TAG")
+                fi
+                if [ -n "$STALE_TAG_SHA" ] && [ "$STALE_TAG_SHA" != "${GITHUB_SHA}" ]; then
+                  echo "::error::tag $TAG 已存在且指向 ${STALE_TAG_SHA}（本次构建是 ${GITHUB_SHA}），但 Release 不存在 —— gh release create 会沿用这个残留 tag，新 APK 将与 tag 指向的提交不一致。请先删除残留 tag（git push origin :refs/tags/$TAG）再重跑。"
+                  exit 1
+                fi
+                ;;
+              *)
+                # 401 / 网络 / 限流不能当成「没有 Release」，否则会去创建一个已存在的 Release
+                echo "::error::查询 Release 失败：$out"
+                exit 1
+                ;;
+            esac
+          fi
+      # ---- versionCode 单调校验（只在**真要创建** Release 时执行）----
+      # 为什么必须放在 exists 判断之后、且只对 exists=false 生效：
+      #   没 bump versionCode 的普通 main push（纯代码修复）里，versionName 对应的 Release **已经存在**，
+      #   本次本来就不发布 → 不该因为「历史版本号没动」把 release job 打红。这与本文件与 README
+      #   承诺的「没 bump 版本只给 ::warning::」一致。
+      #   而真要创建新 Release 时（新 versionName 首次发布），versionCode 不递增会让装了旧版的手机
+      #   拒绝覆盖安装 —— 这种只能当场硬拦。
+      # 取「上一个 tag 的 app/build.gradle.kts」而不是猜固定分支：tag 是唯一权威的历史版本号来源。
+      # 取不到上一 tag / 旧值解析不出来（首次发版、浅克隆缺 tag、tag 里没有该文件）只警告，不硬红。
+      - name: Verify versionCode is monotonic (create path only)
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          NEW_VC=$(sed -n 's/^ *versionCode = \([0-9][0-9]*\)/\1/p' app/build.gradle.kts | head -1)
+          [ -n "$NEW_VC" ] || { echo "::error::解析 versionCode 失败"; exit 1; }
+          # 从本次提交的父提交往前找最近的可达 tag。
+          PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_SHA}^" 2>/dev/null || true)
+          if [ -z "$PREV_TAG" ]; then
+            echo "::warning::找不到上一个 tag，跳过 versionCode 单调校验（首次发版 / tag 未拉取）"
+            exit 0
+          fi
+          OLD_VC=$(git show "${PREV_TAG}:app/build.gradle.kts" 2>/dev/null \
+            | sed -n 's/^ *versionCode = \([0-9][0-9]*\)/\1/p' | head -1 || true)
+          if [ -z "$OLD_VC" ]; then
+            echo "::warning::无法从 $PREV_TAG 解析 versionCode，跳过单调校验"
+            exit 0
+          fi
+          echo "versionCode：$PREV_TAG = $OLD_VC，本次 = $NEW_VC"
+          if [ "$NEW_VC" -le "$OLD_VC" ]; then
+            echo "::error::versionCode 未递增（本次 $NEW_VC <= $PREV_TAG 的 $OLD_VC），装了旧版的手机会拒绝覆盖安装"
             exit 1
           fi
-      - name: Create release
-        if: steps.check.outputs.exists == 'false'
+      # 创建（exists=false）与自愈（upsert=true）共用一段备注生成逻辑，避免两处漂移。
+      - name: Create or self-heal release
+        if: steps.check.outputs.exists == 'false' || steps.check.outputs.upsert == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
           TAG: ${{ steps.version.outputs.tag }}
+          EXISTS: ${{ steps.check.outputs.exists }}
         run: |
           set -euo pipefail
           # 版本号带 -rc 后缀 → 预发布（prerelease），与 IRIS / mp4fix 的发版约定一致
-          FLAGS=()
+          IS_RC=false
           case "$VERSION" in
-            *-rc*) FLAGS+=(--prerelease) ;;
+            *-rc*) IS_RC=true ;;
           esac
           # Release 备注 = 只放 **CHANGELOG.md 里本版本的段落**（“新增/修复”要点；不带通用说明两行）
           NOTES_FILE="release_notes.md"
           {
-            if [ ${#FLAGS[@]} -gt 0 ]; then
+            if [ "$IS_RC" = "true" ]; then
               echo "> 预发布 RC：版本号含 -rc 后缀"
               echo ""
             fi
@@ -302,10 +388,23 @@ jobs:
             echo ""
             cat section.md
           } > "$NOTES_FILE"
-          # tag 钉在本次构建的提交上：--target main 会用「运行时的 main」，main 前进后 tag 与 APK 对不上
-          gh release create "$TAG" \
-            apks/PanelFM-release-*.apk \
-            --title "PanelFM $TAG" \
-            --notes-file "$NOTES_FILE" \
-            --target "$GITHUB_SHA" \
-            "${FLAGS[@]}"
+          if [ "$EXISTS" = "true" ]; then
+            # 幂等 upsert：--clobber 覆盖同名附件、并补齐缺失的 ABI；任何一步失败都必须非 0 退出，
+            # 绝不能「静默成功」留下半个 Release（那正是上一版 exists 就整段跳过的老问题）。
+            echo "Release $TAG 已存在且 tag 指向本 run 的提交 → 幂等补传附件并刷新元数据"
+            gh release upload "$TAG" apks/PanelFM-release-*.apk --clobber \
+              || { echo "::error::上传 Release 附件失败（$TAG）"; exit 1; }
+            # 备注 + prerelease 标记一起对齐到当前 VERSION（顺带修掉历史 Release 的旧备注 / 旧标记）
+            gh release edit "$TAG" --notes-file "$NOTES_FILE" "--prerelease=$IS_RC" \
+              || { echo "::error::更新 Release 备注 / 预发布标记失败（$TAG）"; exit 1; }
+          else
+            FLAGS=()
+            if [ "$IS_RC" = "true" ]; then FLAGS+=(--prerelease); fi
+            # tag 钉在本次构建的提交上：--target main 会用「运行时的 main」，main 前进后 tag 与 APK 对不上
+            gh release create "$TAG" \
+              apks/PanelFM-release-*.apk \
+              --title "PanelFM $TAG" \
+              --notes-file "$NOTES_FILE" \
+              --target "$GITHUB_SHA" \
+              "${FLAGS[@]}"
+          fi

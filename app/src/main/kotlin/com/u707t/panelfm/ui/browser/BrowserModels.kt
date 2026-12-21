@@ -622,4 +622,6 @@ data class SpaceWarning(
     val needBytes: Long,
     val freeBytes: Long,
     val clipboardRevision: Long? = null,
+    /** 发起侧窗格：用户选「仍然继续」时据此清掉那一侧的选择集（null = 不处理选择集）。 */
+    val side: PaneSide? = null,
 )
