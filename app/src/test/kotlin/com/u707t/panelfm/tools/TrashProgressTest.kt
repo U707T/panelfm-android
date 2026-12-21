@@ -107,9 +107,12 @@ class TrashProgressTest {
         val scope = CoroutineScope(Dispatchers.IO + job)
         var cancelled = false
         val deferred = scope.async {
-            svc.moveToTrashDetailed(listOf(localUri(first), localUri(batch))) { _, _, name ->
-                // 第一条搬完之后取消：下一轮 ensureActive() 必须立刻抛 CancellationException
-                if (!cancelled && name == first.name) {
+            svc.moveToTrashDetailed(listOf(localUri(first), localUri(batch))) { doneCount, _, _ ->
+                // 取消点用「已处理条目数」判定，而不是名字：首帧上报的 done=0，
+                // 第一条搬完后的收尾上报 done=1（同卷 rename 路径只在收尾报一次），
+                // 于是取消必然落在第一条已完成、第二条尚未开始的边界上 —— 不再与
+                // 「移动是否已经落盘」赛跑（v2.10.1 CI 曾因按名字判定而偶发失败）。
+                if (!cancelled && doneCount >= 1) {
                     cancelled = true
                     job.cancel()
                 }

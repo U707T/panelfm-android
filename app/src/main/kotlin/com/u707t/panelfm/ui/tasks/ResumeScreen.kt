@@ -73,7 +73,10 @@ fun ResumeScreen(container: AppContainer, onBack: () -> Unit) {
     // 活跃任务（含状态变化：taskEvents 会在任一任务状态变化时发射）。
     // 用它把「正在传的断点」标出来 —— 这类记录的 .part 正被引擎握着锁写，
     // 删记录会卡在目标目录锁上（审计 🟡，见 ResumeActivity.kt 的说明）。
-    val engineTasks by container.engine.taskEvents.collectAsState(initial = container.engine.tasks.value)
+    // 首帧用空列表：`tasks.value` 在组合期读取会触发 lint 的 StateFlowValueCalledInComposition 错误
+    // （v2.10.1 CI 抓到）。`taskEvents` 是 StateFlow，订阅后立刻发射当前值，所以这一帧的差异只有
+    // 「刚进入页面时短暂不显示『传输中』角标」，不影响任何写入判定。
+    val engineTasks by container.engine.taskEvents.collectAsState(initial = emptyList())
     val inFlight = remember(engineTasks) {
         inFlightCoordinates(
             engineTasks.filter { it.state.value.isActive }

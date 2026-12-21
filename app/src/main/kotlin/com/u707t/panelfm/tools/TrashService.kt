@@ -364,6 +364,11 @@ class TrashService(
                             return@forEachIndexed advanceAll(src.name)
                         }
 
+                        // 复制阶段按「已写出的条目」推进 done（见 copyTreeProgress 的回调）。
+                        // 同卷 rename 路径没有逐条目回调，所以要在收尾补上本条的条目数 ——
+                        // 否则成功删除的项从不增加 done，进度条只会在跳过/失败时才动
+                        // （v2.10.1 CI 用「取消落在下一条目」的用例抓到这一点）。
+                        val doneBeforeCopy = done
                         val copied = copyTreeProgress(src, dest) { copiedEntry ->
                             done++
                             report(copiedEntry.name)
@@ -396,6 +401,8 @@ class TrashService(
                             // 副本完整可还原，只是原处可能留了残余：计数给 UI，不删副本
                             cleanupFailed++
                         }
+                        val copiedChildren = done - doneBeforeCopy
+                        done += if (itemCount > 0) (itemCount - copiedChildren).coerceAtLeast(0) else 1
                         report(src.name)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         if (!published) {
