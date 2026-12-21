@@ -121,3 +121,13 @@ v2.10.0 是一次全仓审计，但仍有**从未逐行读过**的边角（浏�
 - 回收站行点击改为确认框；断点页里“传输中”的记录不能删除。
 - 安装确认在后台时通过通知提示，点击后才拉起系统界面。
 - 权限修改提示改为「已提交」，实际结果以服务器返回为准。
+
+## 发布过程中 CI 抓到并修掉的三处
+
+本机没有 Android SDK 与 lint，下面三条只有真实 CI 能发现，记录在这里作为「本地静态检查不够」的证据：
+
+| 现象 | 真因 | 处置 |
+|---|---|---|
+| `:app:compileDebugKotlin` 失败：`Unresolved reference 'Dp'` / `'role'` | 提交前用来清理重复 import 的脚本按**大小写不敏感**去重，把 `androidx.compose.ui.unit.Dp`（与 `dp`）和 `semantics.role`（与 `Role`）当成重复删掉了 | 补回两行 import（提交 `1fb589e`） |
+| lint 报 `StateFlowValueCalledInComposition`（ResumeScreen:76） | 断点页用 `collectAsState(initial = tasks.value)` 在组合期读了 `StateFlow.value` | 首帧改空列表（`taskEvents` 订阅后立即发射当前值） |
+| `TrashProgressTest > 取消在下一个条目生效…` 偶发失败 | 测试按「回调里的名字 == 第一条」触发取消，而首帧上报也叫这个名；是否已经搬完取决于时序 | 生产侧补上同卷 rename 路径漏掉的 `done` 推进（成功项此前不进进度），测试改用「已处理条目数 ≥ 1」判定取消点 |
