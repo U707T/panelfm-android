@@ -288,7 +288,8 @@ class SmbVfs(
         if (cfg.allowAdminWrite) return
         throw VfsException.Permission(
             "管理共享 $shareName 默认只读：为避免误删系统盘，请改用单独创建的共享（如 public / media）" +
-                "，或在连接选项里填 ${SmbConfig.OPT_ALLOW_ADMIN_WRITE}=true 打开写入" +
+                "，或在连接编辑页的 SMB 设置里打开「允许写入管理共享」" +
+                "（等效连接选项 ${SmbConfig.OPT_ALLOW_ADMIN_WRITE}=true）" +
                 (uri?.let { "（${it.displayPath}）" } ?: ""),
         )
     }
@@ -957,8 +958,11 @@ class SmbVfs(
         override suspend fun abort() {
             finished = true
             stream.release()
+            val (shareName, partPath) = partRel
+            // 管理共享只读护栏同样覆盖 abort：写入在 openWrite 就被拒时 part 并不存在，
+            // 这里无条件 rm 会删掉共享里同名的既有文件（护栏旁路的写操作）。
+            if (!cfg.allowAdminWrite && isSmbAdminShare(shareName)) return
             withContext(env.dispatchers.vfs) {
-                val (shareName, partPath) = partRel
                 runCatching { shareByName(shareName).rm(partPath) }
             }
         }

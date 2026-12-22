@@ -34,6 +34,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.DefaultGateway
+import com.u707t.panelfm.core.common.Logx
 import com.u707t.panelfm.core.model.ConnectionConfig
 import com.u707t.panelfm.core.model.ConnectionType
 import com.u707t.panelfm.core.ui.HSeparator
@@ -42,6 +43,7 @@ import com.u707t.panelfm.core.ui.MtScreenTopBar
 import com.u707t.panelfm.core.ui.safeAreaPadding
 import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.sftp.SshKeys
+import com.u707t.panelfm.heldConnectionKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -333,7 +335,19 @@ fun ConnectionEditScreen(
                         return@launch
                     }
                     if (editing.sessionKey != config.sessionKey || oldSecret != secret) {
+                        val wasMounted = container.mountedOf(heldConnectionKey(editing)) != null
                         container.disconnectConnection(editing)
+                        // 选项改动（例如打开「允许写入管理共享」）会换会话键并断开旧会话，
+                        // 而窗格仍指向旧会话：改完立刻删除 / 改名会先报「会话不可用」，再靠
+                        // 现有路径重连。这里后台按新配置重开，尽量让改完即可直接操作；
+                        // 失败不拦保存（窗格下一次操作仍会走原有的自恢复路径）。
+                        if (wasMounted) {
+                            container.scope.launch {
+                                runCatching { container.openConnection(config) }.onFailure {
+                                    Logx.w("ConnectionEdit", "选项变更后重开会话失败：${config.name}", it)
+                                }
+                            }
+                        }
                     }
                 } else {
                     val id = withContext(Dispatchers.IO) {

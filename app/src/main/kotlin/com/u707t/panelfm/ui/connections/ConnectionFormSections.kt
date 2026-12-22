@@ -315,6 +315,17 @@ internal fun SmbSection(state: ConnectionEditState) {
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
+    // 管理共享（C$/D$/ADMIN$）默认只读的出口：core 的护栏读的正是这个连接选项，
+    // 没有这个开关，用户在错误提示里被告知「填 smbAllowAdminWrite=true」却无处可填。
+    SwitchRow("允许写入管理共享（C$ / D$ / ADMIN$）", state.smbAdminWrite) {
+        state.smbAdminWrite = it
+    }
+    Text(
+        "默认关闭：管理共享直接对应服务器的系统盘，打开后删除 / 改名会真的作用在服务器上。" +
+            "写入普通共享（如 public / media）不需要这个开关。",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 /** S3：Region、Bucket、下载域名、path-style。 */

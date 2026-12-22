@@ -118,6 +118,16 @@ internal class ConnectionEditState(
     var smbDomain by mutableStateOf(existing?.option(SmbConfig.OPT_DOMAIN).orEmpty())
     var smbShare by mutableStateOf(existing?.option(SmbConfig.OPT_SHARE).orEmpty())
 
+    /**
+     * 允许写入管理共享（`C$` / `D$` / `ADMIN$`），默认关闭。
+     *
+     * 回填必须按 core 的读口径（`1/true/yes/on` 都算打开，见 [smbAdminWriteEnabled]）：
+     * 只认 `"true"` 会把库里手填 `smbAllowAdminWrite=1` 的连接显示成关闭，保存一次就丢键。
+     */
+    var smbAdminWrite by mutableStateOf(
+        smbAdminWriteEnabled(existing?.option(SmbConfig.OPT_ALLOW_ADMIN_WRITE))
+    )
+
     // ---------------- S3
     var s3Region by mutableStateOf(existing?.option(S3Config.OPT_REGION) ?: "us-east-1")
     var s3PathStyle by mutableStateOf(
@@ -189,6 +199,8 @@ internal class ConnectionEditState(
         if (type == ConnectionType.SMB) {
             if (smbDomain.isNotBlank()) put(SmbConfig.OPT_DOMAIN, smbDomain.trim())
             if (smbShare.isNotBlank()) put(SmbConfig.OPT_SHARE, smbShare.trim())
+            // 关闭时不写键（缺省即 false）：不给 options_json 留无意义的 "false"
+            smbAdminWriteOptionValue(smbAdminWrite)?.let { put(SmbConfig.OPT_ALLOW_ADMIN_WRITE, it) }
         }
         if (type == ConnectionType.S3) {
             put(S3Config.OPT_REGION, s3Region.trim().ifBlank { "us-east-1" })

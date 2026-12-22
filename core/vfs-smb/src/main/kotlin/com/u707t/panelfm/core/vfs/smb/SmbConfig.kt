@@ -38,8 +38,13 @@ data class SmbConfig(
             allowAdminWrite = optionFlag(config.option(OPT_ALLOW_ADMIN_WRITE)),
         )
 
-        /** 选项解析：`1/true/yes/on`（大小写不敏感）= 打开；其余（含未填）= 关闭。 */
-        internal fun optionFlag(value: String?): Boolean = when (value?.trim()?.lowercase()) {
+        /**
+         * 选项解析：`1/true/yes/on`（大小写不敏感）= 打开；其余（含未填）= 关闭。
+         *
+         * 公开给 app 侧（连接编辑页的复选框回填）直接复用：两处各写一份 token 表，
+         * 改了一边另一边会静默不一致，正是「库里写 1、界面显示关闭、保存丢键」的成因。
+         */
+        fun optionFlag(value: String?): Boolean = when (value?.trim()?.lowercase()) {
             "1", "true", "yes", "on" -> true
             else -> false
         }

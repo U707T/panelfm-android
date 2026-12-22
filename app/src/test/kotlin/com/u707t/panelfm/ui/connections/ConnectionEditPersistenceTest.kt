@@ -5,9 +5,12 @@ import com.u707t.panelfm.core.model.ConnectionType
 import com.u707t.panelfm.core.vfs.sftp.SftpAuth
 import com.u707t.panelfm.core.vfs.sftp.SftpConfig
 import com.u707t.panelfm.core.vfs.sftp.SftpSecrets
+import com.u707t.panelfm.core.vfs.smb.SmbConfig
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -79,5 +82,64 @@ class ConnectionEditPersistenceTest {
         val existing = ConnectionConfig(id = 4, type = ConnectionType.SFTP, name = "box", host = "box.lan")
         val state = ConnectionEditState(existing, "pw", null, null, null)
         assertEquals("pw", SftpSecrets.parse(state.buildSecret()).password)
+    }
+
+    // ---------------------------------------------------------------- 管理共享写入开关（v3.0.0）
+
+    @Test
+    fun `SMB 管理共享写入开关随连接保存并可回填`() {
+        val existing = ConnectionConfig(
+            id = 9,
+            type = ConnectionType.SMB,
+            name = "win",
+            host = "win.lan",
+            options = mapOf(SmbConfig.OPT_ALLOW_ADMIN_WRITE to "yes"),
+        )
+        val state = ConnectionEditState(existing, null, null, null, null)
+        assertTrue("库里写 yes 也要回填成打开", state.smbAdminWrite)
+        assertEquals("true", state.buildConfig().option(SmbConfig.OPT_ALLOW_ADMIN_WRITE))
+    }
+
+    @Test
+    fun `SMB 管理共享默认关闭且关闭时不落键`() {
+        val existing = ConnectionConfig(id = 10, type = ConnectionType.SMB, name = "win", host = "win.lan")
+        val state = ConnectionEditState(existing, null, null, null, null)
+        assertFalse(state.smbAdminWrite)
+        assertNull(state.buildConfig().option(SmbConfig.OPT_ALLOW_ADMIN_WRITE))
+    }
+
+    @Test
+    fun `SMB 关掉管理共享写入后保存会移除旧键`() {
+        val existing = ConnectionConfig(
+            id = 12,
+            type = ConnectionType.SMB,
+            name = "win",
+            host = "win.lan",
+            options = mapOf(
+                SmbConfig.OPT_ALLOW_ADMIN_WRITE to "1",
+                SmbConfig.OPT_SHARE to "C$",
+            ),
+        )
+        val state = ConnectionEditState(existing, null, null, null, null)
+        assertTrue("库里写 1 应回填成打开", state.smbAdminWrite)
+        state.smbAdminWrite = false
+        val saved = state.buildConfig()
+        // 必须整键消失：DAO 是整份 options_json 覆盖写，不能留下旧的 "1" 继续生效
+        assertNull(saved.option(SmbConfig.OPT_ALLOW_ADMIN_WRITE))
+        assertEquals("其他 SMB 选项不受影响", "C$", saved.option(SmbConfig.OPT_SHARE))
+    }
+
+    @Test
+    fun `非 SMB 连接不会写管理共享键且清掉历史残留`() {
+        val existing = ConnectionConfig(
+            id = 11,
+            type = ConnectionType.WEBDAV,
+            name = "nas",
+            host = "nas.lan",
+            options = mapOf(SmbConfig.OPT_ALLOW_ADMIN_WRITE to "true"),
+        )
+        val state = ConnectionEditState(existing, null, null, null, null)
+        state.smbAdminWrite = true // 表单值即便为真，非 SMB 也绝不落键
+        assertNull(state.buildConfig().option(SmbConfig.OPT_ALLOW_ADMIN_WRITE))
     }
 }

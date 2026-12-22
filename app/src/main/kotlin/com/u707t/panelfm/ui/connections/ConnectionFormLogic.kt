@@ -1,6 +1,7 @@
 package com.u707t.panelfm.ui.connections
 
 import com.u707t.panelfm.core.model.ConnectionType
+import com.u707t.panelfm.core.vfs.smb.SmbConfig
 
 /**
  * 连接表单的纯逻辑（可单测）：协议切换时字段怎么迁移、SMB 的两处共享名怎么校验。
@@ -130,3 +131,23 @@ internal fun connStatusTone(text: String): ConnStatusTone = when {
         ConnStatusTone.SUCCESS
     else -> ConnStatusTone.NEUTRAL
 }
+
+// ================================================================================================
+// SMB 管理共享写入（v3.0.0）：承诺「可在连接里打开 smbAllowAdminWrite」必须有真实入口
+// ================================================================================================
+
+/**
+ * 读口径：`SmbConfig.OPT_ALLOW_ADMIN_WRITE` 的值是否表示「打开」。
+ *
+ * 直接委托 core 的 `SmbConfig.optionFlag`（`1 / true / yes / on`，大小写不敏感），
+ * 不再镜像一份 token 表：镜像版一旦与 core 漂移，就是「库里写 1、界面显示关闭、保存丢键」。
+ */
+internal fun smbAdminWriteEnabled(optionValue: String?): Boolean = SmbConfig.optionFlag(optionValue)
+
+/**
+ * 写口径：只在打开时写 `"true"`，关闭时**不写**（缺省即 false）。
+ *
+ * 不写 `"false"` 是刻意的：`SmbConfig` 的默认值就是 false，写死 `"false"` 只会让
+ * `options_json` 里多出一条无意义的键，也让「以后把默认改成 true」这类调整失去空间。
+ */
+internal fun smbAdminWriteOptionValue(enabled: Boolean): String? = if (enabled) "true" else null
