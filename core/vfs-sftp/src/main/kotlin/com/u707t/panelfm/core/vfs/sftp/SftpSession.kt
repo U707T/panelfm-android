@@ -50,6 +50,23 @@ internal class SftpSession(
     private var jumpSession: ClientSession? = null
     private var jumpTracker: ExplicitPortForwardingTracker? = null
 
+    /**
+     * 关闭标志。`close()` 与 `connectBlocking()` 之间没有互斥：关闭瞬间正在建连的一方
+     * 可能把刚握好的一整代连接发布到字段里，随后再没人负责关闭（泄漏连接 + 会话永不回收）。
+     * 发布字段前检查这个标志，已关闭就走清理分支。`connect()` 会先把它复位（允许显式重连）。
+     */
+    @Volatile
+    private var closed = false
+
+    /**
+     * 通道恢复可用时的回调（owner 用它把会话状态从 `Error` 置回 `Ready`）。
+     *
+     * 会话层自己没有 `VfsState`：凭据 / 通道级故障会让上层进入 Error，而隐式重连成功后
+     * 状态若停在 Error，顶部会一直显示「断开」。
+     */
+    @Volatile
+    var onChannelReady: (() -> Unit)? = null
+
     private val connectMutex = Mutex()
     val metaMutex = Mutex()
 
@@ -80,16 +97,21 @@ internal class SftpSession(
 
     suspend fun connect() {
         connectMutex.withLock {
-            if (session?.isOpen == true && metaClient != null) return
+            // 允许 close() 后显式重连（与 FTP/WebDAV 的「关闭即可下次重建」一致）
+            closed = false
+            // 复用判据必须包含元数据 channel：SSH 会话活着但 channel 已死时，
+            // 旧实现会一直把死 channel 发给上层（每次操作都报网络错误，且不会自愈）。
+            if (session?.isOpen == true && metaClient?.isOpen == true) return
             withContext(env.dispatchers.vfs) { connectBlocking() }
         }
     }
 
     private fun connectBlocking() {
-        if (session?.isOpen == true && metaClient != null) return
+        if (closed) throw VfsException.Network(VfsException.Network.Kind.DISCONNECTED, "SFTP 会话已关闭")
+        if (session?.isOpen == true && metaClient?.isOpen == true) return
         // Dispose any stale generation before retrying. New resources below remain local
         // until authentication and SFTP channel creation have all succeeded.
-        close()
+        closeResources()
 
         val timeout = Duration.ofMillis(cfg.timeoutMs)
         var targetHost = cfg.host
@@ -200,12 +222,16 @@ internal class SftpSession(
             ownedMetaClient = SftpClientFactory.instance().createSftpClient(s)
             Logx.i("SftpSession", "connected ${cfg.user}@${cfg.host}:${cfg.port} (${cfg.auth})")
 
+            // 发布前最后一道检查：close() 与 connectBlocking 之间没有互斥，
+            // 关闭瞬间发布字段会让一整代连接既不在字段里、也没人负责关（泄漏）。
+            if (closed) throw VfsException.Network(VfsException.Network.Kind.DISCONNECTED, "SFTP 会话已关闭")
             jumpClient = ownedJumpClient
             jumpSession = ownedJumpSession
             jumpTracker = ownedJumpTracker
             sshClient = ownedClient
             session = ownedSession
             metaClient = ownedMetaClient
+            channelReady()
         } catch (e: Exception) {
             runCatching { ownedMetaClient?.close() }
             runCatching { ownedSession?.close(true) }
@@ -219,20 +245,39 @@ internal class SftpSession(
 
     suspend fun meta(): SftpClient {
         connect()
-        return metaClient ?: throw VfsException.Network(VfsException.Network.Kind.DISCONNECTED, "SFTP 会话已关闭")
+        val client = metaClient ?: throw VfsException.Network(VfsException.Network.Kind.DISCONNECTED, "SFTP 会话已关闭")
+        channelReady()
+        return client
     }
 
     /** 传输用新 channel（同一个 SSH 会话，互不阻塞） */
     suspend fun newChannel(): SftpClient {
         connect()
         val s = session ?: throw VfsException.Network(VfsException.Network.Kind.DISCONNECTED, "SFTP 会话已关闭")
-        return withContext(Dispatchers.IO) { SftpClientFactory.instance().createSftpClient(s) }
+        val channel = withContext(Dispatchers.IO) { SftpClientFactory.instance().createSftpClient(s) }
+        channelReady()
+        return channel
+    }
+
+    /**
+     * 通道恢复可用 → 通知 owner 把会话状态从 Error 置回 Ready（与读流 `markStreamSuccess` 同款）。
+     *
+     * 会话层自己没有 `VfsState`，所以用回调；owner 在构造时接上。
+     */
+    private fun channelReady() {
+        runCatching { onChannelReady?.invoke() }
     }
 
     /** 会话层错误 → 统一异常（连接阶段没有目标路径，状态码口径见 [sftpSessionFailure]）。 */
     private fun mapError(e: Exception, prefix: String): VfsException = sftpSessionFailure(e, prefix)
 
     override fun close() {
+        closed = true
+        closeResources()
+    }
+
+    /** 只释放资源、不置 [closed]：`connectBlocking` 丢弃旧一代时用，避免自锁。 */
+    private fun closeResources() {
         runCatching { metaClient?.close() }
         runCatching { session?.close(true) }
         runCatching { sshClient?.stop() }

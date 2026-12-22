@@ -23,6 +23,8 @@ import com.u707t.panelfm.core.vfs.VirtualFileSystem
 import com.u707t.panelfm.core.vfs.deleteTolerant
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.apache.sshd.sftp.client.SftpClient
@@ -70,7 +72,10 @@ class SftpVfs(
     private val _state = MutableStateFlow<VfsState>(VfsState.Idle)
     override val state: StateFlow<VfsState> = _state
 
-    private val session = SftpSession(cfg, env, hostKeys)
+    private val session = SftpSession(cfg, env, hostKeys).also { s ->
+        // 通道恢复可用（隐式重连成功）→ 把会话状态从 Error 置回 Ready
+        s.onChannelReady = ::markStreamSuccess
+    }
 
     /**
      * 元数据锁的等待上限（毫秒）= 会话数据面空闲读超时 + [META_WAIT_GRACE_MS]。
@@ -215,6 +220,8 @@ class SftpVfs(
                 try {
                     client.mkdir(uri.path)
                 } catch (e: SftpException) {
+                    // 目录已存在：v3 上同样是 SSH_FX_FAILURE，探一次给出 Conflict（与 touch 同口径）
+                    sftpExistingConflict(e.status, uri, existsQuietly(client, uri.path))?.let { throw it }
                     throw mapSftp(e, uri)
                 }
             }
@@ -230,6 +237,11 @@ class SftpVfs(
                         SftpClient.OpenMode.Write, SftpClient.OpenMode.Create, SftpClient.OpenMode.Exclusive,
                     )).use { }
                 } catch (e: Exception) {
+                    // 同名已存在在 v3 上表现为 SSH_FX_FAILURE：先探一次，明确报冲突
+                    //（否则用户看到的是「服务器拒绝了该操作」，不知道该改名还是该删除）
+                    (e as? SftpException)?.let { sftp ->
+                        sftpExistingConflict(sftp.status, uri, existsQuietly(channel, uri.path))?.let { throw it }
+                    }
                     throw mapSftp(e, uri)
                 }
             }
@@ -251,20 +263,38 @@ class SftpVfs(
             val children = try { client.readDir(uri.path).toList() } catch (e: Exception) { throw mapSftp(e, uri) }
             for (child in children) {
                 if (child.filename == "." || child.filename == "..") continue
+                // 递归删除没有挂起点时，取消要等到整棵树删完才生效（大目录能删几十秒）。
+                // 语义保持不变：中断即「剩下没删」，已删的不会回滚。
+                currentCoroutineContext().ensureActive()
                 deleteRecursive(client, uri.child(child.filename))
             }
+            currentCoroutineContext().ensureActive()
             runCatching { client.rmdir(uri.path) }.getOrElse { throw mapSftp(it as? Exception ?: IOException("rmdir 失败"), uri) }
         } else {
+            currentCoroutineContext().ensureActive()
             runCatching { client.remove(uri.path) }.getOrElse { throw mapSftp(it as? Exception ?: IOException("remove 失败"), uri) }
         }
     }
 
+    /**
+     * 重命名 / 同协议移动。
+     *
+     * **v3 上的覆盖保护是 best-effort（R2 边界，已按复核记录在案）**：先 `lstat` 目标再 `rename`，
+     * 两步之间如果目标被创建，v3 的 POSIX rename 会**静默覆盖**它。要彻底消除这个 TOCTOU，
+     * 需要服务端提供「条件 rename」（SFTP 协议没有），所以 `writeFileAtomically` 的「绝不覆盖」
+     * 在 v3 上只能保证「扫描时刻目标不存在」，无法做到原子。
+     */
     override suspend fun rename(from: VfsUri, to: VfsUri): Boolean = withMeta {
         val client = session.meta()
         withContext(env.dispatchers.vfs) {
             try {
+                // v3 的 RENAME 是 POSIX rename：目标已存在会被**静默覆盖**，与本仓「宁可报冲突」的口径相反。
+                // v5+ 不带 Overwrite 时服务端会拒绝，这里统一先探目标，两边口径一致。
+                if (existsQuietly(client, to.path)) throw VfsException.Conflict(to)
                 client.rename(from.path, to.path)
                 true
+            } catch (e: VfsException) {
+                throw e
             } catch (e: SftpException) {
                 throw mapSftp(e, from)
             }
@@ -322,18 +352,14 @@ class SftpVfs(
 
     // ------------------------------------------------------------------ 错误映射
 
-    private fun mapSftp(e: Exception, uri: VfsUri): VfsException {
-        // 状态码有明确语义时按协议口径（不存在 / 没权限 / 冲突 / 空间不足）
-        (e as? SftpException)?.let { sftpStatusFailure(it.status, uri)?.let { failure -> return failure } }
-        return when (e) {
-            is VfsException -> e
-            is IOException -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, e.message ?: "SFTP 错误", e)
-            else -> VfsException.ProtocolError(e.message ?: "SFTP 错误", e)
-        }
-    }
+    private fun mapSftp(e: Exception, uri: VfsUri): VfsException = sftpErrorFor(e, uri)
+
+    /** 目标是否已存在（探测失败按「不存在」处理，让真正的操作去报错）。 */
+    private fun existsQuietly(client: SftpClient, path: String): Boolean =
+        runCatching { client.lstat(path) }.isSuccess
 
     /** 读流失败 → 会话 [VfsState.Error]（只对网络类失败；认证 / 配额 / 不存在不动会话状态）。 */
-    private fun publishReadFailure(failure: VfsException) {
+    private fun publishStreamFailure(failure: VfsException) {
         if (failure !is VfsException.Network) return
         _state.value = VfsState.Error(
             failure.message?.takeIf { it.isNotBlank() } ?: failure.userMessage,
@@ -341,7 +367,7 @@ class SftpVfs(
     }
 
     /** 读到字节 → 从 Error 恢复 Ready（Idle / Connecting 保持不变）。 */
-    private fun markReadSuccess() {
+    private fun markStreamSuccess() {
         if (_state.value is VfsState.Error) _state.value = VfsState.Ready
     }
 
@@ -374,7 +400,7 @@ class SftpVfs(
             }
             if (n > 0) {
                 pos += n
-                markReadSuccess()
+                markStreamSuccess()
             }
             return n
         }
@@ -395,13 +421,13 @@ class SftpVfs(
             } catch (e: Exception) {
                 throw readFailure(e)
             }
-            if (bytes.isNotEmpty()) markReadSuccess()
+            if (bytes.isNotEmpty()) markStreamSuccess()
             return bytes
         }
 
         /** 读异常归一 + 同步会话状态（状态码语义 / 认证 / 配额等原样保留）。 */
         private fun readFailure(e: Exception): VfsException =
-            sftpReadFailure(e, uri).also { publishReadFailure(it) }
+            sftpReadFailure(e, uri).also { publishStreamFailure(it) }
 
         private suspend fun ensureOpen() {
             if (handle != null) return
@@ -448,12 +474,22 @@ class SftpVfs(
         override val resumable: Resumability get() = Resumability.RANGE
 
         override suspend fun write(buffer: ByteArray, offset: Int, length: Int) {
-            ensureOpen()
-            withContext(env.dispatchers.vfs) {
-                channel!!.write(handle!!, written, buffer, offset, length)
+            try {
+                ensureOpen()
+                withContext(env.dispatchers.vfs) {
+                    channel!!.write(handle!!, written, buffer, offset, length)
+                }
+            } catch (e: Exception) {
+                // 裸调用时断链的英文 socket 原文会直出 UI，且会话状态仍写着「就绪」
+                throw writeFailure(e)
             }
             written += length
+            markStreamSuccess()
         }
+
+        /** 写流异常归一 + 同步会话状态（与读侧同一套口径，只是文案前缀是「写入中断」）。 */
+        private fun writeFailure(e: Exception): VfsException =
+            sftpWriteFailure(e, target).also { publishStreamFailure(it) }
 
         override suspend fun flush() = Unit
 
@@ -466,7 +502,7 @@ class SftpVfs(
                 withContext(env.dispatchers.vfs) {
                     checkNotNull(handle).close()
                     handle = null
-                    ch.rename(partUri.path, target.path, SftpClient.CopyMode.Overwrite)
+                    ch.renameOverwrite(partUri.path, target.path)
                 }
                 finished = true
             } catch (e: Exception) {
@@ -587,16 +623,127 @@ internal fun sftpStatusFailure(status: Int, uri: VfsUri): VfsException? =
  * [VfsException.Network.Kind.TIMEOUT]，其余 IO → UNREACHABLE，文案「读取中断：…，可重试」；
  * 非 IO 的意外异常 → 协议错误（不冒充网络问题）。
  */
-internal fun sftpReadFailure(e: Exception, uri: VfsUri): VfsException {
+internal fun sftpReadFailure(e: Exception, uri: VfsUri): VfsException = sftpStreamFailure(e, uri, "读取中断")
+
+/**
+ * 写流异常 → 同一套口径（文案前缀换成「写入中断」；审计 🟡4）。
+ *
+ * 旧实现 `channel.write(...)` 裸调用：断链时英文 socket 原文直出 UI，会话状态还写着「就绪」。
+ */
+internal fun sftpWriteFailure(e: Exception, uri: VfsUri): VfsException = sftpStreamFailure(e, uri, "写入中断")
+
+/** 读 / 写流异常的公共实现：取消透传、已有语义保留、超时归 TIMEOUT、其它 IO 归 UNREACHABLE。 */
+private fun sftpStreamFailure(e: Exception, uri: VfsUri, action: String): VfsException {
     if (e is kotlinx.coroutines.CancellationException) throw e
     if (e is VfsException) return e
     if (e is SftpException) sftpStatusFailure(e.status, uri)?.let { return it }
     val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
     if (e is java.net.SocketTimeoutException || detail.contains("timed out", ignoreCase = true)) {
-        return VfsException.Network(VfsException.Network.Kind.TIMEOUT, "读取中断：$detail，可重试", e)
+        return VfsException.Network(VfsException.Network.Kind.TIMEOUT, "$action：$detail，可重试", e)
     }
     if (e is IOException) {
-        return VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "读取中断：$detail，可重试", e)
+        return VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "$action：$detail，可重试", e)
     }
-    return VfsException.ProtocolError("读取中断：$detail", e)
+    return VfsException.ProtocolError("$action：$detail", e)
+}
+
+/**
+ * 状态码 → 可读名字（错误文案用）。
+ *
+ * `SSH_FX_FAILURE` 是「服务器拒绝了这个操作」的通用状态（touch 重名 / mkdir 已存在 /
+ * rmdir 非空 / rename 拒绝覆盖都会命中），旧实现把它当 IOException 归成网络错误，
+ * 用户看到「无法访问该地址」只会去查网络。
+ */
+internal fun sftpStatusName(status: Int): String = when (status) {
+    SftpConstants.SSH_FX_OK -> "SSH_FX_OK"
+    SftpConstants.SSH_FX_EOF -> "SSH_FX_EOF"
+    SftpConstants.SSH_FX_NO_SUCH_FILE -> "SSH_FX_NO_SUCH_FILE"
+    SftpConstants.SSH_FX_PERMISSION_DENIED -> "SSH_FX_PERMISSION_DENIED"
+    SftpConstants.SSH_FX_FAILURE -> "SSH_FX_FAILURE"
+    SftpConstants.SSH_FX_NO_CONNECTION -> "SSH_FX_NO_CONNECTION"
+    SftpConstants.SSH_FX_CONNECTION_LOST -> "SSH_FX_CONNECTION_LOST"
+    SftpConstants.SSH_FX_OP_UNSUPPORTED -> "SSH_FX_OP_UNSUPPORTED"
+    else -> "SSH_FX status=$status"
+}
+
+/**
+ * SFTP 文件操作的异常归类（`SftpVfs.mapSftp` 的实现，抽成顶层便于单测）。
+ *
+ * 顺序很重要：
+ *  1. 已是 [VfsException] → 原样（认证 / 配额 / 冲突等语义不能被改写）；
+ *  2. 有专用语义的状态码 → 协议口径（不存在 / 没权限 / 冲突 / 空间不足）；
+ *  3. **连接层状态码**（`SSH_FX_CONNECTION_LOST` / `SSH_FX_NO_CONNECTION`）→ 断链、可重试（审计 R1）；
+ *  4. 其余状态码（典型 `SSH_FX_FAILURE`）→ 「服务器拒绝了该操作」（不是网络错误）；
+ *  5. 非状态码的 IO → 网络错误；其它 → 协议错误。
+ */
+internal fun sftpErrorFor(e: Exception, uri: VfsUri): VfsException {
+    if (e is VfsException) return e
+    (e as? SftpException)?.let { sftp ->
+        sftpStatusFailure(sftp.status, uri)?.let { return it }
+        // 连接层状态码是断链（可重试），不是「服务器拒绝」
+        sftpConnectionLostFailure(sftp.status, sftp.message, sftp)?.let { return it }
+        // 其余状态码 = 服务器**明确拒绝**了这个操作，不是「网络不通」。
+        return sftpServerRefusal(sftp.status, uri, sftp)
+    }
+    return when (e) {
+        is IOException -> VfsException.Network(VfsException.Network.Kind.UNREACHABLE, e.message ?: "SFTP 错误", e)
+        else -> VfsException.ProtocolError(e.message ?: "SFTP 错误", e)
+    }
+}
+
+/**
+ * `touch` / `mkdir` 的失败归类：**SSH_FX_FAILURE + 目标确实存在 → Conflict**（审计 🟡3）。
+ *
+ * 为什么要额外探测：OpenSSH（v3）对「已存在」只回通用的 `SSH_FX_FAILURE`（不像 MINA / v4+
+ * 会回 `SSH_FX_FILE_ALREADY_EXISTS`），不探测就只剩「服务器拒绝了该操作」，
+ * 用户不知道该改名还是该删除。
+ *
+ * @return `null` = 不是「已存在」场景，调用方继续走 [sftpErrorFor] 的通用口径
+ */
+internal fun sftpExistingConflict(status: Int, uri: VfsUri, targetExists: Boolean): VfsException? =
+    if (status == SftpConstants.SSH_FX_FAILURE && targetExists) VfsException.Conflict(uri) else null
+
+/**
+ * SSH 状态码 → 「服务器拒绝了这个操作」异常（**不是网络错误**；审计 🟡3）。
+ *
+ * `SSH_FX_FAILURE` 是通用拒绝：touch 重名 / mkdir 已存在 / rmdir 非空 / rename 拒绝覆盖都会命中。
+ * 旧实现把它当 IOException 归成 `Network(UNREACHABLE)`，用户看到「无法访问该地址」，
+ * 于是去查网络 / 换 Wi-Fi，而真正要做的可能是改名或先删目标。
+ *
+ * 注意：`SSH_FX_CONNECTION_LOST` / `SSH_FX_NO_CONNECTION` 是**断链**，不走这里
+ * （见 [sftpConnectionLostFailure]）。
+ */
+internal fun sftpServerRefusal(status: Int, uri: VfsUri, cause: Throwable? = null): VfsException =
+    VfsException.Io("SFTP 服务器拒绝了该操作（${sftpStatusName(status)}）：${uri.displayPath}", cause)
+
+/**
+ * 连接层状态码 → 可重试的网络错误（审计 R1）。
+ *
+ * `SSH_FX_CONNECTION_LOST` / `SSH_FX_NO_CONNECTION` 在文件操作里出现就是**断链**：
+ * 归成「服务器拒绝了该操作」会让用户以为目标不可写，还会丢掉「可重试」提示。
+ * 与流侧（`sftpReadFailure` / `sftpWriteFailure`）的文案口径保持一致。
+ *
+ * @return `null` = 该状态码不是连接层问题，调用方继续走通用口径
+ */
+internal fun sftpConnectionLostFailure(status: Int, message: String?, cause: Throwable?): VfsException? {
+    if (status != SftpConstants.SSH_FX_CONNECTION_LOST && status != SftpConstants.SSH_FX_NO_CONNECTION) return null
+    val detail = message?.takeIf { it.isNotBlank() } ?: sftpStatusName(status)
+    return VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "连接中断：$detail，可重试", cause)
+}
+
+/**
+ * SFTP RENAME 的**覆盖语义按协商版本分派**（审计 🔴 生产级缺陷）。
+ *
+ * MINA 在 `version < SFTP_V5` 时对 `CopyMode.Overwrite` 是**本地直接抛**
+ * `UnsupportedOperationException("copy options can not be used with this SFTP version")`，
+ * 请求根本不会发出去 —— 而 OpenSSH 全线只有 SFTP v3，于是真机上
+ * 上传 / 编辑器保存 / `writeFileAtomically` / touch 全部失败，服务器上还留一堆 `.panelfm.part`。
+ *
+ * v3 的 RENAME 本身就是 POSIX rename（目标存在即覆盖），所以 v3 不传 options 即可；
+ * v5+ 才用 `CopyMode.Overwrite` 明确表达「允许覆盖」。
+ */
+internal fun SftpClient.renameOverwrite(from: String, to: String) {
+    val modes: Array<SftpClient.CopyMode> =
+        if (version >= SftpConstants.SFTP_V5) arrayOf(SftpClient.CopyMode.Overwrite) else emptyArray()
+    rename(from, to, *modes)
 }

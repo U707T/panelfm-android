@@ -228,6 +228,9 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
                 )
                 SettingsSwitchRow(
                     title = "自动后台播放",
+                    // 文案写事实：没有 MediaSession 通知栏控制（真正的 MediaSessionService 方案未上），
+                    // 进程被系统回收时播放会直接中断 —— 别让用户以为后台能一直响
+                    subtitle = "仅在本应用退到后台时继续播放；没有通知栏控制，系统回收进程时会中断",
                     checked = settings.backgroundPlay,
                     onCheckedChange = { on -> scope.launch { container.prefs.setBackgroundPlay(on) } },
                     divider = false,

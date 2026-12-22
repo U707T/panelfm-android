@@ -128,19 +128,35 @@ internal fun EditorGotoLineDialog(
     )
 }
 
-/** 「有未保存修改」对话框（返回拦截）。 */
+/**
+ * 「有未保存修改」对话框（返回拦截）。
+ *
+ * [canSave] = false 时不给「保存并返回」：只读挂载（压缩包内条目）保存必然失败，
+ * 摆一个必然失败的按钮只会让用户以为是 bug。
+ */
 @Composable
 internal fun EditorDiscardDialog(
     fileName: String,
     onSaveAndLeave: () -> Unit,
     onDiscard: () -> Unit,
     onDismiss: () -> Unit,
+    canSave: Boolean = true,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("有未保存的修改") },
-        text = { Text("「$fileName」已修改但未保存，直接返回会丢失这些修改。") },
-        confirmButton = { TextButton(onClick = onSaveAndLeave) { Text("保存并返回") } },
+        title = { Text(if (canSave) "有未保存的修改" else "有未保存的修改（只读）") },
+        text = {
+            Text(
+                if (canSave) {
+                    "「$fileName」已修改但未保存，直接返回会丢失这些修改。"
+                } else {
+                    "「$fileName」已修改但无法保存到原位置（只读挂载），直接返回会丢失这些修改。"
+                },
+            )
+        },
+        confirmButton = {
+            if (canSave) TextButton(onClick = onSaveAndLeave) { Text("保存并返回") }
+        },
         dismissButton = {
             Row {
                 TextButton(onClick = onDiscard) { Text("放弃修改") }
@@ -168,6 +184,40 @@ internal fun EditorConfirmDialog(
         text = { Text(message) },
         confirmButton = { TextButton(onClick = onConfirm) { Text(confirmLabel) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+/**
+ * 「发现未保存的草稿」对话框（三选一：恢复 / 丢弃 / 取消）。
+ *
+ * 为什么必须有「取消」：草稿文件本身还在磁盘上，用户可能只是先想看一眼源文件当前内容、
+ * 或者手滑点了进来。取消 = 什么都不动（草稿留着，下次再问），不能顺手删掉。
+ */
+@Composable
+internal fun EditorDraftDialog(
+    fileName: String,
+    savedAt: String,
+    chars: Int,
+    onRestore: () -> Unit,
+    onDiscard: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("发现未保存的草稿") },
+        text = {
+            Text(
+                "「$fileName」有一份保存于 $savedAt 的草稿（$chars 字符），比磁盘上的文件更新。\n" +
+                    "恢复：用草稿内容继续编辑（仍需手动保存）；丢弃：删掉草稿、保持磁盘内容；取消：保留草稿，下次再问。",
+            )
+        },
+        confirmButton = { TextButton(onClick = onRestore) { Text("恢复") } },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onDiscard) { Text("丢弃") }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        },
     )
 }
 

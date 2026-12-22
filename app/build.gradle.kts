@@ -63,8 +63,8 @@ android {
         applicationId = "com.u707t.panelfm"
         minSdk = 26
         targetSdk = 37
-        versionCode = 168
-        versionName = "2.10.2"
+        versionCode = 169
+        versionName = "2.10.3"
     }
 
     // 单元测试里 call android.util.Log / org.json 桩不抛「not mocked」；
@@ -165,6 +165,8 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
+    // ProcessLifecycleOwner：「整个应用不可见」的判据（分屏 / 自由窗口下 Activity 收不到 ON_STOP）
+    implementation(libs.androidx.lifecycle.process)
     implementation(libs.androidx.documentfile)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.coroutines.android)

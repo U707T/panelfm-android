@@ -118,6 +118,14 @@ class FtpVfs(
     override val state: StateFlow<VfsState> = _state
 
     private val controlMutex = Mutex()
+
+    /**
+     * 数据连接的 `SO_TIMEOUT`（毫秒）：`cfg.timeoutMs` 与 [MIN_DATA_IDLE_MS] 取大。
+     *
+     * 默认 20s 对慢链路 / 服务器缓冲太小（大文件在服务端 write 缓冲里排队时，客户端可能
+     * 20s 收不到任何字节），而 [FtpReader] 不重试 → 慢速大文件会被误杀。SFTP 侧同样是 30s 下限。
+     */
+    internal val dataIdleMs: Long = cfg.timeoutMs.toLong().coerceAtLeast(MIN_DATA_IDLE_MS)
     private var client: FTPClient? = null
 
     // ------------------------------------------------------------------ 连接
@@ -139,6 +147,15 @@ class FtpVfs(
         }
         c.connectTimeout = cfg.timeoutMs
         c.defaultTimeout = cfg.timeoutMs
+        // 数据连接（STOR / RETR / LIST 的 socket）默认**没有任何 SO_TIMEOUT**：一次卡死的上传
+        // 会让数据连接永久挂住，控制锁再也不释放，整条会话永远显示「忙」。
+        //
+        // 下限 [MIN_DATA_IDLE_MS]：默认 20s 的 `cfg.timeoutMs` 对慢链路 / 服务器缓冲太小
+        // （一个大文件在服务端 write 缓冲里排队时，客户端可能 20s 收不到任何字节），
+        // 而 [FtpReader] 不重试 → 慢速大文件会被误杀。SFTP 侧同样是 30s 下限。
+        // 注意 `SO_TIMEOUT` 只作用于**读**：上传时对端卡住（TCP 发送缓冲未满）仍由
+        // 控制连接的 `defaultTimeout` 兜底，不会被这条读超时误伤。
+        c.dataTimeout = java.time.Duration.ofMillis(dataIdleMs)
         // MT「编码」：文件名编码（非法名称回退 UTF-8，避免连不上；MT 文案「编码名称不存在」）
         c.controlEncoding = runCatching { java.nio.charset.Charset.forName(cfg.encoding).name() }
             .getOrElse { "UTF-8" }
@@ -269,7 +286,7 @@ class FtpVfs(
      * 与 WebDAV `DavReader` 的 `onNetworkFailure` 同一目的：用户在看播放器 / 预览时
      * 顶部状态不能还写着「就绪」，否则「下载失败」和「文件本来就没内容」分不开。
      */
-    private fun publishReadFailure(failure: VfsException) {
+    private fun publishStreamFailure(failure: VfsException) {
         if (failure !is VfsException.Network) return
         _state.value = VfsState.Error(
             failure.message?.takeIf { it.isNotBlank() } ?: failure.userMessage,
@@ -277,7 +294,7 @@ class FtpVfs(
     }
 
     /** 读到字节 → 从 Error 恢复 Ready（Idle / Connecting 保持不变）。 */
-    private fun markReadSuccess() {
+    private fun markStreamSuccess() {
         if (_state.value is VfsState.Error) _state.value = VfsState.Ready
     }
 
@@ -290,6 +307,11 @@ class FtpVfs(
                 c.mlistDir(path) ?: c.listFiles(path)
             } catch (e: IOException) {
                 c.listFiles(path)
+            }
+            // commons-net 的数据连接失败**不抛异常**，而是返回空数组 → 界面显示空目录，
+            // 用户以为文件全没了。与 requireAbsent 同口径：确认这次的应答是完成态才算成功。
+            if (!FTPReply.isPositiveCompletion(c.replyCode)) {
+                throw wrap(IOException("列目录失败（${c.replyCode} ${c.replyString}）"))
             }
             val items = files
                 .filter { it.name != "." && it.name != ".." }
@@ -305,6 +327,13 @@ class FtpVfs(
             val parent = uri.parent
             if (parent == null) {
                 return@withContext FileMetadata.dir(uri, uri.name.ifEmpty { "/" })
+            }
+            // 先试 MLST（一条命令，不用把整个父目录列一遍）；服务器不支持 / 目标不存在时回退旧逻辑
+            val single = runCatching { c.mlistFile(uri.path) }.getOrNull()
+                ?.takeIf { it.type != FTPFile.UNKNOWN_TYPE }
+            if (single != null) {
+                if (single.name.isNullOrEmpty()) single.name = uri.name
+                return@withContext toMeta(parent, single)
             }
             val files = runCatching { c.mlistDir(parent.path) }.getOrNull()
                 ?: c.listFiles(parent.path)
@@ -419,9 +448,12 @@ class FtpVfs(
         val files = runCatching { c.mlistDir(path) }.getOrNull() ?: c.listFiles(path)
         for (f in files) {
             if (f.name == "." || f.name == "..") continue
+            // 递归删除没有挂起点时，取消要等整棵树删完才生效。语义不变：中断即「剩下没删」。
+            currentCoroutineContext().ensureActive()
             val childPath = path.trimEnd('/') + "/" + f.name
             if (f.isDirectory) deleteRecursive(c, childPath) else c.deleteFile(childPath)
         }
+        currentCoroutineContext().ensureActive()
         if (!c.removeDirectory(path) && !c.deleteFile(path)) {
             throw VfsException.Permission("删除失败：$path")
         }
@@ -509,6 +541,9 @@ class FtpVfs(
 
         /** 控制锁最长等待：超时报「忙」（旧实现无限挂起） */
         private const val CONTROL_WAIT_MS = 30_000L
+
+        /** 数据连接读超时下限（与 SFTP 的 `MIN_DATA_IDLE_MS` 同口径：慢链路不要误杀）。 */
+        private const val MIN_DATA_IDLE_MS = 30_000L
     }
 
     /** Downloads own a separate FTP connection; uploads and metadata retain their shared control lock. */
@@ -542,7 +577,7 @@ class FtpVfs(
             if (n > 0) {
                 pos += n
                 bytesRead += n
-                markReadSuccess()
+                markStreamSuccess()
             }
             return n
         }
@@ -570,14 +605,14 @@ class FtpVfs(
             if (read > 0) {
                 pos += read
                 bytesRead += read
-                markReadSuccess()
+                markStreamSuccess()
             }
             if (read == length) local else local.copyOf(read)
         }
 
         /** 读流异常归一 + 同步会话状态（认证 / 配额等已有语义原样保留）。 */
         private fun readFailure(e: Exception): VfsException =
-            ftpReadFailure(e).also { publishReadFailure(it) }
+            ftpReadFailure(e).also { publishStreamFailure(it) }
 
         private suspend fun ensureOpen() {
             if (closed) throw IOException("FTP reader closed")
@@ -663,9 +698,15 @@ class FtpVfs(
         }
 
         override suspend fun write(buffer: ByteArray, offset: Int, length: Int) {
-            ensureOpen()
-            stream!!.write(buffer, offset, length)
+            try {
+                ensureOpen()
+                stream!!.write(buffer, offset, length)
+            } catch (e: Exception) {
+                // 裸调用时断链的英文 socket 原文会直出 UI，且会话状态仍写着「就绪」
+                throw ftpWriteFailure(e).also { publishStreamFailure(it) }
+            }
             written += length
+            markStreamSuccess()
         }
 
         override suspend fun flush() {
@@ -752,15 +793,25 @@ class FtpVfsFactory(private val schemeName: String = "ftp") : VfsFactory {
  *
  * 纯函数，无 Android 依赖 —— 可纯 JVM 单测（见 `FtpReaderFailureTest`）。
  */
-internal fun ftpReadFailure(e: Exception): VfsException {
+internal fun ftpReadFailure(e: Exception): VfsException = ftpStreamFailure(e, "读取中断")
+
+/**
+ * 写流异常 → 同一套口径（文案前缀换成「写入中断」；审计 🟡4）。
+ *
+ * 旧实现 `stream.write(...)` 裸调用：断链时英文 socket 原文直出 UI，会话状态还写着「就绪」。
+ */
+internal fun ftpWriteFailure(e: Exception): VfsException = ftpStreamFailure(e, "写入中断")
+
+/** 读 / 写流异常的公共实现：取消透传、已有语义保留、超时归 TIMEOUT、其它 IO 归 UNREACHABLE。 */
+private fun ftpStreamFailure(e: Exception, action: String): VfsException {
     if (e is kotlinx.coroutines.CancellationException) throw e
     if (e is VfsException) return e
     val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
     if (e is SocketTimeoutException || detail.contains("timed out", ignoreCase = true)) {
-        return VfsException.Network(VfsException.Network.Kind.TIMEOUT, "读取中断：$detail，可重试", e)
+        return VfsException.Network(VfsException.Network.Kind.TIMEOUT, "$action：$detail，可重试", e)
     }
     if (e is IOException) {
-        return VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "读取中断：$detail，可重试", e)
+        return VfsException.Network(VfsException.Network.Kind.UNREACHABLE, "$action：$detail，可重试", e)
     }
-    return VfsException.ProtocolError("读取中断：$detail", e)
+    return VfsException.ProtocolError("$action：$detail", e)
 }

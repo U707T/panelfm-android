@@ -49,7 +49,7 @@ class ApkInfoPureTest {
     // ------------------------------------------------------------------ 校验值缓存
 
     @Test
-    fun `缓存键只随长度与修改时间变`() {
+    fun `缓存键由长度、修改时间与路径共同决定`() {
         val path = "/storage/emulated/0/Download/a.apk"
         val key = digestCacheKey(length = 12_345_678, lastModified = 1_700_000_000_000, path = path)
         assertEquals(
@@ -190,5 +190,61 @@ class ApkInfoPureTest {
         // 20 次/秒上限：500ms 里最多 10 次
         val perSecond = 1_000_000_000L / DIGEST_REPORT_MIN_NANOS
         assertEquals("最多 20 次/秒", 20L, perSecond)
+    }
+
+    // ------------------------------------------------------------------ digest 缓存清理
+
+    private val day = 24L * 60 * 60 * 1000
+
+    /** 数量超限：**按 mtime 从旧到新删**，只留最新的那些（删新的等于把命中率清掉）。 */
+    @Test
+    fun `缓存数量超限时保留最新的一批`() {
+        val now = 1_700_000_000_000
+        // 205 份缓存，最新在前（mtime 递减）
+        val entries = (0 until 205).map { i ->
+            DigestCacheEntry(name = "digest-$i.txt", lastModified = now - i * 1_000L)
+        }
+        val doomed = digestCacheEvictions(entries = entries, now = now, maxFiles = 200)
+        assertEquals("多出的 5 份要删掉", 5, doomed.size)
+        assertEquals(
+            "删掉的必须是最旧的 5 份（index 200..204）",
+            (200 until 205).map { "digest-$it.txt" }.sorted(),
+            doomed,
+        )
+        assertTrue("最新的那份绝不能删", "digest-0.txt" !in doomed)
+    }
+
+    /** 超龄删除，但**本进程刚写的那份不动**（时钟回拨时它的 mtime 可能显得很旧）。 */
+    @Test
+    fun `超龄缓存会删掉但本进程刚写的绝不删`() {
+        val now = 1_700_000_000_000
+        val entries = listOf(
+            DigestCacheEntry("digest-old-a.txt", now - 40 * day),
+            DigestCacheEntry("digest-old-b.txt", now - 31 * day),
+            // 刚写的那份：mtime 落在很远的过去（时钟回拨 / 复制文件带过来的时间戳）
+            DigestCacheEntry("digest-just-written.txt", now - 400 * day),
+            DigestCacheEntry("digest-fresh.txt", now - day),
+        )
+        val doomed = digestCacheEvictions(
+            entries = entries,
+            now = now,
+            keepNames = setOf("digest-just-written.txt"),
+        )
+        assertEquals(
+            listOf("digest-old-a.txt", "digest-old-b.txt"),
+            doomed.sorted(),
+        )
+        assertTrue("刚写的那份不许删", "digest-just-written.txt" !in doomed)
+        assertTrue("没超龄也没超量的不许删", "digest-fresh.txt" !in doomed)
+    }
+
+    @Test
+    fun `既没超龄也没超量时一个都不删`() {
+        val now = 1_700_000_000_000
+        val entries = (0 until 10).map { DigestCacheEntry("digest-$it.txt", now - it * day) }
+        assertEquals(
+            emptyList<String>(),
+            digestCacheEvictions(entries = entries, now = now),
+        )
     }
 }

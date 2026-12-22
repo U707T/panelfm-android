@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -140,13 +141,21 @@ fun MtSideDrawer(
 
     // ===== 后台：网络挂载（MT 语义 —— 只收网络路径，本地 / 压缩包不属于这里）
     val browserUi by container.browser.state.collectAsState()
-    var recentPaths by remember { mutableStateOf<List<com.u707t.panelfm.core.vfs.VfsUri>>(emptyList()) }
-    LaunchedEffect(browserUi.left.uri, browserUi.right.uri) {
-        recentPaths = withContext(kotlinx.coroutines.Dispatchers.IO) {
-            drawerNetworkMounts(
+    // 行里带「归属连接 / 连接已删除」标记（审计 🔵）：旧实现只留 locator 解析得到的，
+    // 连接被删后整行静默消失；没有 ?c= 的旧记录还会按完整 URI 重复出现。
+    var recentRows by remember { mutableStateOf<List<DrawerMountRow>>(emptyList()) }
+    /** 删除「连接已删除」的记录后 +1，触发重读 */
+    var recentVersion by remember { mutableIntStateOf(0) }
+    /** 用户点了「连接已删除」的行：弹确认框（可删除这条记录） */
+    var missingRecent by remember { mutableStateOf<DrawerMountRow?>(null) }
+    LaunchedEffect(browserUi.left.uri, browserUi.right.uri, connections, recentVersion) {
+        recentRows = withContext(kotlinx.coroutines.Dispatchers.IO) {
+            drawerMountRows(
                 uris = runCatching { container.bookmarkDao.recentPaths(40) }.getOrDefault(emptyList()),
+                connections = connections.map {
+                    DrawerConnectionRef(id = it.id, scheme = it.scheme, authority = "${it.host}:${it.port}")
+                },
                 exclude = setOf(browserUi.left.uri.toString(), browserUi.right.uri.toString()),
-                exists = { uri -> container.locator.find(uri) != null },
             )
         }
     }
@@ -344,20 +353,22 @@ fun MtSideDrawer(
             }
 
             // ===== 后台（网络挂载；点击在活动窗口打开）
-            if (recentPaths.isNotEmpty()) {
+            if (recentRows.isNotEmpty()) {
                 SectionHeader("后台", expanded = expandRecent, onToggle = { expandRecent = !expandRecent })
                 // 修复：此前未按折叠态门控 —— 点箭头会翻转，但行照旧渲染（「收不起来」）
                 if (expandRecent) {
-                    recentPaths.forEach { uri ->
-                        val cfg = container.connectionOf(com.u707t.panelfm.core.vfs.VfsUris.connectionId(uri))
-                            ?: container.connectionByAuthority(uri.scheme, uri.authority)
+                    recentRows.forEach { row ->
+                        val uri = row.uri
+                        val cfg = container.connectionOf(row.connectionId)
+                            ?: if (row.connectionMissing) null
+                            else container.connectionByAuthority(uri.scheme, uri.authority)
                         MtListRow(
-                            title = cfg?.name?.ifBlank { null } ?: when (uri.scheme) {
-                                "local" -> "本地存储"
-                                else -> uri.scheme.uppercase()
-                            },
+                            // 标题规则抽在 DrawerRecents.drawerMountTitle（纯函数、有单测）：
+                            // 同主机多账号的旧记录无从分辨账号时退回协议名，而不是瞎猜一个名字。
+                            title = drawerMountTitle(row, cfg?.name),
                             titleSize = 14.sp,
-                            subtitle = uri.displayPath.ifEmpty { "/" },
+                            // 连接已删除也要能看见这一行，并说清为什么点不开（审计 🔵）
+                            subtitle = drawerMountSubtitle(row),
                             icon = {
                                 RoundIconBox(size = 30.dp) {
                                     MtVectorIcon(
@@ -375,7 +386,9 @@ fun MtSideDrawer(
                                     )
                                 }
                             },
-                            onClick = { onOpenRecentPath(uri) },
+                            onClick = {
+                                if (row.connectionMissing) missingRecent = row else onOpenRecentPath(uri)
+                            },
                         )
                     }
                 }
@@ -481,6 +494,36 @@ fun MtSideDrawer(
                 }) { Text("删除") }
             },
             dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("取消") } },
+        )
+    }
+    // 「最近」里指向已删除连接的行：保留展示，点开时给出原因 + 清理入口（审计 🔵）。
+    missingRecent?.let { row ->
+        AlertDialog(
+            onDismissRequest = { missingRecent = null },
+            title = { Text("连接已删除") },
+            text = {
+                Text(
+                    "这条记录指向的存储已被删除：\n${row.uri.displayPath.ifEmpty { "/" }}\n\n" +
+                        "记录仍保留在这里；可以删掉它，也可以重新添加同一个存储后再打开。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = row.uri
+                    missingRecent = null
+                    scope.launch {
+                        val removed = withContext(Dispatchers.IO) {
+                            runCatching { container.bookmarkDao.forgetPath(target) }.getOrDefault(0)
+                        }
+                        recentVersion++   // 重读「后台」列表
+                        showStatus(
+                            if (removed > 0) "已删除这条「最近」记录"
+                            else "记录已不存在（可能已被别处清理）",
+                        )
+                    }
+                }) { Text("删除这条记录") }
+            },
+            dismissButton = { TextButton(onClick = { missingRecent = null }) { Text("取消") } },
         )
     }
 

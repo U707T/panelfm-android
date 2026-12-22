@@ -131,32 +131,46 @@ internal fun PlayerSlider(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     if (durationMs <= 0 || widthPx <= 0f) return@awaitEachGesture
                     var started = false
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!started) {
-                            if (abs(change.position.x - down.position.x) > viewConfiguration.touchSlop) {
-                                // 越过 touch slop 才进入拖动态（否则会把点按吃掉）
-                                started = true
-                                dragFraction = (down.position.x / widthPx).coerceIn(0f, 1f)
-                                onSeekStart()
-                            } else if (!change.pressed) {
-                                break   // 没有位移 = 点按，交给上面的 tap 检测器
+                    // 松手落定只做一次：正常路径与 finally 共用这个标记（取消时也只会落定一次）
+                    var settled = false
+                    /** 落定：清拖动比例 + 通知页面（页面侧负责 seek 落点、续播与状态复位） */
+                    fun settle() {
+                        if (settled) return
+                        settled = true
+                        dragFraction = null
+                        onSeekEnd()
+                    }
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!started) {
+                                if (abs(change.position.x - down.position.x) > viewConfiguration.touchSlop) {
+                                    // 越过 touch slop 才进入拖动态（否则会把点按吃掉）
+                                    started = true
+                                    dragFraction = (down.position.x / widthPx).coerceIn(0f, 1f)
+                                    onSeekStart()
+                                } else if (!change.pressed) {
+                                    break   // 没有位移 = 点按，交给上面的 tap 检测器
+                                }
                             }
-                        }
-                        if (started) {
-                            change.consume()
-                            val next = (change.position.x / widthPx).coerceIn(0f, 1f)
-                            dragFraction = next
-                            onSeek(timelineTarget(next, durationMs))
-                        }
-                        if (!change.pressed) {
                             if (started) {
-                                dragFraction = null
-                                onSeekEnd()
+                                change.consume()
+                                val next = (change.position.x / widthPx).coerceIn(0f, 1f)
+                                dragFraction = next
+                                onSeek(timelineTarget(next, durationMs))
                             }
-                            break
+                            if (!change.pressed) {
+                                if (started) settle()
+                                break
+                            }
                         }
+                    } finally {
+                        // 手势被取消（`pointerInput(durationMs)` 换 key、节点被移除、协程取消）时
+                        // 也必须落定：否则 sliderDragging / seekPreview 留在 true，
+                        // 控制层永不自动隐藏、播放器还停在 onSeekStart 的 pause 上。
+                        // 与 MediaGestures.kt 的横滑手势同一套写法（finally 里复位）。
+                        if (started) settle()
                     }
                 }
             },

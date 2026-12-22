@@ -6,6 +6,8 @@ import com.u707t.panelfm.core.model.ConnectionConfig
 import com.u707t.panelfm.core.model.ConnectionType
 import com.u707t.panelfm.core.vfs.HostKeyStore
 import com.u707t.panelfm.core.vfs.VfsEnv
+import com.u707t.panelfm.core.vfs.VfsException
+import com.u707t.panelfm.core.vfs.VfsState
 import com.u707t.panelfm.core.vfs.VfsUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
@@ -15,6 +17,8 @@ import org.apache.sshd.common.file.virtualfs.VirtualFileSystemFactory
 import org.apache.sshd.server.SshServer
 import org.apache.sshd.server.auth.password.PasswordAuthenticator
 import org.apache.sshd.server.keyprovider.SimpleGeneratorHostKeyProvider
+import org.apache.sshd.sftp.common.SftpConstants
+import org.apache.sshd.sftp.SftpModuleProperties
 import org.apache.sshd.sftp.server.SftpSubsystemFactory
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -31,7 +35,16 @@ import java.util.concurrent.atomic.AtomicInteger
  * SFTP 端到端测试：测试内起一个真的 MINA SSHD 服务端（虚拟文件系统挂到临时目录），
  * 用 [SftpVfs] 走完整的 连接 → 列目录 → 建目录 → 上传（含偏移续传）→ 下载 → 重命名 → 删除。
  */
-class SftpVfsTest {
+open class SftpVfsTest {
+
+    /**
+     * 服务端协商的 SFTP 版本。
+     *
+     * 本类用 **v6**（MINA 默认，覆盖 `CopyMode.Overwrite` 分支）；子类 [SftpVfsV3Test] 固定
+     * **v3**（OpenSSH 全线，RENAME 不能带 options）。之前单测只有 v6，所以「v3 上写入必失败」
+     * 这个 🔴 生产级缺陷一直没被发现 —— 新增 v3 子类就是为了让全链路用例在两个版本下都跑。
+     */
+    protected open val serverVersion: Int = SftpConstants.SFTP_V6
 
     private lateinit var server: SshServer
     private lateinit var root: Path
@@ -71,6 +84,8 @@ class SftpVfsTest {
                 activeSessions.decrementAndGet()
             }
         })
+        // 强制协商版本：v3（OpenSSH）下 RENAME 不能带 CopyMode，之前单测全是 v6 因此没发现
+        SftpModuleProperties.SFTP_VERSION.set(server, serverVersion)
         server.start()
         port = server.port
 
@@ -106,7 +121,8 @@ class SftpVfsTest {
     @Test fun createAndRenameCannotOverwriteExistingFile() = runTest {
         vfs.connect()
         val before = vfs.stat(uri("/hello.txt")).size
-        assertTrue(runCatching { vfs.touch(uri("/hello.txt")) }.isFailure)
+        // 同名已存在：必须明确报 Conflict（旧实现把它当 IOException 归成网络错误）
+        assertTrue(runCatching { vfs.touch(uri("/hello.txt")) }.exceptionOrNull() is VfsException.Conflict)
         assertEquals(before, vfs.stat(uri("/hello.txt")).size)
         vfs.touch(uri("/new-empty"))
         assertTrue(runCatching { vfs.rename(uri("/new-empty"), uri("/hello.txt")) }.isFailure)
@@ -114,6 +130,51 @@ class SftpVfsTest {
         assertEquals(0L, vfs.stat(uri("/new-empty")).size)
     }
 
+    /**
+     * R6②：`close()` 必须把服务端会话放干净（`closed` 标志防「关闭瞬间发布一整代连接」的泄漏）。
+     *
+     * 用真实 MINA 服务端的会话计数断言：连上后恰好 1 条活动会话，close 后归零。
+     */
+    @Test
+    fun `关闭后服务端会话归零`() = runTest {
+        vfs.connect()
+        vfs.list(uri("/"))
+        assertEquals("连接后应有 1 条活动 SSH 会话", 1, activeSessions.get())
+        vfs.close()
+        val drained = kotlinx.coroutines.withTimeoutOrNull(5_000) {
+            while (activeSessions.get() > 0) kotlinx.coroutines.delay(50)
+            true
+        } ?: false
+        assertTrue("close 后服务端会话必须归零（否则就是泄漏）：${activeSessions.get()}", drained)
+    }
+
+    /**
+     * R6① 的状态侧：写流失败要把会话状态置 Error（与读侧同一套 `publishStreamFailure`）。
+     *
+     * 构造方式：先写成功一小块，再停掉服务端，然后继续写 —— 通道写会以 IOException 结束，
+     * 归一后应得到 `Network`（「写入中断…可重试」），且状态是 Error。
+     */
+    @Test
+    fun `写流断链归一并把状态置Error`() = runTest {
+        vfs.connect()
+        val writer = vfs.openWrite(uri("/write-broken.bin"), size = 256 * 1024, offset = 0)
+        try {
+            writer.write(ByteArray(1024), 0, 1024)
+            server.stop(true)
+            val chunk = ByteArray(64 * 1024)
+            var failure: Throwable? = null
+            // 通道可能先吃下几块才报错：一直写到失败或写完为止
+            repeat(8) {
+                if (failure != null) return@repeat
+                failure = runCatching { writer.write(chunk, 0, chunk.size) }.exceptionOrNull()
+            }
+            assertTrue("写流断链必须归一到 VfsException：$failure", failure is VfsException.Network)
+            assertTrue("文案要是写入中断：${failure?.message}", failure?.message.orEmpty().contains("写入中断"))
+            assertTrue("网络失败后会话状态必须是 Error：${vfs.state.value}", vfs.state.value is VfsState.Error)
+        } finally {
+            runCatching { writer.abort() }
+        }
+    }
     @Test
     fun `连接并列出根目录`() = runTest {
         vfs.connect()

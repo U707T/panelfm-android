@@ -81,6 +81,45 @@ internal fun parseDigestCache(text: String): Pair<String, String>? {
     return md5.lowercase() to sha.lowercase()
 }
 
+/** digest 缓存目录里的一条记录（清理判定的输入：只有名字与 mtime，不碰文件内容） */
+internal data class DigestCacheEntry(val name: String, val lastModified: Long)
+
+/** 缓存文件数上限：一台机器上同时存在 200 个不同版本的 APK 已经很极端了 */
+internal const val DIGEST_CACHE_MAX_FILES = 200
+
+/** 缓存最长保留 30 天：更早的校验值基本不会再被用到 */
+internal const val DIGEST_CACHE_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000
+
+/**
+ * digest 缓存该删哪些文件（**纯函数**，`ApkInfoPureTest` 直接锁）。
+ *
+ * 校验值缓存每份约 100 字节，但永不回收也是债：拷来拷去的 APK 会在 `cache/apk-digest` 里
+ * 堆出成百上千个小文件。这里只回答「删哪几个」，IO 在 `ApkInfoScreen.sweepDigestCache`。
+ *
+ * 两条规则（任一命中即删）：
+ *  1. **超龄**：`now - mtime > maxAgeMs`；
+ *  2. **超量**：剩下的文件数超过 `maxFiles` 时，按 mtime **从旧到新**删，只留最新的那些。
+ *
+ * `keepNames` 里的文件**永不删**（本进程刚写进去的那份，哪怕它看起来超龄 ——
+ * 设备时钟回拨时 mtime 可能比 now 还大，也可能是一份旧文件刚被重写）。
+ */
+internal fun digestCacheEvictions(
+    entries: List<DigestCacheEntry>,
+    now: Long,
+    keepNames: Set<String> = emptySet(),
+    maxFiles: Int = DIGEST_CACHE_MAX_FILES,
+    maxAgeMs: Long = DIGEST_CACHE_MAX_AGE_MS,
+): List<String> {
+    val kept = entries.filter { it.name in keepNames }.map { it.name }.toSet()
+    val candidates = entries.filter { it.name !in kept }
+    val expired = candidates.filter { now - it.lastModified > maxAgeMs }
+    val fresh = candidates.filter { now - it.lastModified <= maxAgeMs }
+    // keepNames 也占名额：本进程刚写的 + 保留的新文件 一起不超过 maxFiles
+    val room = (maxFiles - kept.size).coerceAtLeast(0)
+    val excess = fresh.sortedByDescending { it.lastModified }.drop(room)
+    return (expired + excess).map { it.name }.distinct().sorted()
+}
+
 private fun isHexOfLength(value: String, length: Int): Boolean =
     value.length == length && value.all { it.isHexDigit() }
 

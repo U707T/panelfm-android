@@ -419,6 +419,8 @@ private suspend fun digestForFile(
     readDigestCache(cache)?.let { return@withContext it }
     val digests = fileDigests(file, onProgress)
     writeDigestCache(cache, digests)
+    // 顺手清一次（每份约 100 字节，但拷来拷去会堆出成百上千个小文件）
+    sweepDigestCache(dir, keep = cache)
     digests
 }
 
@@ -433,6 +435,24 @@ private fun writeDigestCache(file: File, digests: Pair<String, String>) {
         tmp.writeText("${digests.first}\n${digests.second}\n")
         if (!tmp.renameTo(file)) tmp.delete()
     }
+}
+
+/**
+ * digest 缓存的轻量清理：**IO 只在这里**，判定逻辑是纯函数 [digestCacheEvictions]（有单测）。
+ *
+ * 只在写缓存之后跑（写 = 缓存正在变多），失败一律忽略 —— 清不掉几个缓存文件不值得影响读包。
+ * `keep` 是刚写好的那份：设备时钟回拨时它的 mtime 可能显得很旧，纯函数里由 `keepNames` 兜住。
+ */
+private fun sweepDigestCache(dir: File, keep: File) {
+    val files = runCatching { dir.listFiles() }.getOrNull() ?: return
+    if (files.isEmpty()) return
+    val entries = files.map { f -> DigestCacheEntry(f.name, runCatching { f.lastModified() }.getOrDefault(0L)) }
+    val doomed = digestCacheEvictions(
+        entries = entries,
+        now = System.currentTimeMillis(),
+        keepNames = setOf(keep.name),
+    )
+    doomed.forEach { name -> runCatching { File(dir, name).delete() } }
 }
 
 /** 校验值计算的读块大小（256 KB：一次读满，内存可控） */

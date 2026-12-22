@@ -241,8 +241,13 @@ class VfsDataSource(
     private var target: VfsUri? = null
     private var remaining: Long = -1L
 
-    /** 本次 open 是否交给了 [delegate]（close / read 也要跟着走） */
-    private var delegated = false
+    /**
+     * 本轮 open 打开了哪些句柄（自己打开的 reader / 委托数据源）。
+     *
+     * 必须是「记账」而不是一个 `delegated` 布尔：Media3 会复用同一实例反复 `open()`，
+     * 释放时得知道**这一轮**到底打开过谁，才能既不漏关、也不重复关。
+     */
+    private val handles = DataSourceHandles()
 
     /**
      * 是否已经 `transferStarted`。
@@ -263,7 +268,7 @@ class VfsDataSource(
     private var bytesServed = 0L
 
     override fun open(dataSpec: DataSpec): Long {
-        // 重复 open（Media3 换源 / 重试 / 退页面时可能先 open 再 close）时，上一轮的 reader
+        // 重复 open（Media3 换源 / 重试 / 退页面时可能先 open 再 close）时，上一轮的句柄
         // 必须先关掉 —— 旧实现直接覆盖字段，远端连接与句柄就此泄漏。
         releaseTransfer()
         // 用纯函数解回（与 mediaUriString 成对，规则写在一处，避免编码/解码不对称）
@@ -271,8 +276,10 @@ class VfsDataSource(
         if (vfsUri == null) {
             // 不是 panelfm:// → 标准 scheme，交给 Media3 自带数据源
             val d = delegate ?: throw IOException("不支持的数据源：${dataSpec.uri}")
-            delegated = true
-            return d.open(dataSpec)
+            val length = d.open(dataSpec)
+            // 打开成功后才记账：抛异常时它并没有真的被打开
+            handles.openedDelegate()
+            return length
         }
         // 数据源跑在 Media3 的加载线程上，这里允许阻塞重连一次
         val vfs = runBlocking { resolver?.invoke(vfsUri) ?: locator.find(vfsUri) }
@@ -290,6 +297,7 @@ class VfsDataSource(
             throw e
         }
         reader = r
+        handles.openedReader()
         target = vfsUri
         remaining = computeRemaining(dataSpec.length, r.size, dataSpec.position)
         zeroReads = 0
@@ -300,7 +308,7 @@ class VfsDataSource(
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        if (delegated) return delegate!!.read(buffer, offset, length)
+        if (handles.delegateOpen) return delegate!!.read(buffer, offset, length)
         if (length == 0) {
             // InputStream 契约要求这里返回 0，但「0 字节」同样是没有进展 —— 也要过一遍守卫，
             // 否则反复的空读会绕过「连续 3 次就报错」而一直悬在缓冲态。
@@ -328,11 +336,7 @@ class VfsDataSource(
 
     override fun getUri(): Uri? = target?.let { mediaUriFor(it) }
 
-    override fun close() {
-        val d = if (delegated) delegate else null
-        releaseTransfer()
-        if (d != null) runCatching { d.close() }
-    }
+    override fun close() = releaseTransfer()
 
     /**
      * 结束本轮传输：关 reader + 复位字段 + 补发 `transferEnded`。
@@ -342,13 +346,16 @@ class VfsDataSource(
      * 两条都只有一处实现。
      */
     private fun releaseTransfer() {
-        runBlocking { runCatching { reader?.close() } }
+        val toClose = handles.takeForRelease()
+        if (toClose.reader) runBlocking { runCatching { reader?.close() } }
         reader = null
         target = null
         remaining = -1L
-        delegated = false
         zeroReads = 0
         bytesServed = 0L
+        // 委托数据源的句柄在它手里（本地文件是 RandomAccessFile）：这一轮委托过就必须关。
+        // 旧实现只把 delegated 置 false、从不 close(delegate) → 反复 open 同目录文件会漏句柄。
+        if (toClose.delegate) runCatching { delegate?.close() }
         if (started) {
             started = false
             transferEnded()

@@ -69,6 +69,19 @@ class S3Vfs(
     // 注：曾有一把覆盖全部操作的 Mutex（第 6 批移除）。S3 无会话状态、每个请求独立签名，
     // 该锁没有保护对象，还会把独立操作串行化（大目录删除期间另一个窗格的列表一起卡住）。
 
+    /**
+     * 批量复制 / 改名的进度接缝（[rename] / [serverSideCopy] 共用；默认 `null` = 不回调、零开销）。
+     *
+     * 为什么不用签名参数：`VirtualFileSystem.rename/serverSideCopy` 被所有后端共用，不能加
+     * `onProgress`；所以进度只能走这个内部钩子。**本仓当前没有调用方** —— 它是留给 UI /
+     * 传输层接线的接缝（设置后由 vfs dispatcher 串行回调，节流由设置方负责）。
+     * 回调里抛的异常会被吞掉：进度问题不允许破坏复制本身。
+     *
+     * **可见性**：`internal` 只在 `:core:vfs-s3` 模块内可见 —— 跨模块接线时需要改成 `public`
+     * （或经 VFS 抽象 / 能力位暴露），否则 `AppContainer` / 传输层根本拿不到这个属性。
+     */
+    internal var bulkProgress: ((done: Int, total: Int) -> Unit)? = null
+
     override suspend fun connect() {
         _state.value = VfsState.Connecting
         try {
@@ -240,9 +253,10 @@ class S3Vfs(
         } catch (_: VfsException.NotFound) { }
         val fromKey = keyOf(from)
         val toKey = keyOf(to)
+        val progress = bulkProgress
         withContext(env.dispatchers.vfs) {
             // 目标在复制前已确认不存在 → 不需要扫目标侧快照（回滚一定不会碰到用户原有对象）
-            val copied = copyRecursive(sourceBucket, fromKey, toKey, targetKnownEmpty = true)
+            val copied = copyRecursive(sourceBucket, fromKey, toKey, targetKnownEmpty = true, onProgress = progress)
             try {
                 deleteRecursive(sourceBucket, fromKey)
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -265,7 +279,10 @@ class S3Vfs(
         val sourceBucket = bucketOf(from) ?: return false
         val destinationBucket = bucketOf(to) ?: return false
         if (sourceBucket != destinationBucket) return false
-        withContext(env.dispatchers.vfs) { copyRecursive(sourceBucket, keyOf(from), keyOf(to)) }
+        val progress = bulkProgress
+        withContext(env.dispatchers.vfs) {
+            copyRecursive(sourceBucket, keyOf(from), keyOf(to), onProgress = progress)
+        }
         return true
     }
 
@@ -286,6 +303,7 @@ class S3Vfs(
      *     `CopyObject` 覆盖的（用户原有数据），回滚删掉等于把「被覆盖」变成「消失」。
      *
      * @param targetKnownEmpty 调用方已确认目标前缀不存在（`rename`）→ 省掉一次目标侧扫描
+     * @param onProgress 每复制完一个对象回调一次；`total` = 首轮枚举出的对象数（多页时未知 → `-1`）
      *
      * @return 实际复制的对象数（成功摘要 / 后续报错引用）
      */
@@ -294,18 +312,30 @@ class S3Vfs(
         fromKey: String,
         toKey: String,
         targetKnownEmpty: Boolean = false,
+        onProgress: ((done: Int, total: Int) -> Unit)? = null,
     ): Int {
-        if (fromKey == toKey) return 0
+        // 目标在源前缀内（含同名）：分页列 "$fromKey/" 会把新写出来的 "$toKey/..." 也列进来，
+        // 越复制越多（旧实现靠回滚把「目标爆炸」擦掉，症状是列表里先爆后空）。入口直接拒。
+        // 措辞保持中性：这条判断对单个对象（文件）与目录同样适用。
+        if (toKey == fromKey || toKey.startsWith("$fromKey/")) {
+            throw VfsException.IllegalArgument(
+                "不能把对象复制/移动到它自身或其子目录（包含子路径）：s3://$bucket/$fromKey",
+            )
+        }
         val sourceUri = VfsUri.of(scheme, bucket, "/$fromKey")
         if (client.head(bucket, fromKey) != null) {
             // 单对象：CopyObject 是原子的，失败不会留下半个目标；原样抛（类型语义不变）
             client.copyObject(bucket, fromKey, toKey)
+            notifyProgress(onProgress, 1, 1)
             Logx.d("S3Vfs", "copied 1 object $fromKey → $toKey")
             return 1
         }
         // 目录：先取第一页，既做「源是否存在」判定，也避免空复制被当成成功
         var page = client.listObjects(bucket, "$fromKey/", delimiter = null, continuationToken = null)
         if (page.entries.isEmpty() && !page.truncated) throw VfsException.NotFound(sourceUri)
+        // total：首轮枚举就能数清（不多页）时才给准确值；多页时置 -1 表示「未知」，
+        // 免得为了一个数字把整棵子树多扫一遍。
+        val total = if (page.truncated) -1 else page.entries.size
         var token: String? = null
         var copied = 0
         val created = ArrayList<String>()
@@ -320,6 +350,7 @@ class S3Vfs(
                     client.copyObject(bucket, entry.key, target)
                     copied++
                     if (target in preexisting) overwritten++ else created += target
+                    notifyProgress(onProgress, copied, total)
                 }
                 token = advancedToken(page, token)
                 if (!page.truncated || token == null) break
@@ -334,6 +365,12 @@ class S3Vfs(
         }
         if (copied > 0) Logx.i("S3Vfs", "copied $copied objects $fromKey/ → $toKey/")
         return copied
+    }
+
+    /** 进度回调：未设置时零开销；回调抛异常一律吞掉（进度不能破坏复制本身）。 */
+    private fun notifyProgress(onProgress: ((Int, Int) -> Unit)?, done: Int, total: Int) {
+        if (onProgress == null) return
+        runCatching { onProgress(done, total) }
     }
 
     /** 目标前缀下**已存在**的 key 快照（一次分页扫描）：回滚时这些 key 必须排除。 */

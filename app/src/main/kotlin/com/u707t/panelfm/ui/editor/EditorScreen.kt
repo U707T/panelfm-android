@@ -2,13 +2,17 @@ package com.u707t.panelfm.ui.editor
 
 import android.graphics.Typeface
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -17,6 +21,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -24,12 +29,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.u707t.panelfm.AppContainer
 import com.u707t.panelfm.core.common.CodeFormatter
 import com.u707t.panelfm.core.common.CrashLog
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.LineOps
+import com.u707t.panelfm.core.common.sweepStaleFiles
 import com.u707t.panelfm.core.data.PrefsStore
+import com.u707t.panelfm.core.model.ConflictPolicy
+import com.u707t.panelfm.core.model.TransferOp
 import com.u707t.panelfm.core.ui.ErrorState
 import com.u707t.panelfm.core.ui.LoadingState
 import com.u707t.panelfm.core.ui.LocalPanelDarkTheme
@@ -37,7 +48,11 @@ import com.u707t.panelfm.core.ui.safeAreaPadding
 import com.u707t.panelfm.core.vfs.FileMetadata
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
+import com.u707t.panelfm.core.vfs.local.LocalVolumes
+import com.u707t.panelfm.ui.browser.PaneSide
+import com.u707t.panelfm.ui.browser.enqueueDetailed
 import com.u707t.panelfm.ui.browser.refreshAll
+import com.u707t.panelfm.ui.browser.transferRequest
 import io.github.rosemoe.sora.event.ContentChangeEvent
 import io.github.rosemoe.sora.event.PublishSearchResultEvent
 import io.github.rosemoe.sora.widget.CodeEditor
@@ -50,6 +65,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * 文本编辑器（页面壳）。
@@ -108,6 +124,17 @@ fun EditorScreen(
     var loading by remember { mutableStateOf(true) }
     var status by remember { mutableStateOf<String?>(null) }
     var dirty by remember { mutableStateOf(false) }
+    /**
+     * 挂载点是否只读（`VfsCapabilities.writable == false`）。
+     *
+     * 压缩包内条目就是这种：编辑得动，但**写不回去**。旧实现完全不看这个位 —— 保存按钮永远亮着，
+     * 用户改完按保存必然失败。现在打开时按能力位进只读态：保存入口关掉 + 常驻提示 + 「复制原件到窗格」。
+     */
+    var readOnly by remember { mutableStateOf(false) }
+    /** 点「重试」自增：重新跑一次首开装载（与 `PreviewScreen` 同一范式）。 */
+    var retryToken by remember { mutableIntStateOf(0) }
+    /** 发现「比源文件新的草稿」时非空：弹恢复确认。 */
+    var pendingDraft by remember { mutableStateOf<EditorDraftOffer?>(null) }
     val documentOperations = remember { EditorDocumentOperations() }
     var diskOperationBusy by remember { mutableStateOf(false) }
     /** 整篇重写操作（格式化 / 行操作…）在后台计算中：期间不接受第二个同类操作 */
@@ -158,12 +185,16 @@ fun EditorScreen(
     var themeDialog by remember { mutableStateOf(false) }
     var fontSizeDialog by remember { mutableStateOf(false) }
     var confirmReload by remember { mutableStateOf(false) }
-    var confirmOverwrite by remember { mutableStateOf(false) }
     var confirmLargeOpen by remember { mutableStateOf(false) }
     var pendingOpenSize by remember { mutableStateOf(0L) }
     var pendingSaveCharset by remember { mutableStateOf<String?>(null) }
     var pendingSaveDone by remember { mutableStateOf<() -> Unit>({}) }
     var pendingReloadCharset by remember { mutableStateOf<String?>(null) }
+    /**
+     * 保存前的外部改动提示（四态里的 CHANGED / MISSING）。非空 = 等用户确认覆盖；
+     * UNKNOWN 不进这里（只提示、不拦）。
+     */
+    var pendingSaveGuard by remember { mutableStateOf<SaveGuard?>(null) }
 
     // 编辑器实例 + 「待灌入文本」。用普通容器（非 Compose state）避免在组合期写状态。
     val editorHolder = remember { arrayOfNulls<CodeEditor>(1) }
@@ -179,6 +210,95 @@ fun EditorScreen(
     val appliedMagnifier = remember { arrayOfNulls<Boolean>(1) }
     val appliedFluent = remember { arrayOfNulls<Boolean>(1) }
     val appliedFontSize = remember { intArrayOf(-1) }
+
+    // ---- 未保存草稿（Activity 重建 / 进程回收的兜底，见 `EditorSessionPolicy` 的说明）
+    // 放在 `editorHolder` 之后：这里要读编辑器正文，局部函数不能引用后面才声明的局部量。
+    /** 本页对应的草稿文件（`cache/editor-draft/<uri 短哈希>.txt`）。 */
+    fun draftFile(): File =
+        File(editorDraftDir(container.appDirs.cacheDir), editorDraftFileName(uri.toString()))
+
+    /**
+     * 退到后台时把正文落成草稿。
+     *
+     * 三条纪律：
+     *  - 只在「有改动 + 没有整篇操作在跑 + 不超限」时做（[draftShouldWrite]）；
+     *  - **超限连整篇快照都不做**：这一步在主线程上，给 8 MB 文档 toString 就可能被判 ANR，
+     *    而超限的文档本来也不该落草稿；
+     *  - 失败只记日志，绝不打断用户（后台化时弹任何东西都是干扰）。
+     */
+    fun writeDraft() {
+        val ed = editorHolder[0] ?: return
+        val chars = ed.text.length
+        val limit = wholeTextOpLimitChars(inArchive)
+        if (!draftShouldWrite(dirty, textOpBusy, chars, limit)) {
+            if (dirty && !textOpBusy && chars > limit) {
+                recordEditorFailure("draft", IllegalStateException("草稿跳过：$chars 字符超过上限 $limit"), chars)
+            }
+            return
+        }
+        // 快照必须在主线程取（sora 文档模型不是线程安全的），写盘交给 AppContainer 的应用级作用域：
+        // `rememberCoroutineScope()` 会随组合销毁被取消，ON_STOP 之后紧接着离场（返回 / 被系统销毁）时
+        // 那次写盘就白做了。这里是「兜底」，不能依赖组合还活着。
+        val snapshot = runEditorSafe { ed.text.toString() }
+        val text = snapshot.getOrNull() ?: return
+        val target = draftFile()
+        // 日志里要带文件大小，而 `meta` 是 Compose 状态：在主线程读好再带进 IO 闭包
+        val fileSize = meta?.size ?: -1L
+        container.scope.launch(Dispatchers.IO) {
+            val saved = runCatching {
+                target.parentFile?.mkdirs()
+                target.writeText(text, Charsets.UTF_8)
+            }.isSuccess
+            if (!saved) {
+                runCatching {
+                    CrashLog.record(
+                        "editor",
+                        IllegalStateException("草稿写入失败"),
+                        thread = Thread.currentThread().name,
+                        extra = editorFailureExtra("draft", text.length, inArchive, fileSize),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 保存成功 / 用户丢弃后清掉草稿（失败无所谓：下次打开按 mtime 判是过期草稿，会被清理）。
+     *
+     * **必须走应用级作用域**（审计复核 R3）：旧实现用 `rememberCoroutineScope().launch`，
+     * 而「放弃修改」在同一个 lambda 里紧接着 `onBack()` —— 组合销毁时那次 launch 被取消，
+     * delete 根本没执行，下次打开又把用户刚丢掉的内容问一遍「要恢复吗」。
+     */
+    fun discardDraft() {
+        val target = draftFile()
+        container.scope.launch(Dispatchers.IO) { runCatching { target.delete() } }
+    }
+
+    /**
+     * 装载完成后检查草稿：比源文件新才问「恢复 / 丢弃 / 取消」。
+     *
+     * 判定在 [draftRestoreDecision] 里（纯函数）：源文件不比草稿旧 → 草稿已过时，顺手删掉；
+     * 源文件 mtime 拿不到（远端常见）→ 照样问，宁可多问一句也不静默丢内容。
+     */
+    suspend fun offerDraft(sourceModified: Long) {
+        val target = draftFile()
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                if (!target.isFile) {
+                    null
+                } else {
+                    Triple(target.lastModified(), target.readText(Charsets.UTF_8), target.length())
+                }
+            }.getOrNull()
+        } ?: return
+        val (modified, text, _) = loaded
+        when (draftRestoreDecision(modified, text.length, sourceModified, wholeTextOpLimitChars(inArchive))) {
+            DraftRestore.NOTHING -> Unit
+            DraftRestore.STALE -> withContext(Dispatchers.IO) { runCatching { target.delete() } }
+            DraftRestore.PROMPT ->
+                pendingDraft = EditorDraftOffer(target, text, modified, text.length)
+        }
+    }
 
     // 查找 / 替换：状态与 sora searcher 的交互全部收在控制器里
     val find = remember {
@@ -260,13 +380,22 @@ fun EditorScreen(
      * @param blocked 读取完成、真正灌入之前的检查（重载用它判断「期间有没有新修改」）；
      *                在「正在装载」那一帧（48 ms）之后、`pushText` 之前复核，
      *                返回非 null 表示放弃本次灌入并展示该提示。
+     * @param restoreCursor 重载时为 true：先记光标（行 / 列），装载完成后夹取恢复。
+     *                首次装载保持编辑器默认的 (0,0)（用户还没在这里编辑过，回原位没意义）。
      * @return null = 成功；否则是可展示的失败原因。
      */
     suspend fun openWhole(
         vfs: VirtualFileSystem,
         charsetOverride: String?,
+        restoreCursor: Boolean = false,
         blocked: () -> String? = { null },
     ): String? {
+        // 重载前先记光标：`pushText` 会 setText（行号全部重建），不记就只能回文件开头
+        val caret = if (restoreCursor) {
+            editorHolder[0]?.let { it.cursor.leftLine to it.cursor.leftColumn }
+        } else {
+            null
+        }
         val decoded = try {
             readWholeText(vfs, uri, charsetOverride, max = readLimitBytes)
         } catch (e: CancellationException) {
@@ -291,6 +420,14 @@ fun EditorScreen(
         }
         val failure = pushText(decoded.text)
         if (failure != null) return failure
+        // 光标恢复与 runWholeTextOp 同口径：行、列都夹取到新文档范围内
+        if (caret != null) {
+            editorHolder[0]?.let { ed ->
+                val line = caret.first.coerceIn(0, (ed.lineCount - 1).coerceAtLeast(0))
+                val column = caret.second.coerceIn(0, ed.text.getColumnCount(line))
+                runCatching { ed.setSelection(line, column, true) }
+            }
+        }
         charset = decoded.charset
         dirty = false
         // 装载提示只服务于这一次 setText；调用方随后会写自己的状态（已重新加载 / 流畅模式…）
@@ -351,6 +488,7 @@ fun EditorScreen(
         unchanged: String = "「$action」没有可操作的内容",
         failure: String = "「$action」失败",
         keepEol: Boolean = true,
+        onApplied: () -> Unit = {},
         op: (text: String, cursorLine: Int) -> String?,
     ) {
         val ed = editorHolder[0] ?: return
@@ -418,6 +556,9 @@ fun EditorScreen(
                     recordEditorFailure(action, applyFailure, computed.length)
                     status = editorFailureText(action, applyFailure, computed.length, inArchive)
                 } else {
+                    // 只有真正写进正文才执行「副作用」（如剪切行的写剪贴板）：
+                    // 被拒绝 / 忙碌 / 无结果时不能动剪贴板，否则用户粘贴出来的是上一次的内容。
+                    runCatching { onApplied() }
                     status = done
                 }
             } catch (e: CancellationException) {
@@ -511,7 +652,17 @@ fun EditorScreen(
     /** 只允许已写入的版本清除修改标志或执行「保存并离开」。 */
     fun requestSave(useCharset: String? = null, overwrite: Boolean = false, onSaved: () -> Unit = {}) {
         val ed = editorHolder[0] ?: return
-        if (confirmOverwrite) return
+        // 只读挂载（压缩包内条目）：保存必然失败，先在入口说清原因与出路，不进错误路径
+        if (readOnly) {
+            status = readOnlyNotice(inArchive)
+            return
+        }
+        if (pendingSaveGuard != null) {
+            // 旧写法直接 return：从「有未保存修改」对话框点「保存并返回」时，覆盖确认框还开着，
+            // 用户点下去没有任何反应（看起来像卡住/失灵）。这里至少给一句反馈。
+            status = "请先处理上面的提示"
+            return
+        }
         // 整篇快照同样是一次大分配：OOM 从点击回调冒出去就是闪退，这里先收成提示。
         val snapshot = runEditorSafe { ed.text.toString() }
         val snapshotFailure = snapshot.exceptionOrNull()
@@ -522,31 +673,42 @@ fun EditorScreen(
         }
         val text = snapshot.getOrThrow()
         launchDocumentOperation { revision ->
+            var preSaveNotice: String? = null
             if (!overwrite) {
+                // 四态判定（见 EditorSessionPolicy）：变了要拦、文件没了单独说、取不到只提示不拦
                 val before = meta
-                val now = statQuietly(container, uri)
-                currentCoroutineContext().ensureActive()
-                if (before != null && fileChangedSince(before, now)) {
-                    pendingSaveCharset = useCharset
-                    pendingSaveDone = onSaved
-                    confirmOverwrite = true
-                    return@launchDocumentOperation
+                if (before != null) {
+                    val guard = saveGuardFor(externalChangeSince(before, probeStat(container, uri)), before.name)
+                    currentCoroutineContext().ensureActive()
+                    if (guard.askConfirm) {
+                        pendingSaveCharset = useCharset
+                        pendingSaveDone = onSaved
+                        pendingSaveGuard = guard
+                        return@launchDocumentOperation
+                    }
+                    preSaveNotice = guard.notice
                 }
             }
             val saveCharset = useCharset ?: charset
             val outcome = saveText(container, uri, text, saveCharset, originalMode)
             currentCoroutineContext().ensureActive()
             val result = saveStatusText(outcome, saveCharset)
-            status = result
+            status = preSaveNotice?.let { "$result（$it）" } ?: result
             if (outcome.ok) {
                 charset = outcome.charset
                 // stat 挂起时也可能收到新输入，必须在刷新基准后再判定版本。
-                val savedMeta = statQuietly(container, uri)
+                // 取不到（断连 / 刚被删）就**清掉基准**：下次不比较（宁可少拦）；
+                // 旧实现写的是 `savedMeta ?: meta`，会拿着已经过期的基准继续比，等于永远误报。
+                // 取舍（复核 R5，有意为之）：基准为 null 之后，本页**不再做外部改动检查**——
+                // 也就是「保存过一次之后发生在别处的改动」不会再拦。代价是一次静默覆盖的可能，
+                // 换来的是「断网 / 权限不稳时每次保存都弹一次假警报」。重新加载 / 重进本页会重建基准。
+                meta = statQuietly(container, uri)
                 currentCoroutineContext().ensureActive()
-                meta = savedMeta ?: meta
                 container.browser.refreshAll()
                 if (documentOperations.isCurrent(revision)) {
                     dirty = false
+                    // 正文已经落盘，草稿没有存在意义了
+                    discardDraft()
                     onSaved()
                 } else {
                     status = "$result；之后的修改尚未保存"
@@ -575,7 +737,8 @@ fun EditorScreen(
                     return@launchDocumentOperation
                 }
                 // 读取 / 解码 / setText 的 OOM 都在 openWhole 里收成文案；这里只负责展示
-                val failure = openWhole(vfs, override, blocked = {
+                // 重载保留光标位置（首次装载不传这个参数，仍回文件开头）
+                val failure = openWhole(vfs, override, restoreCursor = true, blocked = {
                     if (!documentOperations.isCurrent(revision)) {
                         "重新加载期间有新修改，已保留当前内容"
                     } else {
@@ -603,7 +766,7 @@ fun EditorScreen(
 
     /** 重新加载入口：有未保存修改时先确认（修改会被丢弃）。 */
     fun requestReload(charsetOverride: String?) {
-        if (editorHolder[0] == null || confirmOverwrite) return
+        if (editorHolder[0] == null || pendingSaveGuard != null) return
         if (documentOperations.inProgress) {
             status = "文件操作尚未结束，请稍候"
             return
@@ -627,13 +790,73 @@ fun EditorScreen(
         status = if (copied) "已复制该行" else "复制到剪贴板失败"
     }
 
-    /** 「剪切行」：被剪内容写入剪贴板，再从正文删除（与 MT 的 Cut line 对齐）。 */
+    /**
+     * 「剪切行」：被剪内容写入剪贴板，再从正文删除（与 MT 的 Cut line 对齐）。
+     *
+     * 写剪贴板走 `onApplied`：整篇操作被拒绝（超限 / 忙碌 / 没有可剪的行）时**不能**动剪贴板 ——
+     * 旧实现在调用 `runWholeTextOp` 之后无条件 `setText`，于是「剪切行」失败后用户粘贴出来的是
+     * 这一行的副本，正文其实没删（审计 🔵）。
+     */
     fun cutCurrentLine() {
         val ed = editorHolder[0] ?: return
         val payload = lineTextOf(ed)
-        runWholeTextOp("剪切行") { t, i -> LineOps.cutLine(t, i).first }
-        if (!payload.isNullOrEmpty()) {
-            runCatching { clipboard.setText(AnnotatedString(payload)) }
+        runWholeTextOp(
+            action = "剪切行",
+            onApplied = {
+                if (!payload.isNullOrEmpty()) runCatching { clipboard.setText(AnnotatedString(payload)) }
+            },
+        ) { t, i -> LineOps.cutLine(t, i).first }
+    }
+
+    /**
+     * 只读挂载下的出路：「复制原件到窗格」—— 把**磁盘上的原文件**复制到焦点窗格所在目录。
+     *
+     * 为什么不说「保存」（复核 R2）：这个动作复制的是磁盘上的原文件，用户改过的正文一个字都不会
+     * 进副本 —— 叫「保存到当前窗格」就是在骗人（它会显示「已保存」，而修改照样丢失）。
+     *
+     * 为什么不做「先把正文写到临时文件再入队」那条路（更彻底但更不稳）：
+     *  - 传输源必须是 `VfsUri`，而应用私有 cache 目录**没有暴露成卷**（`LocalVolumes` 只挂了
+     *    filesDir / incoming，且 `incoming` 是缓存卷、写入被显式拒绝，见 `INCOMING_WRITE_DENIED`）；
+     *    要落一个能被传输引擎当源的临时文件，就得新建卷或往 filesDir 里塞用户可见的目录 ——
+     *    那是 `LocalVolumes` 明确不想做的事，还会多出一套临时文件的清理与失败回滚。
+     *  - 因此这里只做「复制原件」并把话说清；要保留修改，请在编辑器里把正文复制走。
+     *
+     * 与 `PreviewScreen.saveIncomingToCurrentPane` 同一口径（压缩包 / 接收目录 / 只读目标直接给
+     * 可行动提示；冲突用 KEEP_BOTH 变自动改名，因为空间不足 / 冲突的确认框挂在浏览器 Page 下，
+     * 编辑器在它上面时不会被组合）。
+     */
+    fun copySourceToPane() {
+        val st = container.browser.state.value
+        val dest = if (st.focused == PaneSide.LEFT) st.left.uri else st.right.uri
+        if (dest.scheme == "archive") {
+            status = "当前窗格是压缩包，请先切到普通目录"
+            return
+        }
+        if (dest.scheme == "local" && dest.authority == LocalVolumes.AUTHORITY_INCOMING) {
+            status = "当前窗格就是接收目录，请切到目标目录"
+            return
+        }
+        val destVfs = container.locator.find(dest)
+        if (destVfs != null && !destVfs.capabilities.writable) {
+            status = "当前窗格不可写入：${dest.displayPath}"
+            return
+        }
+        runCatching {
+            container.browser.enqueueDetailed(
+                container.browser.transferRequest(
+                    sources = listOf(uri),
+                    destDir = dest,
+                    op = TransferOp.COPY,
+                    conflict = ConflictPolicy.KEEP_BOTH,
+                ),
+            )
+        }.onSuccess { enqueued ->
+            if (enqueued != null && !enqueued.merged) {
+                // 明说副本里没有本次编辑：否则用户会以为「已提交 = 保存好了」
+                status = "已提交传输任务：复制原件到 ${dest.displayPath}（副本不含本次编辑）"
+            }
+        }.onFailure {
+            status = "复制失败：${it.message ?: "无法创建传输任务"}"
         }
     }
 
@@ -882,13 +1105,41 @@ fun EditorScreen(
         languagesReady = true
     }
 
+    // ---- 草稿目录按龄清理（启动 / 进编辑器时各一次）：保留窗口与物化缓存同一档。
+    // 保留当前文件的草稿（[draftFile]），否则「打开文件 → 清理 → 提示恢复」的顺序会把自己的草稿删掉。
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                sweepStaleFiles(
+                    editorDraftDir(container.appDirs.cacheDir),
+                    keep = draftFile(),
+                    maxAgeMs = DRAFT_RETENTION_MS,
+                )
+            }
+        }
+    }
+
+    // ---- 退到后台时落草稿：Activity 被重建 / 进程被回收后，`remember` 的路由栈与正文一起消失，
+    // 草稿是编辑器侧唯一的兜底（上游根因是 AppRoot 的 remember 路由栈，不在本单元范围）。
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) writeDraft()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     // ---- 打开文件：一律整篇进编辑器（> 16 MB 先确认、> 64 MB 拒绝；> 2 MB 自动开流畅模式）
-    LaunchedEffect(uri) {
+    // retryToken：错误页的「重试」自增它就重跑（与 PreviewScreen 同一范式）。
+    LaunchedEffect(uri, retryToken) {
         try {
             val vfs = container.resolveSession(uri) ?: throw IllegalStateException("会话不可用")
             val info = withContext(Dispatchers.IO) { vfs.stat(uri) }
             meta = info
             originalMode = info.permissions
+            // 只读挂载（压缩包内条目）：保存入口关掉 + 常驻提示，而不是等用户按保存才报错
+            readOnly = !vfs.capabilities.writable
             val fileName = info.name.ifEmpty { uri.name }
             val auto = EditorLanguages.scopeOf(fileName)
             autoScope = auto
@@ -922,9 +1173,13 @@ fun EditorScreen(
                         val failure = openWhole(vfs, null)
                         if (failure != null) {
                             error = failure
-                        } else if (plan.autoFluent) {
-                            // 放在装载之后：openWhole 会清掉自己的「正在装载」提示，避免覆盖它
-                            status = autoFluentNotice()
+                        } else {
+                            if (plan.autoFluent) {
+                                // 放在装载之后：openWhole 会清掉自己的「正在装载」提示，避免覆盖它
+                                status = autoFluentNotice()
+                            }
+                            // 有比源文件新的草稿就问「恢复 / 丢弃 / 取消」（见 draftRestoreDecision）
+                            offerDraft(info.lastModified)
                         }
                         loading = false
                     }
@@ -968,11 +1223,15 @@ fun EditorScreen(
 
     Column(Modifier.fillMaxSize().safeAreaPadding()) {
         EditorTopBar(
-            title = (meta?.name ?: uri.name) + if (dirty) " *" else "",
+            // 只读挂载在标题上就说清（顶栏没有常驻副标题的位置，详细信息在下面那条横幅里）
+            title = (meta?.name ?: uri.name) +
+                (if (dirty) " *" else "") +
+                (if (readOnly) "（只读）" else ""),
             onBack = { attemptLeave() },
             canUndo = canUndo,
             canRedo = canRedo,
-            canSave = dirty && !diskOperationBusy,
+            // 只读挂载不给保存按钮：旧实现只看「脏不脏」，压缩包内条目必然保存失败
+            canSave = editorSaveEnabled(dirty, diskOperationBusy, readOnly),
             menuInput = menuInput,
             onUndo = { editorHolder[0]?.let { it.undo(); syncUndoState(it) } },
             onRedo = { editorHolder[0]?.let { it.redo(); syncUndoState(it) } },
@@ -988,6 +1247,26 @@ fun EditorScreen(
             onMenuAction = { onMenuAction(it) },
         )
 
+        // 只读挂载（压缩包内条目）的常驻提示 + 出路：不是等用户按保存才报错，
+        // 而是打开就说清「写不回去」并给一条能走的路（复制到窗格）。
+        if (readOnly) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    readOnlyNotice(inArchive),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { copySourceToPane() }) { Text("复制原件到窗格") }
+            }
+        }
+
         status?.let {
             Text(
                 it,
@@ -999,7 +1278,17 @@ fun EditorScreen(
 
         when {
             loading -> LoadingState(modifier = Modifier.weight(1f).fillMaxWidth())
-            error != null -> ErrorState("打开失败：$error", modifier = Modifier.weight(1f).fillMaxWidth())
+            // 首开失败给「重试」入口：旧实现只有一屏死文案，网络抖动 / 会话刚断就只能退出去重进
+            error != null -> ErrorState(
+                "打开失败：$error",
+                actionLabel = "重试",
+                onAction = {
+                    error = null
+                    loading = true
+                    retryToken++
+                },
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
             else -> {
                 Column(Modifier.weight(1f).fillMaxWidth()) {
                     AndroidView(
@@ -1229,8 +1518,11 @@ fun EditorScreen(
     if (confirmDiscard) {
         EditorDiscardDialog(
             fileName = meta?.name ?: uri.name,
+            // 只读挂载（压缩包内条目）没有「保存」这条路：按钮直接不出现，别挖一个必失败的路
+            canSave = !readOnly,
             onSaveAndLeave = { confirmDiscard = false; requestSave { onBack() } },
-            onDiscard = { confirmDiscard = false; onBack() },
+            // 明确「放弃修改」= 这些内容不要了：连草稿一起删，否则下次打开又会问「要不要恢复」
+            onDiscard = { confirmDiscard = false; discardDraft(); onBack() },
             onDismiss = { confirmDiscard = false },
         )
     }
@@ -1242,6 +1534,8 @@ fun EditorScreen(
             confirmLabel = "丢弃并重新加载",
             onConfirm = {
                 confirmReload = false
+                // 同上：丢弃的修改不该以草稿形式再冒出来
+                discardDraft()
                 reload(pendingReloadCharset)
             },
             onDismiss = { confirmReload = false },
@@ -1266,6 +1560,8 @@ fun EditorScreen(
                             error = failure
                         } else {
                             status = autoFluentNotice()
+                            // 确认后才装载的大文件同样要问草稿（offerDraft 内部只读一次文件）
+                            offerDraft(meta?.lastModified ?: -1L)
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -1284,19 +1580,53 @@ fun EditorScreen(
         )
     }
 
-    if (confirmOverwrite) {
+    // 发现未保存草稿（比源文件新）：恢复 / 丢弃 / 取消
+    pendingDraft?.let { offer ->
+        EditorDraftDialog(
+            fileName = meta?.name ?: uri.name,
+            savedAt = draftTimestampText(offer.savedAt),
+            chars = offer.chars,
+            onRestore = {
+                pendingDraft = null
+                // 恢复只把草稿灌回正文并标记为「已修改」，磁盘上的文件不动；草稿留着（仍是未保存状态）
+                val failure = pushText(offer.text)
+                if (failure != null) {
+                    status = failure
+                } else {
+                    dirty = true
+                    status = "已恢复草稿（${draftTimestampText(offer.savedAt)}，${offer.chars} 字符）；记得保存"
+                }
+            },
+            onDiscard = {
+                pendingDraft = null
+                scope.launch {
+                    withContext(Dispatchers.IO) { runCatching { offer.file.delete() } }
+                    status = "已丢弃草稿"
+                }
+            },
+            // 取消 = 什么都不动：草稿仍在磁盘上，下次打开还会问
+            onDismiss = {
+                pendingDraft = null
+                status = "草稿已保留，下次打开再询问"
+            },
+        )
+    }
+
+    // 保存前的外部改动（四态里的 CHANGED / MISSING）：标题与按钮按实际状态说话，
+    // 「文件没了」不再被说成「被其他程序修改过」。
+    pendingSaveGuard?.let { guard ->
         EditorConfirmDialog(
-            title = "文件已被外部修改",
-            message = "「${meta?.name ?: uri.name}」在编辑器打开后被其他程序修改过，继续保存会覆盖那些改动。",
-            confirmLabel = "覆盖保存",
+            title = guard.title,
+            message = guard.prompt ?: "",
+            confirmLabel = guard.confirmLabel,
             onConfirm = {
-                confirmOverwrite = false
+                pendingSaveGuard = null
                 val done = pendingSaveDone
                 pendingSaveDone = {}
                 requestSave(useCharset = pendingSaveCharset, overwrite = true, onSaved = done)
             },
             onDismiss = {
-                confirmOverwrite = false
+                pendingSaveGuard = null
                 pendingSaveDone = {}
                 status = "已取消保存"
             },
@@ -1307,6 +1637,19 @@ fun EditorScreen(
 /** 取编辑器当前行文本（剪贴板用）；无实例 / 越界返回 null。 */
 private fun lineTextOf(ed: CodeEditor?): String? =
     ed?.let { runCatching { it.text.getLineString(it.cursor.leftLine) }.getOrNull() }
+
+/**
+ * 待确认的草稿：磁盘上的草稿文件 + 已经读进内存的正文。
+ *
+ * [savedAt] 是草稿文件最后修改时间（展示「保存于 …」），[chars] 是草稿字符数（对话框里给用户
+ * 一个「这份草稿有多大」的判断依据）。
+ */
+private data class EditorDraftOffer(
+    val file: File,
+    val text: String,
+    val savedAt: Long,
+    val chars: Int,
+)
 
 /** 「尚未设置过语言」的哨兵（用来区分「没设置」与「设置成纯文本」）。 */
 private val NoLanguage = Any()

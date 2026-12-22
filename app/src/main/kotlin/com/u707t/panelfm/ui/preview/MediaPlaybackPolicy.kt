@@ -288,6 +288,32 @@ internal object MediaPlaybackPolicy {
     fun stallTick(state: WatchdogState, giveUp: Boolean): WatchdogState =
         state.copy(stalled = giveUp)
 
+    // ------------------------------------------------------------------ 退到后台即暂停
+
+    /**
+     * 「退到后台」该不该暂停（纯函数，`MediaPlaybackPolicyTest` 直接锁）。
+     *
+     * 判据来源有两条，**任一成立**就算退到后台：
+     *  - `activityStopped`：本 Activity 收到 `ON_STOP`（Home / 切走 / 熄屏的快路径）；
+     *  - `processStopped`：`ProcessLifecycleOwner` 的 `ON_STOP`（整个应用不可见）。
+     *    分屏 / 自由窗口下 Activity 常常停在 STARTED、收不到 `ON_STOP`，只有这一条能兜住
+     *    ——代价是它比 Activity 分支晚约 700ms。
+     *
+     * @param backgroundPlay 设置里的「自动后台播放」：开了就永不自动暂停
+     * @param playing 当前**播放意图**（`playWhenReady`）；本来就没在播就别动它，
+     *   否则「用户手动暂停 → 退后台 → 回前台」会自己响起来
+     */
+    fun shouldPauseForBackground(
+        activityStopped: Boolean,
+        processStopped: Boolean,
+        backgroundPlay: Boolean,
+        playing: Boolean,
+    ): Boolean {
+        if (backgroundPlay) return false
+        if (!activityStopped && !processStopped) return false
+        return playing
+    }
+
     // ------------------------------------------------------------------ 播放键图标 / 进度刷新
 
     /**

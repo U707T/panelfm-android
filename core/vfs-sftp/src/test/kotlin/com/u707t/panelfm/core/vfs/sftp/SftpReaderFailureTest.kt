@@ -66,6 +66,23 @@ class SftpReaderFailureTest {
         assertTrue(sftpReadFailure(auth, target) === auth)
     }
 
+    /** R6①：写流断链与读侧同一套口径（SFTP 侧之前只有读侧用例）。 */
+    @Test
+    fun `写流断链归一成可重试写入中断`() {
+        val reset = SocketException("Connection reset")
+        val failure = sftpWriteFailure(reset, target)
+        assertTrue("写流失败要归一到 Network：$failure", failure is VfsException.Network)
+        val network = failure as VfsException.Network
+        assertEquals(VfsException.Network.Kind.UNREACHABLE, network.kind)
+        assertTrue("文案前缀是写入中断：${network.message}", network.message.orEmpty().contains("写入中断"))
+        assertTrue("文案要说明可重试：${network.message}", network.message.orEmpty().contains("可重试"))
+        assertTrue("必须保留 cause", network.cause === reset)
+        assertEquals("UI 文案必须是中文", "无法访问该地址", network.userMessage)
+
+        val timeout = sftpWriteFailure(SocketTimeoutException("Write timed out"), target)
+        assertEquals(VfsException.Network.Kind.TIMEOUT, (timeout as VfsException.Network).kind)
+        assertTrue("超时文案也要带写入中断：${timeout.message}", timeout.message.orEmpty().contains("写入中断"))
+    }
     @Test
     fun `非IO异常不冒充网络问题`() {
         val failure = sftpReadFailure(IllegalStateException("状态错乱"), target)

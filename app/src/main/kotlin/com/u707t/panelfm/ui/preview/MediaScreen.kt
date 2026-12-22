@@ -177,32 +177,87 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
      * （而且音频焦点请求在后台很可能被拒）。挂起到 ON_START 再起播。
      */
     var resumeWhenStarted by remember { mutableStateOf(false) }
+
+    /**
+     * 「退到后台」的两个判据来源。
+     *
+     * - Activity 收到 `ON_STOP`：Home / 切走 / 熄屏的**快路径**；
+     * - `ProcessLifecycleOwner` 收到 `ON_STOP`：**整个应用不可见**。分屏 / 自由窗口下本 Activity
+     *   常常停在 STARTED、一辈子收不到 `ON_STOP`，只有这一条能兜住（代价是晚约 700ms）。
+     *
+     * 两个都复位成 false 才允许自动续播 —— 只看其中一个，会在一侧先回到前台时抢着出声。
+     */
+    var activityInBackground by remember { mutableStateOf(false) }
+    var processInBackground by remember { mutableStateOf(false) }
+
+    /** 按当前判据（纯函数 [MediaPlaybackPolicy.shouldPauseForBackground]）决定要不要暂停。 */
+    fun pauseForBackgroundIfNeeded() {
+        val pause = MediaPlaybackPolicy.shouldPauseForBackground(
+            activityStopped = activityInBackground,
+            processStopped = processInBackground,
+            backgroundPlay = backgroundPlayNow.value,
+            playing = runCatching { player.playWhenReady }.getOrDefault(false),
+        )
+        if (pause) {
+            pausedByBackground = true
+            runCatching { player.pause() }
+        }
+    }
+
+    /**
+     * 回到前台时续播「我们自己暂停的那次」。
+     *
+     * ⚠️ 必须两个判据都回到前台才续播：分屏场景里 Activity 从来没停过，
+     * 只有 `processInBackground` 会变 —— 旧实现只挂 Activity，分屏自动暂停后回前台永远不续播。
+     */
+    fun resumeAfterBackgroundIfNeeded() {
+        if (!activityInBackground && !processInBackground && pausedByBackground) {
+            pausedByBackground = false
+            runCatching { player.play() }
+        }
+    }
+
     DisposableEffect(lifecycleOwner, player) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
-                    if (!backgroundPlayNow.value &&
-                        runCatching { player.playWhenReady }.getOrDefault(false)
-                    ) {
-                        pausedByBackground = true
-                        runCatching { player.pause() }
-                    }
+                    activityInBackground = true
+                    pauseForBackgroundIfNeeded()
                 }
                 Lifecycle.Event.ON_START -> {
-                    if (pausedByBackground) {
-                        pausedByBackground = false
-                        runCatching { player.play() }
-                    } else if (resumeWhenStarted) {
+                    activityInBackground = false
+                    if (resumeWhenStarted) {
                         // 装载完成时页面还不可见 → 现在补上那次起播
                         resumeWhenStarted = false
                         runCatching { player.play() }
                     }
+                    resumeAfterBackgroundIfNeeded()
                 }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // 进程级生命周期：分屏 / 自由窗口下 Activity 收不到 ON_STOP 时的兜底（见上面的说明）
+    val processLifecycle = androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle
+    DisposableEffect(processLifecycle, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    processInBackground = true
+                    pauseForBackgroundIfNeeded()
+                }
+                Lifecycle.Event.ON_START -> {
+                    processInBackground = false
+                    resumeAfterBackgroundIfNeeded()
+                }
+                else -> Unit
+            }
+        }
+        processLifecycle.addObserver(observer)
+        onDispose { processLifecycle.removeObserver(observer) }
     }
 
     var isPlaying by remember { mutableStateOf(false) }
@@ -292,9 +347,17 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
 
     // 播放期间屏幕常亮；退出释放播放器；亮度改动退出时恢复
     val liveNowPlayingUri by rememberUpdatedState(currentItem?.uri ?: uri)
+    /**
+     * 视频面实例（`PlayerView`）。
+     *
+     * **拆卸顺序由这里固定**：Compose 不保证 `AndroidView.onRelease`（`view.player = null`）
+     * 一定发生在 `player.release()` 之前 —— 反过来的话，`PlayerView` 会短暂持有一个已释放的
+     * Media3 播放器（渲染线程 / Surface 回调走进去就是未定义行为）。所以下面的 onDispose
+     * 先摘画面、再 stop / release；`onRelease` 保留为兜底。
+     */
+    var playerView by remember { mutableStateOf<PlayerView?>(null) }
     DisposableEffect(player) {
         val win = activity?.window
-        win?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val listener = object : Player.Listener {
             override fun onPlayerError(e: PlaybackException) {
                 // 面向用户的文案：Media3 的原始 message 是英文技术细节（如
@@ -341,6 +404,10 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
         }
         player.addListener(listener)
         onDispose {
+            // 先摘画面再释放播放器（顺序见 playerView 的说明）
+            runCatching { playerView?.player = null }
+            playerView = null
+            // 兜底：常亮由下面的 keepScreenOn effect 负责，这里保证离开页面一定清掉
             win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             // 亮度不再写窗口（旧实现会改 window.attributes.screenBrightness，
             // 用户观感是「改了手机亮度」且退出后若没恢复就残留）。现在纯应用内遮罩，
@@ -349,6 +416,24 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
             runCatching { player.stop() }
             runCatching { player.release() }
         }
+    }
+
+    /**
+     * 屏幕常亮跟着**播放意图**，而不是「进了这个页面就一直亮」。
+     *
+     * 取舍写清楚（免得后来者以为是漏了）：
+     *  - `stalled`（卡死提示）**仍然常亮**：播放意图还在，屏幕灭了用户就看不清「继续播放」；
+     *  - `error != null`（播放失败面板）**允许灭屏**：那是一屏静止文案，常亮只是白耗电。
+     */
+    val keepScreenOn = error == null && (playWhenReady || isPlaying)
+    DisposableEffect(keepScreenOn) {
+        val win = activity?.window
+        if (keepScreenOn) {
+            win?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose { win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
     // 位置/缓冲轮询：只要**还有播放意图**（或仍在装载）就刷新，500ms 一次。
@@ -693,13 +778,19 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                     // isPlaying 为 false —— 那时旧实现什么都不显示，看起来就是「黑屏死掉」。
                     setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    // 交给页面持有：释放顺序要「先摘画面再 release 播放器」（见 playerView 的说明）
+                    playerView = this
                 }
             },
             update = { view ->
                 if (view.player !== player) view.player = player
                 if (view.resizeMode != resizeMode) view.resizeMode = resizeMode
             },
-            onRelease = { view -> view.player = null },
+            // 兜底：正常情况下 onDispose 已经先摘过画面了
+            onRelease = { view ->
+                view.player = null
+                if (playerView === view) playerView = null
+            },
             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout),
         )
         if (isAudioOnly) {
@@ -909,13 +1000,17 @@ fun MediaScreen(container: AppContainer, uri: VfsUri, title: String, onBack: () 
                     positionMs = target
                 },
                 onSeekEnd = {
+                    // 一次性消费「拖动前是否在播」：进度条手势被取消时 finally 会再落定一次，
+                    // 不消费就会二选判断 / 二次 play（见 MediaChrome 的 settle()）。
+                    val wasPlaying = ui.wasPlayingBeforeSeek
+                    ui.wasPlayingBeforeSeek = false
                     ui.seekPreview?.let {
                         player.seekTo(it)
                         positionMs = it
                     }
                     ui.seekPreview = null
                     ui.sliderDragging = false
-                    if (ui.wasPlayingBeforeSeek) player.play()
+                    if (wasPlaying) player.play()
                     stalled = false
                 },
                 onChangeMode = { changeMode() },

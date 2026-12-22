@@ -550,6 +550,68 @@ class MediaPlaybackPolicyTest {
 
     // ------------------------------------------------------------------ describeStall
 
+    // ------------------------------------------------------------------ 退到后台即暂停
+
+    /**
+     * 分屏 / 自由窗口下 Activity 停在 STARTED、收不到 `ON_STOP`，
+     * 只靠 Activity 分支就永远不会暂停（视频继续外放）。这条锁的是「进程级判据也要算数」。
+     */
+    @Test
+    fun `整个应用不可见也要暂停（分屏下 Activity 收不到 ON_STOP）`() {
+        assertTrue(
+            "processStopped=true 且未开后台播放、正在播 → 必须暂停",
+            MediaPlaybackPolicy.shouldPauseForBackground(
+                activityStopped = false,
+                processStopped = true,
+                backgroundPlay = false,
+                playing = true,
+            ),
+        )
+        assertTrue(
+            "Activity 快路径同样有效",
+            MediaPlaybackPolicy.shouldPauseForBackground(
+                activityStopped = true,
+                processStopped = false,
+                backgroundPlay = false,
+                playing = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `回到前台或已开后台播放都不暂停`() {
+        assertFalse(
+            "两个判据都在前台 → 不动作",
+            MediaPlaybackPolicy.shouldPauseForBackground(
+                activityStopped = false,
+                processStopped = false,
+                backgroundPlay = false,
+                playing = true,
+            ),
+        )
+        assertFalse(
+            "开了「自动后台播放」→ 永不自动暂停",
+            MediaPlaybackPolicy.shouldPauseForBackground(
+                activityStopped = true,
+                processStopped = true,
+                backgroundPlay = true,
+                playing = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `本来就没在播时不动作（避免回前台自己响起来）`() {
+        assertFalse(
+            MediaPlaybackPolicy.shouldPauseForBackground(
+                activityStopped = true,
+                processStopped = true,
+                backgroundPlay = false,
+                playing = false,
+            ),
+        )
+    }
+
     @Test
     fun `卡死文案必须带真实状态码（截图即可定位，不用猜）`() {
         val text = MediaPlaybackPolicy.describeStall(

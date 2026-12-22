@@ -55,6 +55,78 @@ class SftpStatusConsistencyTest {
         assertEquals("未知状态码没有映射", null, sftpStatusFailure(SftpConstants.SSH_FX_FAILURE, target))
     }
 
+    /** 🟡3：SSH_FX_FAILURE 是「服务器拒绝」，不是网络错误（旧实现归成 Network 会误导排查方向）。 */
+    @Test
+    fun `服务器拒绝的失败码不归网络错误`() {
+        val refusal = sftpServerRefusal(SftpConstants.SSH_FX_FAILURE, target)
+        assertTrue("必须是 Io：$refusal", refusal is VfsException.Io)
+        assertTrue("文案要点明服务器拒绝：${refusal.message}", refusal.message.orEmpty().contains("服务器拒绝了该操作"))
+    }
+
+    /** R1：连接层状态码（连接丢失 / 无连接）是断链，必须归可重试的网络错误。 */
+    @Test
+    fun `连接层状态码归可重试的网络错误`() {
+        val lost = sftpConnectionLostFailure(SftpConstants.SSH_FX_CONNECTION_LOST, "connection lost", null)
+        assertTrue("SSH_FX_CONNECTION_LOST 必须是 Network：$lost", lost is VfsException.Network)
+        val network = lost as VfsException.Network
+        assertEquals(VfsException.Network.Kind.UNREACHABLE, network.kind)
+        assertTrue("文案要是可重试的连接中断：${network.message}", network.message.orEmpty().contains("连接中断"))
+        assertTrue("文案要说明可重试：${network.message}", network.message.orEmpty().contains("可重试"))
+
+        val none = sftpConnectionLostFailure(SftpConstants.SSH_FX_NO_CONNECTION, null, null)
+        assertTrue("SSH_FX_NO_CONNECTION 同样是 Network：$none", none is VfsException.Network)
+        assertTrue("没有 message 时用状态码名字兜底：${none?.message}", none?.message.orEmpty().contains("SSH_FX_NO_CONNECTION"))
+
+        assertEquals(
+            "其它状态码不走这条路径",
+            null,
+            sftpConnectionLostFailure(SftpConstants.SSH_FX_FAILURE, "failure", null),
+        )
+
+        // 真正可达的入口（mapSftp 委托给 sftpErrorFor）：连接层状态码必须走断链口径
+        val viaMapper = sftpErrorFor(SftpException(SftpConstants.SSH_FX_CONNECTION_LOST, "lost"), target)
+        assertTrue("mapSftp 归类也必须是 Network：$viaMapper", viaMapper is VfsException.Network)
+        assertTrue("文案要是连接中断：${viaMapper.message}", viaMapper.message.orEmpty().contains("连接中断"))
+        val noConn = sftpErrorFor(SftpException(SftpConstants.SSH_FX_NO_CONNECTION, "none"), target)
+        assertTrue("SSH_FX_NO_CONNECTION 同样：$noConn", noConn is VfsException.Network)
+        val refused = sftpErrorFor(SftpException(SftpConstants.SSH_FX_FAILURE, "failure"), target)
+        assertTrue("通用拒绝仍是 Io：$refused", refused is VfsException.Io)
+    }
+
+    /**
+     * 🟡3：OpenSSH（v3）对「已存在」只回通用的 SSH_FX_FAILURE → touch / mkdir 必须探测后报 Conflict。
+     *
+     * 端到端跑不出来：MINA（本地服务端）对重名回的是 `SSH_FX_FILE_ALREADY_EXISTS`，
+     * 只有真实 OpenSSH 才会走「通用 FAILURE + 探测」这条路，所以这里锁判定函数本身。
+     */
+    @Test
+    fun `通用失败码加目标存在必须归冲突`() {
+        val conflict = sftpExistingConflict(SftpConstants.SSH_FX_FAILURE, target, targetExists = true)
+        assertTrue("SSH_FX_FAILURE + 已存在 → Conflict：$conflict", conflict is VfsException.Conflict)
+        assertEquals("已存在同名项：文件.bin", conflict?.message)
+        assertEquals(
+            "目标不存在时不能误报冲突（交给通用口径）",
+            null,
+            sftpExistingConflict(SftpConstants.SSH_FX_FAILURE, target, targetExists = false),
+        )
+        assertEquals(
+            "其它状态码有专用语义，不走这条探测",
+            null,
+            sftpExistingConflict(SftpConstants.SSH_FX_PERMISSION_DENIED, target, targetExists = true),
+        )
+    }
+    @Test
+    fun `服务器拒绝的状态码不能归成网络错误`() {
+        val refusal = sftpServerRefusal(SftpConstants.SSH_FX_FAILURE, target)
+        assertTrue("必须是 Io 而不是 Network：$refusal", refusal is VfsException.Io)
+        val message = refusal.message.orEmpty()
+        assertTrue("文案要点明服务器拒绝：$message", message.contains("服务器拒绝了该操作"))
+        assertTrue("文案要带状态码名字：$message", message.contains("SSH_FX_FAILURE"))
+        assertTrue("文案要带路径：$message", message.contains("/share/文件.bin"))
+        // 边界：读 / 写**流**的映射（sftpReadFailure / sftpWriteFailure）刻意保持「可重试的网络中断」口径 ——
+        // 传输中途的 status 失败按短时可重试处理更符合用户预期（重连一次常常就好了）。
+        // 这里只锁「文件操作层」的语义，避免把两套口径混为一谈。
+    }
     @Test
     fun `会话层只归与路径无关的两类其余按连接错误`() {
         // 权限 / 配额与具体文件无关：连接阶段也能给出一致的类型

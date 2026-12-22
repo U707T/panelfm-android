@@ -186,17 +186,35 @@ internal suspend fun readWholeText(
 }
 
 /**
- * 保存前判定「文件是否已被外部改动」（纯函数，可单测）。
+ * 保存前判定「文件是否已被外部改动」（四态，纯函数见 [externalChangeSince]）。
  *
- * 口径（宁少勿误报）：[now] == null（文件被删除 / 不可达）算改动；
- * 大小两边都已知且不同算改动；修改时间两边都已知（> 0）且不同算改动——
- * 远端 VFS 常常给不出 mtime（-1），那种情况只看大小。
+ * 旧实现叫 `fileChangedSince(before, now): Boolean`，把 `now == null`（**stat 失败或文件没了**）
+ * 一律当成「变过」：断网 / 权限不足时每次保存都多弹一次「被其他程序修改过」，
+ * 真正被删除时又不说「文件没了、保存会重建它」。现在分成
+ * 未变 / 变了 / 已不存在 / 无法确认 四态，调用方按 [saveGuardFor] 出文案。
  */
-internal fun fileChangedSince(before: FileMetadata, now: FileMetadata?): Boolean {
-    if (now == null) return true
-    if (before.size >= 0 && now.size >= 0 && before.size != now.size) return true
-    if (before.lastModified > 0 && now.lastModified > 0 && before.lastModified != now.lastModified) return true
-    return false
+internal fun externalChangeSince(before: FileMetadata, probe: StatProbe): ExternalChange =
+    externalChangeSince(before.size, before.lastModified, probe)
+
+/**
+ * 保存前重新取一次元数据，并区分「取不到」与「确实不存在」。
+ *
+ * 为什么不再用 `runCatching{...}.getOrNull()`：那样会把「断连 / 权限 / 超时」和
+ * 「文件被删」压成同一个 null，保存前的提示只能靠猜（见 [StatProbe]）。
+ */
+internal suspend fun probeStat(container: AppContainer, uri: VfsUri): StatProbe = try {
+    withContext(Dispatchers.IO) {
+        val vfs = container.resolveSession(uri) ?: return@withContext StatProbe.Unknown("会话不可用")
+        val meta = vfs.stat(uri)
+        StatProbe.Available(meta.size, meta.lastModified)
+    }
+} catch (e: CancellationException) {
+    throw e
+} catch (e: com.u707t.panelfm.core.vfs.VfsException.NotFound) {
+    // 协议明确回答「不存在」：文件被删除 / 移动
+    StatProbe.Missing
+} catch (t: Throwable) {
+    StatProbe.Unknown(t.message)
 }
 
 /** 保存前重新取一次元数据；取不到（已删除 / 断连）返回 null。 */
