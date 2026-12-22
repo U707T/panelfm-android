@@ -213,7 +213,18 @@ class FtpVfs(
         }
     }
 
+    /** 下载 / 上传各自的**独立控制连接**（不参与控制锁，close() 统一清理）。 */
     private val readerClients = java.util.concurrent.ConcurrentHashMap.newKeySet<FTPClient>()
+
+    private val writerClients = java.util.concurrent.ConcurrentHashMap.newKeySet<FTPClient>()
+
+    /**
+     * 正在上传的目标路径。
+     *
+     * 独立连接之后，「同一目标同时只有一个 writer」不再由控制锁兜住，改在这里显式占位：
+     * 两个 writer 同时写同一个 `.panelfm.part` 会互相截断，最后谁 commit 谁赢（数据不可预期）。
+     */
+    private val activeUploads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private fun disconnect() {
         runCatching { client?.logout() }
@@ -532,6 +543,9 @@ class FtpVfs(
     override fun close() {
         readerClients.toList().forEach { runCatching { it.disconnect() } }
         readerClients.clear()
+        writerClients.toList().forEach { runCatching { it.disconnect() } }
+        writerClients.clear()
+        activeUploads.clear()
         disconnect()
         _state.value = VfsState.Idle
     }
@@ -659,7 +673,14 @@ class FtpVfs(
 
         private val partUri: VfsUri = uri.parent?.child(partNameOf(uri.name)) ?: uri
 
-        private var locked = false
+        /**
+         * 上传自己的一条控制连接（与 [FtpReader] 同款，审计 🟡）。
+         *
+         * 旧实现从第一块数据起就 `acquireControlLock()` 并一直占到 commit/abort/close：
+         * 期间同会话的 list / stat / rename / delete 全部等锁，30s 后报「忙」——
+         * 一个大文件上传就让整个 FTP 会话不可用。数据面本来就该有自己的控制连接。
+         */
+        private var dataClient: FTPClient? = null
         private var stream: OutputStream? = null
         private var written = 0L
         private var finished = false
@@ -669,32 +690,49 @@ class FtpVfs(
 
         private suspend fun ensureOpen() {
             if (stream != null) return
-            acquireControlLock()
-            locked = true
-            val c = try {
-                ensureClientLocked()   // 已持锁，不能调用会再次加锁的 connect()。
-            } catch (e: Exception) {
-                release()
-                throw e
-            }
             withContext(env.dispatchers.vfs) {
+                val c = try {
+                    newConnectedClient()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e                                  // 取消原样透传，不能折成协议错误
+                } catch (e: Exception) {
+                    throw wrap(e)
+                }
+                // 同一目标已有上传在进行：拒绝（独立连接后不再有控制锁兜底）
+                if (!activeUploads.add(uri.path)) {
+                    runCatching { c.disconnect() }
+                    throw VfsException.Io("该文件已有上传在进行，请等待完成：${uri.displayPath}")
+                }
+                dataClient = c
+                writerClients.add(c)
                 try {
                     uri.parent?.let { mkdirBlocking(c, it.path) }
                     val s = c.storeFileStream(partUri.path)
                         ?: throw VfsException.ProtocolError("无法开始上传：${c.replyCode} ${c.replyString}")
                     stream = s
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    releaseClient()
+                    throw e
                 } catch (e: Exception) {
-                    release()
-                    throw wrap(e as? Exception ?: IOException(e))
+                    releaseClient()
+                    throw wrap(e)
                 }
             }
         }
 
-        private fun release() {
-            if (locked) {
-                locked = false
-                controlMutex.unlock()
-            }
+        /**
+         * 关掉上传自己的控制连接并注销登记（commit / abort / close 三处共用）。
+         *
+         * **只清自己占的位**（审计 P0）：`dataClient` 是「本次上传真的拿到连接并成功占位」的标志。
+         * 占位失败的那个 writer 走 abort/close 时 `dataClient` 为 null，必须**什么都不做** ——
+         * 否则它会把**别人**的 `activeUploads` 条目删掉，第三个 writer 就能并发写同一目标。
+         */
+        private fun releaseClient() {
+            val c = dataClient ?: return
+            dataClient = null
+            activeUploads.remove(uri.path)
+            runCatching { c.disconnect() }
+            writerClients.remove(c)
         }
 
         override suspend fun write(buffer: ByteArray, offset: Int, length: Int) {
@@ -720,21 +758,25 @@ class FtpVfs(
             if (stream == null) ensureOpen()
             runCatching { stream?.close() }
             stream = null
-            val c = client
-            if (c == null || !c.completePendingCommand()) {
+            val c = dataClient
+            if (c == null) {
+                releaseClient()
+                throw VfsException.ProtocolError("上传未完成：控制连接已丢失")
+            }
+            if (!c.completePendingCommand()) {
                 // 数据连接未正常结束：part 作废，目标文件自始至终未被触碰
-                runCatching { c?.deleteFile(partUri.path) }
-                release()
-                throw VfsException.ProtocolError("上传未完成（${c?.replyCode} ${c?.replyString}）")
+                runCatching { c.deleteFile(partUri.path) }
+                releaseClient()
+                throw VfsException.ProtocolError("上传未完成（${c.replyCode} ${c.replyString}）")
             }
             // part → 正式名。个别服务器对已存在的目标拒绝 RNTO：报错并保持原文件不动
             //（不做「先删旧再重试」——那会给「新旧都没了」留窗口）。半成品由 abort 清理。
             val renamed = c.rename(partUri.path, uri.path)
             if (!renamed) {
-                release()
+                releaseClient()
                 throw VfsException.ProtocolError("保存失败：服务器拒绝改名（${c.replyCode} ${c.replyString}）")
             }
-            release()
+            releaseClient()
             Logx.d("FtpVfs", "uploaded ${uri.path} ($written bytes)")
         }
 
@@ -743,28 +785,28 @@ class FtpVfs(
             finished = true
             runCatching { stream?.close() }
             stream = null
-            client?.let { c ->
+            dataClient?.let { c ->
                 runCatching { c.abort() }
                 runCatching { c.completePendingCommand() }
                 runCatching { c.deleteFile(partUri.path) }
             }
-            release()
+            releaseClient()
         }
 
         /**
-         * 非正常结束（失败 / 取消）时兜底：关流、终止挂起命令、**释放控制锁**。
-         * 旧实现是空实现——传输失败时控制连接锁永远不释放，整个 FTP 会话死锁。
+         * 非正常结束（失败 / 取消）时兜底：关流、终止挂起命令、**关掉上传自己的控制连接**。
+         * 旧实现是空实现——传输失败时数据连接与控制连接都留在那里，整个 FTP 会话死锁。
          * 半成品 part 由 [abort] 清理（引擎的各失败路径统一走 abort）。
          */
         override fun close() {
-            if (stream == null && !locked) return
+            if (stream == null && dataClient == null) return
             runCatching { stream?.close() }
             stream = null
-            client?.let { c ->
+            dataClient?.let { c ->
                 runCatching { c.abort() }
                 runCatching { c.completePendingCommand() }
             }
-            release()
+            releaseClient()
         }
     }
 }

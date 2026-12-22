@@ -5,6 +5,8 @@ import com.u707t.panelfm.core.vfs.FileMetadata
 import com.u707t.panelfm.core.vfs.ListOptions
 import com.u707t.panelfm.core.vfs.ProgressCallback
 import com.u707t.panelfm.core.vfs.Resumability
+import com.u707t.panelfm.core.vfs.BulkProgressHandle
+import com.u707t.panelfm.core.vfs.BulkProgressSink
 import com.u707t.panelfm.core.vfs.VfsCapabilities
 import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.VfsLocator
@@ -173,14 +175,51 @@ class FakeVfs(
         afterDelete?.invoke()
     }
 
+    // ------------------------------------------------------------------ 批量进度（服务端 MOVE / COPY）
+
+    /** 注册的批量进度汇（多份并存，与真实后端同款；审计 P1）。 */
+    val bulkSinks = java.util.concurrent.CopyOnWriteArraySet<BulkProgressSink>()
+
+    /** 批量操作中向汇发几条回调（0 = 不发）。 */
+    var bulkSteps: Int = 0
+
+    /** 当前存活的注册数（注册 +1、撤销 -1）；任务结束后必须是 0 = 撤销过。 */
+    val bulkRegistrations = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 累计注册次数（只增不减）：用来断言「这条路径有没有接过进度汇」。 */
+    val bulkRegisteredTotal = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 批量回调实际发给汇的事件（供断言「至少回调过一次」）。 */
+    val bulkEvents = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, Int>>()
+
+    override fun setBulkProgress(sink: BulkProgressSink): BulkProgressHandle? {
+        bulkSinks.add(sink)
+        bulkRegistrations.incrementAndGet()
+        bulkRegisteredTotal.incrementAndGet()
+        return BulkProgressHandle {
+            bulkSinks.remove(sink)
+            bulkRegistrations.decrementAndGet()
+        }
+    }
+
+    private fun emitBulkProgress() {
+        if (bulkSteps <= 0 || bulkSinks.isEmpty()) return
+        for (i in 1..bulkSteps) {
+            bulkEvents += i to bulkSteps
+            bulkSinks.forEach { runCatching { it.onProgress(i, bulkSteps) } }
+        }
+    }
+
     override suspend fun rename(from: VfsUri, to: VfsUri): Boolean {
         if (failRename) return false
+        emitBulkProgress()
         val node = nodes.remove(from.path) ?: return false
         nodes[to.path] = node
         return true
     }
 
     override suspend fun serverSideCopy(from: VfsUri, to: VfsUri): Boolean {
+        emitBulkProgress()
         if (failServerSideCopy) return false
         if (conflictOnServerSideCopy) throw VfsException.Conflict(to)
         val node = nodes[from.path] ?: return false

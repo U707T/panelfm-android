@@ -11,10 +11,21 @@ data class SmbConfig(
     /** 共享名（如 public / media）。为空时根目录给出「请填写共享名」引导；smbj 0.13 无共享枚举 API，不自动列出共享 */
     val defaultShare: String?,
     val timeoutMs: Long,
+    /**
+     * 是否允许写管理共享（`C$` / `D$` / `ADMIN$`）。
+     *
+     * 默认 **false**：管理共享一进去就是整个系统盘，误点一次「删除文件夹」就能拆掉服务器
+     * （第 5 批 🔵9 的只读护栏）。`D$` 这类纯数据盘确实有写入需求，所以留了连接选项出口：
+     * `smbAllowAdminWrite=true`（第 5 批复核 R8）。
+     */
+    val allowAdminWrite: Boolean = false,
 ) {
     companion object {
         const val OPT_DOMAIN = "smbDomain"
         const val OPT_SHARE = "smbShare"
+
+        /** 连接选项：允许写管理共享（默认关闭） */
+        const val OPT_ALLOW_ADMIN_WRITE = "smbAllowAdminWrite"
 
         fun from(config: ConnectionConfig, secret: String?, defaultTimeoutMs: Long = 20_000L) = SmbConfig(
             host = config.host,
@@ -24,6 +35,13 @@ data class SmbConfig(
             password = secret,
             defaultShare = config.option(OPT_SHARE)?.takeIf { it.isNotBlank() },
             timeoutMs = defaultTimeoutMs,
+            allowAdminWrite = optionFlag(config.option(OPT_ALLOW_ADMIN_WRITE)),
         )
+
+        /** 选项解析：`1/true/yes/on`（大小写不敏感）= 打开；其余（含未填）= 关闭。 */
+        internal fun optionFlag(value: String?): Boolean = when (value?.trim()?.lowercase()) {
+            "1", "true", "yes", "on" -> true
+            else -> false
+        }
     }
 }

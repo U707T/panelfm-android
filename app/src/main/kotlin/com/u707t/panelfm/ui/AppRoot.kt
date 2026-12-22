@@ -38,6 +38,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,8 +55,12 @@ import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.open.IncomingState
 import com.u707t.panelfm.ui.bookmarks.BookmarksScreen
 import com.u707t.panelfm.ui.browser.DualPaneScreen
+import com.u707t.panelfm.ui.browser.SavedRoute
 import com.u707t.panelfm.ui.browser.openArchiveInPane
+import com.u707t.panelfm.ui.browser.previewPushNeeded
 import com.u707t.panelfm.ui.browser.revealIn
+import com.u707t.panelfm.ui.browser.restoreRouteStack
+import com.u707t.panelfm.ui.browser.saveRouteTokens
 import com.u707t.panelfm.ui.connections.ConnectionEditScreen
 import com.u707t.panelfm.ui.connections.LanScanScreen
 import com.u707t.panelfm.ui.connections.connectionTypeForScanPort
@@ -129,11 +135,96 @@ sealed interface Screen {
     data class TextDiff(val left: VfsUri, val right: VfsUri) : Screen
 }
 
+/**
+ * 路由栈 → 可持久化 token（`rememberSaveable` 的 `stateSaver`）。
+ *
+ * 为什么需要它（审计 🟡）：栈原来是 `remember { mutableStateOf(...) }`，改字号 / 语言 / 密度、
+ * 分屏或低内存回收都会重建 Activity → 栈清零，用户正看的预览 / 编辑器 / 设置页全丢。
+ *
+ * 编解码与降级规则全在纯函数 [saveRouteTokens] / [restoreRouteStack]（ui/browser/RouteStackCodec.kt，
+ * 有单测）；这里只做唯一知道各页构造参数的 `Screen ↔ SavedRoute` 映射。
+ *
+ * 产物是 `ArrayList<String>` —— Bundle 能直接装（不能用自定义 Parcelable）。
+ */
+internal val ScreenStackSaver: Saver<List<Screen>, ArrayList<String>> =
+    Saver(
+        save = { screens -> ArrayList(saveRouteTokens(screens.map { it.toSavedRoute() })) },
+        restore = { tokens ->
+            // restoreRouteStack 保证非空（坏/空存档一律回 [Browser]），这里不需要再兜一次
+            restoreRouteStack(tokens).map { it.toScreen() }
+        },
+    )
+
+/** 屏幕 → 可保存路由；null = 这一页不可保存（例如新建连接表单，栈在此截断）。 */
+private fun Screen.toSavedRoute(): SavedRoute? = when (this) {
+    Screen.Browser -> SavedRoute.Browser
+    Screen.Home -> SavedRoute.Home
+    Screen.Tasks -> SavedRoute.Tasks
+    Screen.Settings -> SavedRoute.Settings
+    Screen.Bookmarks -> SavedRoute.Bookmarks
+    Screen.LanScan -> SavedRoute.LanScan
+    Screen.NetToolbox -> SavedRoute.NetToolbox
+    Screen.TextToolbox -> SavedRoute.TextToolbox
+    Screen.Trash -> SavedRoute.Trash
+    Screen.Apps -> SavedRoute.Apps
+    Screen.Remote -> SavedRoute.Remote
+    Screen.Resume -> SavedRoute.Resume
+    // 只存 id：prefillHost / prefillPort / initialType 是「扫描带过来的一次性草稿」，恢复时置空
+    is Screen.ConnectionEdit -> connectionId
+        ?.let { SavedRoute.ConnectionEdit(it) }
+    is Screen.Preview -> SavedRoute.Preview(
+        uri = request.uri.toString(),
+        mode = request.mode.name,
+    )
+    is Screen.TextDiff -> SavedRoute.TextDiff(
+        left = left.toString(),
+        right = right.toString(),
+    )
+}
+
+/** 可保存路由 → 屏幕。URI 一定已被 [restoreRouteStack] 校验过；认不出的模式退回 AUTO。 */
+private fun SavedRoute.toScreen(): Screen = when (this) {
+    SavedRoute.Browser -> Screen.Browser
+    SavedRoute.Home -> Screen.Home
+    SavedRoute.Tasks -> Screen.Tasks
+    SavedRoute.Settings -> Screen.Settings
+    SavedRoute.Bookmarks -> Screen.Bookmarks
+    SavedRoute.LanScan -> Screen.LanScan
+    SavedRoute.NetToolbox -> Screen.NetToolbox
+    SavedRoute.TextToolbox -> Screen.TextToolbox
+    SavedRoute.Trash -> Screen.Trash
+    SavedRoute.Apps -> Screen.Apps
+    SavedRoute.Remote -> Screen.Remote
+    SavedRoute.Resume -> Screen.Resume
+    is SavedRoute.ConnectionEdit ->
+        Screen.ConnectionEdit(connectionId)
+    is SavedRoute.Preview -> Screen.Preview(
+        com.u707t.panelfm.ui.preview.PreviewRequest(
+            VfsUri.parseStored(uri),
+            runCatching { com.u707t.panelfm.ui.preview.PreviewMode.valueOf(mode) }
+                .getOrDefault(com.u707t.panelfm.ui.preview.PreviewMode.AUTO),
+        ),
+    )
+    is SavedRoute.TextDiff ->
+        Screen.TextDiff(VfsUri.parseStored(left), VfsUri.parseStored(right))
+}
+
 @Composable
 fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
     val context = LocalContext.current
-    var stack by remember { mutableStateOf(listOf<Screen>(Screen.Browser)) }
-    val resumeAttempt = remember { PreviewResumeAttempt(stack) }
+    // 栈要活过 Activity 重建（改字号 / 语言 / 密度、分屏、低内存回收）。
+    // 用 rememberSaveable + 自定义 Saver：只存「可序列化最小栈」，不可保存的页在恢复时截断。
+    var stack by rememberSaveable(stateSaver = ScreenStackSaver) {
+        mutableStateOf(listOf<Screen>(Screen.Browser))
+    }
+    val resumeAttempt = remember {
+        PreviewResumeAttempt(stack).also { attempt ->
+            // 恢复出来的栈（不只根页）= 这是 Activity 重建，不是冷启动：用户已经回到原来那一页，
+            // 不要再把「上次预览」叠上来（否则会变成两层预览）。
+            // 冷启动（栈只有 Browser）时保持原行为，不动。
+            if (stack.size > 1) attempt.invalidate()
+        }
+    }
     val push: (Screen) -> Unit = { stack = stack + it }
     val pop: () -> Unit = { if (stack.size > 1) stack = stack.dropLast(1) }
 
@@ -224,7 +315,17 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
     LaunchedEffect(previewRequest) {
         previewRequest?.let {
             container.browser.dismissPreviewRequest()
-            push(Screen.Preview(it))
+            // Activity 重建后栈可能已经恢复在同一个预览上：不要再叠一层（见 previewPushNeeded）
+            val top = stack.lastOrNull() as? Screen.Preview
+            if (previewPushNeeded(
+                    topUri = top?.request?.uri?.toString(),
+                    topMode = top?.request?.mode?.name,
+                    requestUri = it.uri.toString(),
+                    requestMode = it.mode.name,
+                )
+            ) {
+                push(Screen.Preview(it))
+            }
         }
     }
     val diffRequest by container.browser.diffRequest.collectAsState()

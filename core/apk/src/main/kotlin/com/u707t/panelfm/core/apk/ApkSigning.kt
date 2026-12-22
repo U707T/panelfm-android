@@ -75,14 +75,40 @@ class ApkSigningKeyStore(private val dir: File) {
         ApkSigningKey(key, cert)
     }.getOrNull()
 
-    /** @return false = 落盘失败（调用方要把告警带给用户） */
-    private fun write(key: ApkSigningKey): Boolean = runCatching {
-        val store = KeyStore.getInstance("PKCS12")
-        store.load(null, null)
-        store.setKeyEntry(ALIAS, key.privateKey, PASSWORD, arrayOf(key.certificate))
-        FileOutputStream(file).use { store.store(it, PASSWORD) }
-        true
-    }.getOrDefault(false)
+    /**
+     * 落盘（原子）。
+     *
+     * ⚠️ 不能直接 `FileOutputStream(file)`（2026-12-22 复核 🟡3）：那会**先截断旧文件**再写，
+     * 写到一半被杀 / 写满（ENOSPC）就留下一个半截 p12 —— 下次 `read()` 失败 → 生成**另一张**
+     * 证书 → 此前由本应用转换并安装的所有包「签名不一致」，只能卸载重装。
+     *
+     * 做法：写同目录 `*.tmp` → `ATOMIC_MOVE + REPLACE_EXISTING`。失败一律删 tmp、保留旧文件。
+     * @return false = 落盘失败（调用方要把告警带给用户）
+     */
+    private fun write(key: ApkSigningKey): Boolean {
+        val tmp = File(dir, "${file.name}.tmp")
+        return try {
+            val store = KeyStore.getInstance("PKCS12")
+            store.load(null, null)
+            store.setEntry(
+                ALIAS,
+                KeyStore.PrivateKeyEntry(key.privateKey, arrayOf(key.certificate)),
+                KeyStore.PasswordProtection(PASSWORD),
+            )
+            java.io.FileOutputStream(tmp).use { store.store(it, PASSWORD) }
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                file.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+            true
+        } catch (t: Throwable) {
+            // 失败：tmp 清掉，旧文件原封不动（宁可这次签名「只对本文件有效」，也不能毁掉旧身份）
+            runCatching { if (tmp.isFile) tmp.delete() }
+            false
+        }
+    }
 
     private fun generate(): ApkSigningKey {
         val generator = KeyPairGenerator.getInstance("RSA")
@@ -154,5 +180,25 @@ object ApkSignerService {
             .setLibraryPageAlignmentBytes(16 * 1024)
             .build()
             .sign()
+
+        // 签完立刻做一次**结构**校验（2026-12-22 复核 🔵5）：旧实现只取 output.length()，
+        // apksig 悄悄没写 v2 / 只写了 v1 都会被当成成功 —— 产物装不上还找不出原因。
+        // 成本只有一次 EOCD + 签名块扫描（不读条目内容，几百 MB 的包也是毫秒级）。
+        verifySignedOutput(output, needV1 = sdk < 24)
     }
+
+    /**
+     * 断言签名产物确实带上了该有的方案：必须 v2；`minSdk < 24` 时还必须 v1。
+     *
+     * 用结构判定（[ApkSignatures.detect]）而不是 apksig 的完整校验：后者要读全部条目算摘要，
+     * 几百 MB 的包要好几秒；而这里要拦的是「apksig 根本没写进去」这类灾难性失败。
+     */
+    private fun verifySignedOutput(output: File, needV1: Boolean) {
+        val schemes = ApkSignatures.detect(output)
+        val ok = schemes.v2 && (!needV1 || schemes.v1)
+        if (!ok) throw IllegalStateException(SIGN_OUTPUT_INVALID)
+    }
+
+    /** 签名产物结构校验失败的文案（UI 直接显示） */
+    const val SIGN_OUTPUT_INVALID: String = "签名产物校验失败"
 }

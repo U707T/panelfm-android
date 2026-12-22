@@ -10,6 +10,7 @@ import com.u707t.panelfm.core.apk.ApkBundleReader
 import com.u707t.panelfm.core.apk.ApkHardening
 import com.u707t.panelfm.core.apk.ApkSignatures
 import com.u707t.panelfm.core.apk.SignatureSchemes
+import com.u707t.panelfm.core.apk.extractBudget
 import com.u707t.panelfm.core.common.AndroidApi
 import com.u707t.panelfm.core.common.Fmt
 import com.u707t.panelfm.core.common.copyStreamTo
@@ -288,7 +289,33 @@ internal suspend fun extractBundleBaseApk(
         ZipFile(bundleFile).use { zip ->
             val entry = zip.getEntry(primary.path)
                 ?: throw IllegalStateException("包内条目丢失：${primary.path}")
-            zip.getInputStream(entry).use { it.copyStreamTo(out) }
+            // 解压上限（2026-12-22 复核 🔵4）：声明大小撒谎的外壳包（报 1 KB、实际几百 MB）
+            // 过去靠 copyStreamTo 无限写，最后报的是 ENOSPC（用户以为磁盘坏了）。
+            // 与转换侧同源：都用 core:apk 的 extractBudget。
+            val budget = extractBudget(entry.size, entry.compressedSize)
+            var written = 0L
+            val limited = object : java.io.OutputStream() {
+                private fun account(n: Long) {
+                    written += n
+                    if (written > budget) {
+                        throw IllegalStateException(
+                            "安装包结构异常：${primary.displayName} 解压超过 ${budget / (1024L * 1024L)} MB 上限",
+                        )
+                    }
+                }
+
+                override fun write(b: Int) {
+                    account(1)
+                    out.write(b)
+                }
+
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    account(len.toLong())
+                    out.write(b, off, len)
+                }
+            }
+            // 仍然走 copyStreamTo：0 读保护 / 每块 ensureActive 都在那里
+            zip.getInputStream(entry).use { it.copyStreamTo(limited) }
         }
     }
     target

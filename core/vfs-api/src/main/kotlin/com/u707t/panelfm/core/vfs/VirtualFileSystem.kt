@@ -44,6 +44,17 @@ interface VirtualFileSystem : AutoCloseable {
     /** 服务端复制；不支持返回 false（引擎降级为流式泵） */
     suspend fun serverSideCopy(from: VfsUri, to: VfsUri): Boolean = false
 
+    /**
+     * 注册服务端批量操作（目录 `rename` / `serverSideCopy`）的进度汇。
+     *
+     * @return 撤销句柄；`null` = 后端不支持（调用方无需收尾）。**必须支持多份并存**：
+     *   `VirtualFileSystem` 是会话级共享的，同一连接上可能同时有多个任务在跑快路径，
+     *   句柄只撤销自己注册的那一份（见 [BulkProgressHandle]）。
+     *
+     * 默认空实现（不支持的后端直接忽略）。后端只在自身 dispatcher 上回调；调用方负责节流。
+     */
+    fun setBulkProgress(sink: BulkProgressSink): BulkProgressHandle? = null
+
     fun openRead(uri: VfsUri, offset: Long = 0L, length: Long = -1L): VfsReader
 
     suspend fun openWrite(uri: VfsUri, size: Long?, offset: Long = 0L): VfsWriter

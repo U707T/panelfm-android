@@ -18,6 +18,8 @@ import com.u707t.panelfm.core.vfs.VfsState
 import com.u707t.panelfm.core.vfs.VfsUri
 import com.u707t.panelfm.core.vfs.VfsWriter
 import com.u707t.panelfm.core.vfs.VirtualFileSystem
+import com.u707t.panelfm.core.vfs.BulkProgressHandle
+import com.u707t.panelfm.core.vfs.BulkProgressSink
 import com.u707t.panelfm.core.vfs.deleteTolerant
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,10 +79,28 @@ class S3Vfs(
      * 传输层接线的接缝（设置后由 vfs dispatcher 串行回调，节流由设置方负责）。
      * 回调里抛的异常会被吞掉：进度问题不允许破坏复制本身。
      *
-     * **可见性**：`internal` 只在 `:core:vfs-s3` 模块内可见 —— 跨模块接线时需要改成 `public`
-     * （或经 VFS 抽象 / 能力位暴露），否则 `AppContainer` / 传输层根本拿不到这个属性。
+     * **多任务并存**：`VirtualFileSystem` 是会话级共享的，同一连接上可能同时有两个任务在跑
+     * 服务端快路径，所以这里维护的是**汇的集合**，而不是单一槽位：注册返回撤销句柄，
+     * 任务结束时只撤销自己那份（见 [BulkProgressHandle]）。
      */
-    internal var bulkProgress: ((done: Int, total: Int) -> Unit)? = null
+    private val bulkSinks = java.util.concurrent.CopyOnWriteArraySet<BulkProgressSink>()
+
+    override fun setBulkProgress(sink: BulkProgressSink): BulkProgressHandle? {
+        bulkSinks.add(sink)
+        return BulkProgressHandle { bulkSinks.remove(sink) }
+    }
+
+    /**
+     * 当前这一轮复制的进度回调（没有汇时返回 `null`，零开销）。
+     *
+     * 返回的是**读时取快照**的包装：复制过程中别的任务注册 / 撤销都不会让本轮回调失效。
+     */
+    private fun bulkProgressCallback(): ((done: Int, total: Int) -> Unit)? {
+        if (bulkSinks.isEmpty()) return null
+        return { done, total ->
+            bulkSinks.forEach { sink -> runCatching { sink.onProgress(done, total) } }
+        }
+    }
 
     override suspend fun connect() {
         _state.value = VfsState.Connecting
@@ -253,7 +273,7 @@ class S3Vfs(
         } catch (_: VfsException.NotFound) { }
         val fromKey = keyOf(from)
         val toKey = keyOf(to)
-        val progress = bulkProgress
+        val progress = bulkProgressCallback()
         withContext(env.dispatchers.vfs) {
             // 目标在复制前已确认不存在 → 不需要扫目标侧快照（回滚一定不会碰到用户原有对象）
             val copied = copyRecursive(sourceBucket, fromKey, toKey, targetKnownEmpty = true, onProgress = progress)
@@ -279,7 +299,7 @@ class S3Vfs(
         val sourceBucket = bucketOf(from) ?: return false
         val destinationBucket = bucketOf(to) ?: return false
         if (sourceBucket != destinationBucket) return false
-        val progress = bulkProgress
+        val progress = bulkProgressCallback()
         withContext(env.dispatchers.vfs) {
             copyRecursive(sourceBucket, keyOf(from), keyOf(to), onProgress = progress)
         }

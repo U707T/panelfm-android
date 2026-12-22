@@ -48,6 +48,30 @@ data class ConvertPlan(
 object ApkPlanner {
 
     /**
+     * 把动态功能模块并进主包时的固定警告（[ConvertPlan.merging] 里含 FEATURE 分包时给出）。
+     *
+     * 为什么警告而不是直接拒绝：core 是公共 API，合并 dex / assets 对「只缺代码」的模块确实有用；
+     * 但 [ApkMerger] 会丢掉模块的 `res/`、`resources.arsc` 与清单声明 —— 模块的**资源与组件**
+     * 在运行时全部失效，装上去「能启动但功能缺块」。UI 恒传 false，这条只影响直接调 core 的调用方。
+     */
+    const val FEATURE_SPLIT_MERGE_WARNING: String =
+        "已把动态功能模块的代码并进主包，但模块的资源与清单组件不会生效（请确认目标设备不需要该模块）"
+
+    /**
+     * 制定转换计划。
+     *
+     * 「直接取出」有三种来源：
+     *  1. `universal.apk`（本来就完整，签名是官方的）；
+     *  2. ABI 匹配的 `standalones/`（官方预合并 + 官方签名）；
+     *  3. **没有任何分包的外壳包**（2026-12-22 复核 🟡1）：APKPure 的「单 APK + OBB」`.xapk/.apkm`
+     *     基本是这种形态 —— 里面就一个完整 APK。旧实现只认前两种，于是零分包也会进
+     *     [ApkMerger]（丢掉 `META-INF` 签名文件）+ 重签，**官方签名被换成内置测试证书**，
+     *     覆盖安装必然失败（用户得先卸载，游戏存档 / OBB 一起没）。
+     *
+     * 第 3 种的条件刻意保守，四条都成立才算：一个分包都没有、没有「清单读不出来」的条目、
+     * base 清单可读、清单既没声明 `isSplitRequired` 也没有 `usesSplits`
+     * （否则单独装 base 会被系统拒绝）。
+     *
      * @throws IllegalStateException 没有基础包也没有可直接取出的单 APK
      */
     fun plan(bundle: ApkBundle, options: ConvertOptions): ConvertPlan {
@@ -57,7 +81,12 @@ object ApkPlanner {
             options.deviceDensity,
             requireAbiMatch = true,
         )
-        val direct = bundle.universal ?: standalone
+        val baseCandidate = bundle.base
+        val singleApkShell = baseCandidate != null &&
+            bundle.splits.isEmpty() &&
+            bundle.unreadableSplits.isEmpty() &&
+            baseCandidate.manifest?.let { !it.isSplitRequired && it.usesSplits.isEmpty() } == true
+        val direct = bundle.universal ?: standalone ?: baseCandidate?.takeIf { singleApkShell }
         if (direct != null) {
             return ConvertPlan(
                 source = bundle.file,
@@ -71,7 +100,7 @@ object ApkPlanner {
                 unknownSplits = bundle.unreadableSplits,
             )
         }
-        val base = bundle.base ?: error("找不到基础包（base.apk）")
+        val base = baseCandidate ?: error("找不到基础包（base.apk）")
         val merging = ArrayList<BundleApk>()
         val skippedRes = ArrayList<BundleApk>()
         val skippedFeature = ArrayList<BundleApk>()

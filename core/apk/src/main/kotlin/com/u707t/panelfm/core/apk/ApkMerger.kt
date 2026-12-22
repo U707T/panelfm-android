@@ -58,7 +58,11 @@ internal object ApkMerger {
         ZipFile(baseApk).use { baseZip ->
             val manifestEntry = baseZip.getEntry("AndroidManifest.xml")
                 ?: error("基础包缺少 AndroidManifest.xml")
-            val manifestBytes = baseZip.getInputStream(manifestEntry).use { it.readBytes() }
+            // 有界读（2026-12-22 复核 🟡2）：旧实现 `readBytes()` 全读，261 KB 的外壳包
+            // 只要清单解压出 256 MB 就能把进程 OOM 掉（inspect 那条 4 MB 预算根本没管到这里）
+            val manifestBytes = baseZip.getInputStream(manifestEntry).use {
+                readManifestBounded(it, manifestEntry.size)
+            }
             val patch = ApkManifestPatcher.patchForStandalone(manifestBytes)
             val info = runCatching { ApkManifestReader.parse(manifestBytes) }.getOrNull()
             // extractNativeLibs=false 时 .so 必须不压缩（系统直接 mmap APK 里的库）
@@ -290,4 +294,30 @@ internal object ApkMerger {
             onBytes(n.toLong())
         }
     }
+
+    /**
+     * 有界读取 base 清单（与 [ApkBundleReader.MAX_MANIFEST_BYTES] 同一个预算）。
+     *
+     * 两道闸：声明的解压大小超限 → 立刻拒；声明撒谎（`size = -1` 或偏小）→ 边读边累计，
+     * 一旦超过预算立刻抛。超限的包在 inspect 阶段只是「清单读不出来」，到了合并阶段就是 OOM ——
+     * 所以错误必须是**可读的 IllegalArgumentException**，而不是 `OutOfMemoryError`（Android 上后者
+     * 通常意味着整进程被杀，用户只看到闪退）。
+     */
+    private fun readManifestBounded(input: InputStream, declaredSize: Long): ByteArray {
+        val budget = ApkBundleReader.MAX_MANIFEST_BYTES
+        if (declaredSize > budget) throw IllegalArgumentException(MANIFEST_TOO_LARGE)
+        val out = java.io.ByteArrayOutputStream(16 * 1024)
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            total += n
+            if (total > budget) throw IllegalArgumentException(MANIFEST_TOO_LARGE)
+            out.write(buffer, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private const val MANIFEST_TOO_LARGE = "清单结构异常：清单超过 4 MB"
 }

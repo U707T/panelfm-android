@@ -11,6 +11,7 @@ import com.u707t.panelfm.core.model.VerifyMode
 import com.u707t.panelfm.core.vfs.FileMetadata
 import com.u707t.panelfm.core.vfs.Resumability
 import com.u707t.panelfm.core.vfs.VfsWriter
+import com.u707t.panelfm.core.vfs.BulkProgressSink
 import com.u707t.panelfm.core.vfs.VfsException
 import com.u707t.panelfm.core.vfs.VfsLocator
 import com.u707t.panelfm.core.vfs.VfsUri
@@ -64,6 +65,14 @@ class TransferTask internal constructor(
     internal val rateLimiter = com.u707t.panelfm.core.common.RateLimiter(request.rateLimitBytesPerSec)
 
     private var lastRunning: TaskState.Running? = null
+
+    /**
+     * 最近一次上报的 `Running` 快照。
+     *
+     * 暂停时 `state` 会停在 `Paused`，Running 只留在内部（见 [running]）；测试也需要在任务跑完后
+     * 断言「刚才报过的进度长什么样」，所以暴露一个只读视图（`internal`，不参与对外 API）。
+     */
+    internal val lastRunningSnapshot: TaskState.Running? get() = lastRunning
     private var conflictWaiter: CompletableDeferred<ConflictDecision>? = null
     private var appliedPolicy: ConflictPolicy? = null
 
@@ -252,11 +261,20 @@ class TransferTask internal constructor(
 
     // ------------------------------------------------------------------ 执行
 
+    /**
+     * 每次上报 `Running` 时的观察者（默认 null）。
+     *
+     * `StateFlow` 会合并中间值，`internal` 测试需要看到「逐条」快照（例如服务端批量进度的
+     * 对象级推进）。`internal` + 默认 null ⇒ 生产零开销、不改变对外语义。
+     */
+    internal var runningObserver: ((TaskState.Running) -> Unit)? = null
+
     private fun running(state: TaskState.Running) {
         // 取消后不再覆盖「正在取消…」；暂停中只更新快照（lastRunning），状态维持「已暂停」——
         // 否则暂停瞬间最后一批字节回调会把状态又刷回「进行中」。
         if (gate.isCancelled) return
         lastRunning = state
+        runningObserver?.invoke(state)
         if (_state.value is TaskState.Paused) return
         _state.value = state
     }
@@ -333,6 +351,36 @@ class TransferTask internal constructor(
                             // 快路径执行瞬间目标才冒出来（并发创建 / 悬空链接）：不是「写了一半」，
                             // 交给降级慢路径按冲突策略处理，不能把整批任务判失败（v2.8.10 复核 N8）。
                             var conflictedOnTarget = false
+                            // 服务端批量操作（S3 目录 rename / copy）没有字节流可报进度：
+                            // 接上后端的分块进度（对象数），节流 ~10Hz，避免任务面板几分钟不动。
+                            val bulkThrottle = Throttle(BULK_PROGRESS_INTERVAL_MS)
+                            // 单根大目录复制时 `doneBytes` 只在结束时跳一次 → 总进度条全程 0%。
+                            // 这里按「已复制对象 / 总对象」把该根的计划字节数**插值**进快照
+                            // （只影响展示；成功后的真实记账仍是整根加一次）。
+                            val rootBytes = bytesForRoot(plan, src)
+                            val bulkSink = BulkProgressSink { doneObjects, totalObjects ->
+                                if (bulkThrottle.shouldReport(System.currentTimeMillis())) {
+                                    val estimate = if (totalObjects > 0) {
+                                        rootBytes * doneObjects / totalObjects
+                                    } else {
+                                        0L
+                                    }
+                                    running(
+                                        TaskState.Running(
+                                            index = i + 1,
+                                            total = roots.size,
+                                            currentName = src.name.ifEmpty { decision.target.name },
+                                            doneBytes = doneBytes + estimate,
+                                            totalBytes = totalPlannedBytes,
+                                            speedBps = 0,
+                                            etaSeconds = -1,
+                                            itemDoneBytes = doneObjects.toLong(),
+                                            itemTotalBytes = if (totalObjects > 0) totalObjects.toLong() else 0L,
+                                        )
+                                    )
+                                }
+                            }
+                            val bulkHandle = vfs.setBulkProgress(bulkSink)
                             val success = try {
                                 when (plan.fastPath) {
                                     FastPath.SERVER_MOVE -> vfs.rename(src, decision.target)
@@ -350,6 +398,9 @@ class TransferTask internal constructor(
                                 )
                                 conflictedOnTarget = true
                                 false
+                            } finally {
+                                // 只撤销**自己**这份：会话级共享 VFS 上可能还有别的任务在跑快路径
+                                bulkHandle?.close()
                             }
                             if (success) {
                                 when (plan.fastPath) {
@@ -1270,6 +1321,9 @@ class TransferTask internal constructor(
         private val CONFLICT_SEQ = java.util.concurrent.atomic.AtomicLong(0)
         const val BUFFER_SIZE = 256 * 1024
         private const val MAX_EMPTY_READS = 3
+
+        /** 服务端批量操作（S3 目录 rename / copy）的进度上报间隔：~10Hz。 */
+        private const val BULK_PROGRESS_INTERVAL_MS = 100L
     }
 }
 

@@ -105,8 +105,13 @@ object ApkBundleReader {
     /** 扫嵌套 APK 清单时的解压上限：清单永远在 APK 的第一个条目，超过这个量说明结构异常，直接放弃 */
     private const val NESTED_SCAN_BUDGET = 8L * 1024 * 1024
 
-    /** 单个嵌套清单本身的上限：正常 < 100 KB，超过就是结构异常（也挡住「清单条目自己就是炸弹」） */
-    private const val MAX_MANIFEST_BYTES = 4L * 1024 * 1024
+    /**
+     * 单个清单本身的上限：正常 < 100 KB，超过就是结构异常（也挡住「清单条目自己就是炸弹」）。
+     *
+     * `internal` 而不是 private：[ApkMerger] 合并时要整读 base 清单，必须用**同一个**预算，
+     * 否则 inspect 拦住 256 MB 炸弹、转换阶段照样 `readBytes()` 把进程 OOM 掉。
+     */
+    internal const val MAX_MANIFEST_BYTES = 4L * 1024 * 1024
 
     /** standby 文件名里的密度分词（用于确认 ABI 后面跟的是密度而不是另一个 ABI 的后半截） */
     private val DENSITY_SEGMENTS = setOf(

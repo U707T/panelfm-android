@@ -49,8 +49,12 @@ internal fun insufficientSpaceMessage(neededBytes: Long, availableBytes: Long): 
  *
  * 压缩包里声明的解压后大小可以是任意值：`entry.size` 报 1 KB，解压流却能上千 GB。
  * 上限取 `max(4 GiB, 2 × 声明大小, 200 × 压缩后大小)`。
+ *
+ * `internal` → 公开：`:app` 的「APK 详情」页也要把 base.apk 取到 cache（见 `extractBundleBaseApk`），
+ * 那边过去用 `copyStreamTo` 不限量，声明大小撒谎的外壳包能把 `cache/apk` 写满（报 ENOSPC
+ * 而不是「包结构异常」）。两处必须用**同一个**口径，否则只是把洞挪了个位置。
  */
-internal fun extractBudget(declaredSize: Long, compressedSize: Long): Long {
+fun extractBudget(declaredSize: Long, compressedSize: Long): Long {
     val declared = if (declaredSize > 0) declaredSize else 0L
     val compressed = if (compressedSize > 0) compressedSize else 0L
     val fromDeclared = saturatingMul(declared, 2L)
@@ -190,7 +194,14 @@ class ApksToApk(private val workRoot: File, signingKeyDir: File) {
                 skippedFeatureSplits = plan.skippedFeature.size,
                 skippedAbiSplits = plan.skippedAbi.size,
                 manifestChanges = stats.manifestChanges,
-                warnings = listOfNotNull(keys.lastWarning),
+                // 动态功能模块并进来时，模块的资源 / 清单组件不会生效（见 ApkPlanner 里那条常量）：
+                // 产物「能装」，但模块功能缺块 —— 必须在结果里如实告诉调用方（UI 只显示第一条，
+                // 签名身份的告警更致命，所以排在前面）。
+                warnings = listOfNotNull(
+                    keys.lastWarning,
+                    ApkPlanner.FEATURE_SPLIT_MERGE_WARNING
+                        .takeIf { plan.merging.any { apk -> apk.kind == SplitKind.FEATURE } },
+                ),
             )
         } catch (t: Throwable) {
             // 失败时不要留半个 APK（会出现在列表里，看着像成功）
