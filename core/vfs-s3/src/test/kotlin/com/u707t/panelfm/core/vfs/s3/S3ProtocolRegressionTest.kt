@@ -12,11 +12,31 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.*
+import org.junit.After
+import org.junit.Before
 import org.junit.Test
+import org.kxml2.io.KXmlParser
+import org.xmlpull.v1.XmlPullParser
 import java.io.InputStream
 import java.nio.file.Files
 
 class S3ProtocolRegressionTest {
+
+    private lateinit var originalParserFactory: () -> XmlPullParser
+
+    // CompleteMultipartUpload 的 200 结果体要按 XML 根元素判定（`<CompleteMultipartUploadResult/>`
+    // vs `<Error>`）；单测环境 android.util.Xml 是桩，必须换成 kxml2（与其他 S3 套件一致）。
+    @Before
+    fun setUp() {
+        originalParserFactory = S3Client.parserFactory
+        S3Client.parserFactory = { KXmlParser() }
+    }
+
+    @After
+    fun tearDown() {
+        S3Client.parserFactory = originalParserFactory
+    }
+
     @Test fun createOnlyPutSignsPreconditionAndNeverRetriesWithOverwrite() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(412))

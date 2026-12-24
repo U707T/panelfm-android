@@ -27,6 +27,13 @@ internal fun PaneSide.persistName(): String = if (this == PaneSide.LEFT) "LEFT" 
  */
 internal fun BrowserController.persistTabs(side: PaneSide) {
     if (!container.settings.value.restoreTabs) return
+    // 第 2 项：恢复完成前不写「默认根」会话 —— 冷启动时窗格还停在默认根目录，
+    // 这时候落库 = 用默认根整组覆盖用户原来的标签组（慢远端冷启动最容易撞上）。
+    // 用户已经自己导航过的那一侧例外（见 canPersistSession）：那是真实操作，应当落下。
+    if (!canPersistSession(side)) {
+        Logx.d("Browser", "persist tabs skipped: sessions not restored yet")
+        return
+    }
     val pane = pane(side)
     val sessions = pane.tabs.mapIndexed { index, tab ->
         TabSession(
@@ -40,6 +47,9 @@ internal fun BrowserController.persistTabs(side: PaneSide) {
         )
     }
     container.scope.launch {
+        // 排队期间恢复段完成、而这一侧从未被导航过：快照是「恢复前的默认根」，作废
+        // （能在上面通过门禁、又没导航过的快照不存在，这里只是把代次语义写清楚）
+        if (!canPersistSession(side)) return@launch
         runCatching {
             // 🔵4/🔵6 收口：标签组与「哪一个是活动标签」在**同一事务**里落库
             // （旧实现只写标签行，活动下标另存 DataStore，两步之间有窗口 → 冷启动停错标签）
@@ -63,6 +73,13 @@ internal fun BrowserController.persistTabs(side: PaneSide) {
  */
 internal fun BrowserController.persistTabsNow(side: PaneSide) {
     if (!container.settings.value.restoreTabs) return
+    // 第 2 项：`onStop` 的同步落库同样受恢复门禁约束。
+    // 慢远端冷启动时「恢复未完成就切后台」是最常见的一条路径：没有这道门禁时，
+    // `savePane` 的整组覆盖会把用户原来的标签组删成默认根目录。
+    if (!canPersistSession(side)) {
+        Logx.d("Browser", "persist tabs (sync) skipped: sessions not restored yet")
+        return
+    }
     val pane = pane(side)
     val sessions = pane.tabs.mapIndexed { index, tab ->
         TabSession(

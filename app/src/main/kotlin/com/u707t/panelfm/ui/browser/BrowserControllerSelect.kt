@@ -331,21 +331,30 @@ fun BrowserController.clearRecentPaths() {
  * 所以这里连开关一起打开；两个 DataStore 写入都包在 runCatching 里（写失败不该崩，
  * 也不该在提示里谎报成功）。
  *
- * 注：`setStartAtHome` 的返回类型可能被改成 Boolean，这里忽略返回值即兼容两种签名。
+ * 第 3 项：两个 `set*` 都返回「是否真的写进磁盘」。旧实现忽略返回值，磁盘满 / 数据目录不可写时
+ * 照样提示「已设为首页」—— 重启后还是老路径，用户没有任何线索。现在只按成功值提示，
+ * 且第一笔成功、第二笔失败时把 `homePath` 回滚（否则「首页」和「启动进入首页」两个键会各说各话）。
  */
 fun BrowserController.setAsHome(side: PaneSide) {
     val uri = pane(side).uri.toString()
     val shown = pane(side).uri.displayPath
+    // 回滚要用的旧值：settings 已经是从 DataStore 读出来的（冷启动前这里是默认值，可接受）
+    val previousHome = container.settings.value.homePath
     container.scope.launch {
-        val saved = runCatching {
-            container.prefs.setHomePath(uri)
-            container.prefs.setStartAtHome(true)
+        // 两笔只是一个「键值对」：要么两个都成立，要么回滚，绝不留下半套
+        val homeWritten = runCatching { container.prefs.setHomePath(uri) }.getOrDefault(false)
+        if (!homeWritten) {
+            showStatus("设为首页失败：设置未保存（存储不可写？）")
+            return@launch
         }
-        if (saved.isFailure) {
-            showStatus("设为首页失败：${saved.exceptionOrNull()?.message ?: "设置不可写"}")
-        } else {
-            showStatus("已设为首页并启用「启动时进入首页」：$shown")
+        val switchWritten = runCatching { container.prefs.setStartAtHome(true) }.getOrDefault(false)
+        if (!switchWritten) {
+            // 回滚第一笔：否则首页改了、开关没开，重启后仍然不生效，也没有提示
+            runCatching { container.prefs.setHomePath(previousHome) }
+            showStatus("设为首页失败：设置未保存，已恢复原来的首页")
+            return@launch
         }
+        showStatus("已设为首页并启用「启动时进入首页」：$shown")
     }
 }
 

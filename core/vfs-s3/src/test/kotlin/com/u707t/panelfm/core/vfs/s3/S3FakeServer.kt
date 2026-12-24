@@ -3,6 +3,7 @@ package com.u707t.panelfm.core.vfs.s3
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import java.net.URLDecoder
 
 /**
@@ -30,6 +31,21 @@ internal class S3FakeServer : Dispatcher() {
 
     /** 单页最多返回多少个对象（模拟多页：`IsTruncated=true` + `NextContinuationToken`）。 */
     var pageSize: Int = 1000
+
+    /** 目标 key 命中：服务端**已完成复制**，但 200 响应体只写一半就断链（模拟响应体读取中断）。 */
+    var truncatedCopyBodyFor: String? = null
+
+    /** 目标 key 命中：状态码 200，但响应体是 `<Error>`（S3 复制失败的另一种表现）。 */
+    var errorBodyCopyFor: String? = null
+
+    /** 目标 key 命中：状态码 200 + **空**响应体（一些兼容实现不返回 `<CopyObjectResult>`）。 */
+    var emptyCopyBodyFor: String? = null
+
+    /** 所有批量删除都回 200，但响应体只写一半就断链（模拟删源结果读不到）。 */
+    var truncatedDeleteBody = false
+
+    /** CopyObject 落盘后的钩子（模拟「复制期间另一个客户端往源前缀写入新对象」）。 */
+    var onCopy: (targetKey: String) -> Unit = {}
 
     fun seed(vararg keys: String) {
         keys.forEach { objects[it] = ByteArray(1) }
@@ -62,12 +78,25 @@ internal class S3FakeServer : Dispatcher() {
                 copyTargets += key
                 if (key == failCopyTarget) {
                     MockResponse().setResponseCode(500).setBody("<Error><Code>InternalError</Code></Error>")
-                } else {
-                    val source = URLDecoder.decode(
-                        request.getHeader("x-amz-copy-source")!!.trimStart('/').substringAfter('/', ""),
-                        "UTF-8",
-                    )
+                } else if (key == errorBodyCopyFor) {
+                    MockResponse().setResponseCode(200)
+                        .setBody("<Error><Code>InternalError</Code><Message>copy failed</Message></Error>")
+                } else if (key == truncatedCopyBodyFor) {
+                    // 服务端其实写成功了，但响应体在传输中断开：客户端读 body 会抛 IOException。
+                    val source = copySourceOf(request)
                     objects[key] = objects[source] ?: ByteArray(0)
+                    MockResponse().setResponseCode(200)
+                        .setBody("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
+                        .setHeader("Content-Length", "4096")
+                        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+                } else if (key == emptyCopyBodyFor) {
+                    val source = copySourceOf(request)
+                    objects[key] = objects[source] ?: ByteArray(0)
+                    MockResponse().setResponseCode(200).setBody("")
+                } else {
+                    val source = copySourceOf(request)
+                    objects[key] = objects[source] ?: ByteArray(0)
+                    onCopy(key)
                     MockResponse().setBody("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
                 }
             }
@@ -77,6 +106,15 @@ internal class S3FakeServer : Dispatcher() {
                 val keys = Regex("<Key>(.*?)</Key>").findAll(body).map { it.groupValues[1] }.toList()
                 if (failDeleteAll || keys.any { it in failDeleteKeys }) {
                     MockResponse().setResponseCode(500).setBody("<Error><Code>InternalError</Code></Error>")
+                } else if (truncatedDeleteBody) {
+                    keys.forEach { deleted ->
+                        objects.remove(deleted)
+                        deletedKeys += deleted
+                    }
+                    MockResponse().setResponseCode(200)
+                        .setBody("<DeleteResult></DeleteResult>")
+                        .setHeader("Content-Length", "4096")
+                        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
                 } else {
                     keys.forEach { deleted ->
                         objects.remove(deleted)
@@ -95,6 +133,11 @@ internal class S3FakeServer : Dispatcher() {
             else -> MockResponse().setResponseCode(404)
         }
     }
+
+    private fun copySourceOf(request: RecordedRequest): String = URLDecoder.decode(
+        request.getHeader("x-amz-copy-source")!!.trimStart('/').substringAfter('/', ""),
+        "UTF-8",
+    )
 
     private fun listResponse(bucket: String, prefix: String, token: String?): MockResponse {
         val all = objects.keys.filter { it.startsWith(prefix) }.sorted()

@@ -83,7 +83,9 @@ fun BrowserController.load(side: PaneSide) {
                 // 🟡2：区分「同一目录的刷新失败」与「换了目录的加载失败」。
                 // 前者旧实现也清空 —— 一次网络抖动就把用户正在看的目录清成「空文件夹」，
                 // 选择集一起没（顶栏「已选 N」归零、批量动作全成空操作）。
-                if (keepsListingOnLoadFailure(it.loadedUri, failedKey, it.tab.connectionId, failedConnId)) {
+                // 第 1 项：连接号取**列表实际所属**的那个（`loadedConnectionId`），不能用当前 tab ——
+                // 换连接时 tab 已经是新连接号，两侧都读它等于没比，A 账号的列表会留在 B 账号里。
+                if (keepsListingOnLoadFailure(it.loadedUri, failedKey, it.loadedConnectionId, failedConnId)) {
                     it.copy(
                         loading = false,
                         loadProgress = null,
@@ -100,6 +102,7 @@ fun BrowserController.load(side: PaneSide) {
                         items = emptyList(),
                         unfilteredItems = emptyList(),
                         loadedUri = null,
+                        loadedConnectionId = null,
                         selectionAnchor = null,
                         tapAnchor = null,
                         // 目录都没加载成功，定位请求不可能落成；留着会在下次加载时误选同名项
@@ -128,10 +131,43 @@ fun BrowserController.cancelLoad(side: PaneSide) {
     loadGeneration.getValue(side).incrementAndGet()
     val job = loadJobs.remove(side) ?: return
     job.cancel()
-    updatePane(side) { it.copy(loading = false, loadProgress = null) }
+    // 第 1 项：取消只撤遮罩的话，换了地址之后旧目录的条目会重新变成可点、可删除的状态
+    // （删除按条目自身 URI 执行，远端不可还原）。所以这里按「列表内容是否属于当前路径」决定：
+    //  - 属于（同目录刷新被取消）→ 保留内容，与旧行为一致；
+    //  - 不属于（已换地址）→ 清空两份列表，并给一条带「重试」的提示，而不是一屏「空文件夹」。
+    //
+    // 复核第 1 项：先把当前窗格读出来判断，再用**具体值**写入 —— 不在 updatePane 的转换闭包里
+    // 写外部 var：update 是 CAS 重试循环，闭包可能被重复执行（重试时还会拿到过期值），
+    // 那里的副作用不可靠，提示条会随机出现 / 不出现。
+    val current = pane(side)
+    val currentKey = VfsUris.stripped(current.uri).toString()
+    // 复核第 4 项：只有「确实加载过旧列表、且与当前路径不符」才算 stale（需要清空 + 提示）；
+    // 首次进入某目录就取消（`loadedUri == null`，换址时 openStamped 已清空内容）只撤遮罩，
+    // 不再被判成 stale 而弹「还没读到内容」的错误提示（此前这里只是一句状态提示）。
+    //
+    // 另：连接身份与 [keepsListingOnLoadFailure] 同口径 —— 切标签后同一路径可能属于另一个账号
+    // （`VfsUris.stripped` 去掉了 `?c=`），只比路径会把 A 账号的列表留在 B 账号的标签下；
+    // 一侧未知（null）时按「同一目录」处理，不误伤正常刷新。
+    val stale = current.loadedUri != null && (
+        current.loadedUri != currentKey ||
+            (current.loadedConnectionId != null && current.tab.connectionId != null &&
+                current.loadedConnectionId != current.tab.connectionId)
+        )
+    updatePane(side) { pane ->
+        if (stale) {
+            pane.withListingCleared()
+                .copy(loading = false, loadProgress = null, error = null, errorNotice = "已取消加载：当前目录还没有读到内容")
+        } else {
+            pane.copy(loading = false, loadProgress = null)
+        }
+    }
     // Wave B · B3：旧文案只有「已取消加载」，用户会以为目录打不开 / 数据丢了。
-    // 取消只是放弃这一次列举，列表仍是上一次成功加载的内容，可以刷新重试。
-    showStatus("已取消加载：列表保持上一个目录的内容，可下拉 / 刷新重试")
+    when {
+        stale -> showStatus("已取消加载：当前目录尚未读取，可点提示条上的「重试」")
+        // 首次进入即取消：没有「上一个目录的内容」可保持，只说明取消生效
+        current.loadedUri == null -> showStatus("已取消加载")
+        else -> showStatus("已取消加载：列表保持上一个目录的内容，可下拉 / 刷新重试")
+    }
 }
 
 /**
@@ -210,6 +246,10 @@ private fun BrowserController.openStamped(
             .clearedFilter()
             .withSelectionCleared()
             .withLocatedCleared()
+            // 第 1 项：换址立刻清空两份列表与「内容归属」。留着旧目录的条目，只要遮罩被取消
+            // （或「同路径换连接」的失败被误判成刷新失败），它们就会在新路径下重新可点 ——
+            // 而删除 / 移动按条目自身 URI 执行，操作的是换址前那个连接里的文件。
+            .withListingCleared()
     }
     if (hadFilter) showStatus("已清除过滤")
     load(side)
@@ -636,5 +676,3 @@ private fun BrowserController.parseArchiveHost(uri: VfsUri): VfsUri? {
     if (raw.isEmpty()) return null
     return runCatching { VfsUri.parse(VfsUri.decodeHost(raw)) }.getOrNull()
 }
-
-

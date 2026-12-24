@@ -59,6 +59,47 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 /**
+ * 编辑器「离开确认」门禁（第 4 项修复）。
+ *
+ * 问题：点「传输结果」通知、多文件分享选中、定位原文件这些入口都在 `AppRoot` 里**直接改路由栈**，
+ * 编辑器（`Screen.Preview` + `PreviewMode.EDITOR`）连同还只在内存里的正文被一起销毁；
+ * 编辑器的「离开确认」只挂在返回键上，草稿又只在 `ON_STOP` 才写。
+ *
+ * 做法：编辑器组合时注册自己；这些入口统一走 [leaveThen] —— 有未保存修改时先弹
+ * 「保存 / 放弃 / 取消」，允许之后才执行导航。没有编辑器在屏上时直接执行，行为不变。
+ */
+class EditorLeaveGuard {
+    /** 非 null = 屏上有一个「需要确认才能离开」的编辑器；参数是「放行后要执行的导航」。 */
+    @Volatile
+    private var ask: ((() -> Unit) -> Unit)? = null
+
+    /** 编辑器注册（`DisposableEffect` 里调用）；传 null 等价于注销。 */
+    fun register(handler: ((() -> Unit) -> Unit)?) {
+        ask = handler
+    }
+
+    /** 编辑器注销：只有还登记着同一个 handler 时才清，避免误删后来者的注册。 */
+    fun unregister(handler: ((() -> Unit) -> Unit)?) {
+        if (handler == null || ask === handler) ask = null
+    }
+
+    /**
+     * 屏上是否登记着编辑器（= 已有一个「离开前可能还要确认」的页面）。
+     *
+     * 外部入口用它避免**连弹两个确认框**：有编辑器时把确认交给 [leaveThen]（它按
+     * 「有没有未保存修改 / 是否正在写盘」决定问不问），`AppRoot` 自己那层「预览页确认」跳过；
+     * 没有编辑器时仍由 `AppRoot` 的确认框负责。
+     */
+    val isArmed: Boolean get() = ask != null
+
+    /** 确认可以离开后执行 [action]（返回键以外的一切「换页」入口都用它）。 */
+    fun leaveThen(action: () -> Unit) {
+        val current = ask
+        if (current == null) action() else current(action)
+    }
+}
+
+/**
  * 应用级容器（手工 DI，零注解处理器）：
  * 调度器 / 目录 / 持久化 / VFS 会话注册表 / 传输引擎 / 双列控制器。
  */
@@ -186,6 +227,12 @@ class AppContainer(val app: Application) {
      */
     private val _pendingOpenTasks = MutableStateFlow(false)
     val pendingOpenTasks: StateFlow<Boolean> = _pendingOpenTasks
+
+    /**
+     * 编辑器「离开确认」门禁（第 4 项修复）：外部导航入口（点传输结果通知 / 分享选中 /
+     * 定位原文件）在改路由栈前先经过它，避免把未保存的正文连同编辑器一起销毁。
+     */
+    val editorLeaveGuard = EditorLeaveGuard()
 
     /** 通知点击入口（MainActivity onCreate / onNewIntent 调用）：只置位，导航由 AppRoot 做。 */
     fun requestOpenTasks() {

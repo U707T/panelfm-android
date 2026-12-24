@@ -104,6 +104,39 @@ class BrowserController(internal val container: AppContainer) {
     /** Null until the initial paths have actually been read and restoration has settled. */
     @Volatile
     private var startupFallbacks: Pair<String?, String?>? = null
+
+    /**
+     * 会话（路径 + 标签组）恢复代次：**0 = 还没恢复完**，>0 = 已恢复。
+     *
+     * 第 2 项修复：`startupFallbacks` 只挡住了 [persistPaths]，`onStop` 里那条**同步**标签落库
+     * （`persistTabsNow` → `TabSessionDao.savePane` 整组覆盖）没有门禁。慢远端冷启动时
+     * 「恢复还没走完、窗格还停在默认根目录」就被切后台，那一次落库会把用户原来的标签组
+     * 直接删掉换成默认根。
+     *
+     * 现在所有写会话的入口都对着这个代次核对：恢复完成前一律不写；异步写入还带着自己的代次
+     * 快照，恢复完成（+1）之后早于它的写入自动作废 —— 避免「恢复刚写完、慢的旧写入又盖回去」。
+     */
+    private val sessionEpoch = AtomicLong(0)
+
+    /** 当前会话恢复代次（0 = 尚未恢复完成，写会话的入口一律跳过）。 */
+    internal fun sessionEpochNow(): Long = sessionEpoch.get()
+
+    /** 恢复段结束（无论成功 / 失败 / 取消）：此后才允许把路径与标签组写回库。 */
+    internal fun markSessionsRestored() {
+        sessionEpoch.incrementAndGet()
+    }
+
+    /**
+     * 现在能不能把这一侧窗格的会话写回库（第 2 项）。
+     *
+     * 判据 = 「恢复段已完成」**或**「这一侧已经被用户真正导航过」：
+     *  - 恢复没走完、窗格还是默认根目录 → 不写（那一次 `savePane` 整组覆盖会把旧标签组删掉）；
+     *  - 用户已经自己导航过 → 内存里就是用户的操作结果（恢复段本身也会跳过 `hasNavigated`
+     *    的窗格，见 [PaneState.restoreStartupTab]），写进库是对的，且不会让整场会话都不落盘。
+     */
+    internal fun canPersistSession(side: PaneSide): Boolean =
+        sessionEpochNow() > 0 || pane(side).hasNavigated
+
     private val pathSaveLock = Mutex()
     internal val conflictDecisionLock = Mutex()
     internal var answeredConflictToken: Long? = null
@@ -220,7 +253,9 @@ class BrowserController(internal val container: AppContainer) {
             if (!pane(PaneSide.LEFT).hasNavigated && (leftRestored != null || leftTab != null)) load(PaneSide.LEFT)
             if (!pane(PaneSide.RIGHT).hasNavigated && (rightRestored != null || rightTab != null)) load(PaneSide.RIGHT)
             schedulePersistPaths()
-        }
+        // 第 2 项：恢复段结束（含异常 / 取消）才开写会话；用 invokeOnCompletion 而不是在
+        // 块尾调用，保证「读设置 / 探远端时抛异常」也不会把写会话永久锁死。
+        }.invokeOnCompletion { markSessionsRestored() }
     }
 
     /** 确认目录实际存在；仅找到 VFS 对象不能证明目录可访问。 */
@@ -587,4 +622,3 @@ class BrowserController(internal val container: AppContainer) {
         const val HISTORY_LIMIT = 100
     }
 }
-

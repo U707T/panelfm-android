@@ -244,8 +244,37 @@ class S3Vfs(
         }
     }
 
+    /**
+     * 删掉「本次已确认复制成功」的源对象。
+     *
+     * 为什么不再走 [deleteRecursive]（它重新枚举源前缀后把看到的一切都删掉）：`copyRecursive`
+     * 的枚举与删除之间，另一个客户端完全可能往源前缀里写新对象 —— 重新枚举会把它一起删掉，
+     * 于是用户既没在目标拿到它、源里也没了（静默数据丢失）。
+     *
+     * 现在只按复制成功清单分批 [S3Client.deleteObjects]：「复制成功」由每次 CopyObject 的
+     * `200 + <CopyObjectResult>`（或 HEAD 复核）确认，「删除成功」由 DeleteObjects 的响应体
+     * 确认（读取失败 / 出现 `<Error>` 一律抛，绝不静默成功）。
+     *
+     * 代价：复制期间新写入源前缀的对象会**留在源里**（安全方向：宁可多一份，绝不凭空消失）。
+     */
+    private suspend fun deleteCopiedSources(bucket: String, fromKey: String, copiedKeys: List<String>) {
+        if (copiedKeys.isEmpty()) {
+            // 什么都没复制就删源 = 纯数据丢失；宁可报错也不动源
+            throw VfsException.ProtocolError(
+                "没有复制任何对象，已保留源 s3://$bucket/${fromKey.trim('/')}，请重试",
+            )
+        }
+        copiedKeys.chunked(1000).forEach { client.deleteObjects(bucket, it) }
+        Logx.d("S3Vfs", "deleted ${copiedKeys.size} copied source objects s3://$bucket/$fromKey")
+    }
+
+    /**
+     * 用户显式删除（`delete()`）走这里：**重新枚举前缀是正确语义**（删目录 = 删里面的一切）。
+     * `rename()` 的删源阶段**不再**调用它，改走 [deleteCopiedSources]（只删已复制成功的清单），
+     * 否则复制期间新写入的对象会被一起删掉。
+     */
     private suspend fun deleteRecursive(bucket: String, key: String) {
-        // 兜底：rename() 的删除阶段也走这里，空 key 必须在这里被拦住。
+        // 兜底：空 key 必须在这里被拦住（桶根删除 = DeleteBucket）。
         if (key.isEmpty()) throw VfsException.Unsupported(BUCKET_ROOT_DELETE_MESSAGE)
         val meta = client.head(bucket, key)
         val isDir = meta == null && key.isNotEmpty()
@@ -278,7 +307,9 @@ class S3Vfs(
             // 目标在复制前已确认不存在 → 不需要扫目标侧快照（回滚一定不会碰到用户原有对象）
             val copied = copyRecursive(sourceBucket, fromKey, toKey, targetKnownEmpty = true, onProgress = progress)
             try {
-                deleteRecursive(sourceBucket, fromKey)
+                // 只删**本次已确认复制成功**的源对象（旧实现重新枚举整个源前缀后全删：
+                // 复制期间新写入的对象既不在目标里、又从源里消失 = 数据丢失）。
+                deleteCopiedSources(sourceBucket, fromKey, copied.sourceKeys)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -287,7 +318,7 @@ class S3Vfs(
                 throw VfsException.SourceCleanupFailed(
                     from,
                     to,
-                    detail = "已复制 $copied 个对象到 ${targetPrefixOf(sourceBucket, toKey)}；" +
+                    detail = "已复制 ${copied.count} 个对象到 ${targetPrefixOf(sourceBucket, toKey)}；" +
                         "删除源失败：${e.message ?: e.javaClass.simpleName}，源仍在 ${from.displayPath}，可手动删除",
                 )
             }
@@ -325,7 +356,8 @@ class S3Vfs(
      * @param targetKnownEmpty 调用方已确认目标前缀不存在（`rename`）→ 省掉一次目标侧扫描
      * @param onProgress 每复制完一个对象回调一次；`total` = 首轮枚举出的对象数（多页时未知 → `-1`）
      *
-     * @return 实际复制的对象数（成功摘要 / 后续报错引用）
+     * @return 实际复制的对象数（成功摘要 / 后续报错引用）**与已确认复制成功的源 key 清单**
+     *   （`rename` 只删这份清单 —— 见 [deleteCopiedSources]）
      */
     private suspend fun copyRecursive(
         bucket: String,
@@ -333,7 +365,7 @@ class S3Vfs(
         toKey: String,
         targetKnownEmpty: Boolean = false,
         onProgress: ((done: Int, total: Int) -> Unit)? = null,
-    ): Int {
+    ): CopyOutcome {
         // 目标在源前缀内（含同名）：分页列 "$fromKey/" 会把新写出来的 "$toKey/..." 也列进来，
         // 越复制越多（旧实现靠回滚把「目标爆炸」擦掉，症状是列表里先爆后空）。入口直接拒。
         // 措辞保持中性：这条判断对单个对象（文件）与目录同样适用。
@@ -342,13 +374,17 @@ class S3Vfs(
                 "不能把对象复制/移动到它自身或其子目录（包含子路径）：s3://$bucket/$fromKey",
             )
         }
+        // 桶本身不是对象（空 key 的 HEAD 其实是 HeadBucket）：复制 / 改名在桶根上没有意义。
+        // `rename` 的删源阶段以前靠 [deleteRecursive] 的空 key 兜底拦住它；改走「已复制清单」后
+        // 必须在这里显式拦住，否则会拿空 key 发 CopyObject / DeleteObjects。
+        if (fromKey.isEmpty()) throw VfsException.Unsupported(BUCKET_ROOT_COPY_MESSAGE)
         val sourceUri = VfsUri.of(scheme, bucket, "/$fromKey")
         if (client.head(bucket, fromKey) != null) {
             // 单对象：CopyObject 是原子的，失败不会留下半个目标；原样抛（类型语义不变）
             client.copyObject(bucket, fromKey, toKey)
             notifyProgress(onProgress, 1, 1)
             Logx.d("S3Vfs", "copied 1 object $fromKey → $toKey")
-            return 1
+            return CopyOutcome(1, listOf(fromKey))
         }
         // 目录：先取第一页，既做「源是否存在」判定，也避免空复制被当成成功
         var page = client.listObjects(bucket, "$fromKey/", delimiter = null, continuationToken = null)
@@ -359,6 +395,8 @@ class S3Vfs(
         var token: String? = null
         var copied = 0
         val created = ArrayList<String>()
+        // 已确认复制成功的源 key（`rename` 只删这份清单，绝不重新枚举源前缀）
+        val copiedSources = ArrayList<String>()
         // 目标侧原有的 key（会被 CopyObject 覆盖，但回滚时**不能删**）
         var overwritten = 0
         val preexisting = if (targetKnownEmpty) emptySet() else existingTargetKeys(bucket, toKey)
@@ -369,6 +407,7 @@ class S3Vfs(
                     val target = "$toKey/$relative"
                     client.copyObject(bucket, entry.key, target)
                     copied++
+                    copiedSources += entry.key
                     if (target in preexisting) overwritten++ else created += target
                     notifyProgress(onProgress, copied, total)
                 }
@@ -384,8 +423,17 @@ class S3Vfs(
             throw partialCopyFailure(e, bucket, toKey, copied, created, overwritten)
         }
         if (copied > 0) Logx.i("S3Vfs", "copied $copied objects $fromKey/ → $toKey/")
-        return copied
+        return CopyOutcome(copied, copiedSources)
     }
+
+    /**
+     * [copyRecursive] 的结果：复制数量 + **已确认复制成功的源 key 清单**。
+     *
+     * 清单是 `rename` 删源的唯一依据（见 [deleteCopiedSources]）：只有 `CopyObject` 返回
+     * `200 + <CopyObjectResult>`（或 HEAD 复核通过）的 key 才会进这里，任何失败 / 断链
+     * 都不会进 —— 于是「没确认成功就绝不删源」由数据结构保证，而不是靠调用方自觉。
+     */
+    private class CopyOutcome(val count: Int, val sourceKeys: List<String>)
 
     /** 进度回调：未设置时零开销；回调抛异常一律吞掉（进度不能破坏复制本身）。 */
     private fun notifyProgress(onProgress: ((Int, Int) -> Unit)?, done: Int, total: Int) {
@@ -722,6 +770,10 @@ class S3Vfs(
          */
         internal const val BUCKET_ROOT_DELETE_MESSAGE =
             "请先进入 Bucket 内部删除内容（桶本身不是对象：在这里删除会删掉整个桶，含桶策略 / 生命周期 / 版本化）"
+
+        /** 桶根复制 / 改名的拒绝文案（空 key 的 HEAD 是 HeadBucket，不是对象）。 */
+        internal const val BUCKET_ROOT_COPY_MESSAGE =
+            "请先进入 Bucket 内部复制 / 移动内容（Bucket 本身不是对象）"
 
         /** 自定义下载域名的直链（播放/分享用） */
         fun directUrl(cfg: S3Config, bucket: String, key: String): String = S3Client.downloadUrl(cfg, bucket, key)

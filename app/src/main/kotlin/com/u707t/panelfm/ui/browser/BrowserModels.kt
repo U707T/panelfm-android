@@ -106,6 +106,15 @@ data class PaneState(
      */
     val loadedUri: String? = null,
     /**
+     * **`items` 属于哪个连接**（`PaneTab.connectionId`），与 [loadedUri]**成对**保存。
+     *
+     * 为什么必须有：`loadedUri` 用的是 `VfsUris.stripped(uri)` 口径（去掉 `?c=`），同主机两个账号
+     * 的同一路径串完全相同。旧实现只比路径串，于是「同主机同路径换连接、加载失败」时会把 A 账号的
+     * 列表留在 B 账号的窗格里；而删除 / 移动按**条目自身的 URI**执行（含 A 的连接号），
+     * 远端那份文件不可还原。现在连接号与路径一起存、一起比（见 [keepsListingOnLoadFailure]）。
+     */
+    val loadedConnectionId: Long? = null,
+    /**
      * 需要滚动到可见的项（MT：搜索/跳转后定位到目标项；由 PaneView 消费后清空）。
      * 优先级高于「滚动位置记忆」——定位是显式意图，记忆是隐式恢复。
      */
@@ -178,6 +187,8 @@ data class PaneState(
             errorNotice = null,
             space = space,
             loadedUri = VfsUris.stripped(uri).toString(),
+            // 连接号与路径成对写入：换连接后路径串可能一模一样，只有连接号能区分
+            loadedConnectionId = tab.connectionId,
             selectionAnchor = null,
             tapAnchor = null,
         ).withSelectionPruned(visible).withLocatedPruned(visible)
@@ -220,6 +231,30 @@ data class PaneState(
      */
     fun withSelectionCleared(): PaneState =
         copy(selection = emptySet(), selectionAnchor = null, tapAnchor = null)
+
+    /**
+     * 换目录时**立刻**清空两份列表（[items] / [unfilteredItems]）与「内容归属」。
+     *
+     * 第 1 项修复：旧实现把旧目录的列表留到新列表返回为止。加载期间列表行被 `loading` 禁用了，
+     * 但两条路径会让它重新可用：① 用户点了遮罩上的「取消」（`cancelLoad` 只撤遮罩）；
+     * ② 「同主机同路径换连接、加载失败」被误判成「同一目录刷新失败」而保留了旧列表。
+     * 一旦旧条目可点，删除 / 移动就按**旧条目 URI**（含旧连接号）执行，远端文件不可还原。
+     *
+     * 只清内容，不动 [revealUri] / [scrollToUri]：`revealIn` 是「先写定位请求再 open」，
+     * 在这里清掉会让路径跳转 / 搜索定位永远落空。
+     */
+    fun withListingCleared(): PaneState =
+        if (items.isEmpty() && unfilteredItems.isEmpty() && loadedUri == null) this
+        else copy(
+            items = emptyList(),
+            unfilteredItems = emptyList(),
+            loadedUri = null,
+            loadedConnectionId = null,
+            space = null,
+            selection = emptySet(),
+            selectionAnchor = null,
+            tapAnchor = null,
+        )
 
     /**
      * 列表加载完成后，把 [revealUri] 落成「高亮 + 滚动到该项」。

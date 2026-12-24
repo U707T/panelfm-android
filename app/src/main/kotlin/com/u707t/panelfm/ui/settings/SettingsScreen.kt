@@ -450,8 +450,9 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
             selected = settings.maxConcurrentTasks,
             onSelect = { n ->
                 scope.launch {
-                    container.prefs.setMaxConcurrent(n)
-                    container.engine.updateConcurrency(n)
+                    // 第 3 项：写盘失败时不能把引擎也改掉（下次启动又弹回旧值，
+                    // 用户会以为设置生效了）。只按成功值更新；失败由 writeFailures 弹「设置未保存」。
+                    if (container.prefs.setMaxConcurrent(n)) container.engine.updateConcurrency(n)
                 }
                 sheet = null
             },
@@ -499,10 +500,12 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onOpenResume: ((
             selected = settings.rateLimitBytesPerSec,
             onSelect = { bytes ->
                 scope.launch {
-                    container.prefs.setRateLimitBytesPerSec(bytes)
                     // 运行中的任务不受影响（它们已经拿到 request 里的旧值），
                     // 新入队的任务立刻生效 —— 引擎侧在 enqueue 时补。
-                    container.engine.rateLimitBytesPerSec = bytes
+                    // 第 3 项：同上，写盘失败不改引擎（否则本次「生效」、重启就回旧值）。
+                    if (container.prefs.setRateLimitBytesPerSec(bytes)) {
+                        container.engine.rateLimitBytesPerSec = bytes
+                    }
                 }
                 sheet = null
             },

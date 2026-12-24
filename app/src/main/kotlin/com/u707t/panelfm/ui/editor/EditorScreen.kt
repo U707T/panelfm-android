@@ -103,6 +103,9 @@ fun EditorScreen(
     val clipboard = LocalClipboardManager.current
     val dark = LocalPanelDarkTheme.current
     val settings = container.settings.collectAsState().value
+    // 生命周期要早于「离开确认」用到（判断「现在有没有可以弹对话框的帧」），
+    // 所以提前到状态声明之前；下面的 ON_STOP 落草稿观察者复用同一个 owner。
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     // 编辑器配色（在组合里取好再传进 AndroidView.update —— update 不是 @Composable，读不了 MaterialTheme）
     val editorBackground = MaterialTheme.colorScheme.background.toArgb()
@@ -178,6 +181,11 @@ fun EditorScreen(
 
     // 对话框 / 确认框
     var confirmDiscard by remember { mutableStateOf(false) }
+    /**
+     * 离开确认的「放行动作」：外部导航（通知 / 分享选中 / 定位原文件）弹确认时把导航存在这里，
+     * 用户选「保存并离开」/「放弃修改」之后才真正执行（null = 回归返回键语义，直接 `onBack()`）。
+     */
+    var pendingLeave by remember { mutableStateOf<(() -> Unit)?>(null) }
     var gotoLineDialog by remember { mutableStateOf(false) }
     var gotoLineText by remember { mutableStateOf("") }
     var charsetReloadDialog by remember { mutableStateOf(false) }
@@ -451,17 +459,43 @@ fun EditorScreen(
         if (settings.editorWordwrap == null) wordwrap = defaultWordwrap(scopeName)
     }
 
-    /** 离开编辑器：未保存时弹「保存 / 放弃 / 取消」，避免手势返回静默丢修改 */
-    fun attemptLeave() {
+    /**
+     * 离开编辑器：未保存时弹「保存 / 放弃 / 取消」，避免手势返回静默丢修改。
+     *
+     * 第 4 项修复：[action] 是「离开之后要做的导航」。以前只有返回键 / 菜单「退出」走这里，
+     * 而点「传输结果」通知、分享多文件选中、定位原文件这些入口在 `AppRoot` 里**直接改路由栈**，
+     * 编辑器连同只在内存里的正文被一起销毁（草稿又只在 `ON_STOP` 才写）。
+     * 现在它们统一经 `AppContainer.editorLeaveGuard` 调到这里，保存 / 明确丢弃之后才放行。
+     */
+    fun leaveEditor(action: (() -> Unit)? = null) {
         if (documentOperations.inProgress) {
             status = "文件操作尚未结束，请稍候"
             return
         }
+        val leave: () -> Unit = action ?: onBack
         if (!dirty) {
-            onBack()
+            leave()
             return
         }
+        // 没有可以弹对话框的帧（已在后台 / 页面还没起来）：先按现在的正文落一份草稿再走，
+        // 用户回来还能从草稿恢复 —— 绝不能直接销毁内存里那份唯一的内容。
+        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            writeDraft()
+            leave()
+            return
+        }
+        pendingLeave = leave
         confirmDiscard = true
+    }
+
+    /** 返回键 / 菜单「退出」：就是普通离场（没有额外导航动作）。 */
+    fun attemptLeave() = leaveEditor()
+
+    /** 离开确认通过后真正执行：有外部导航就执行它，否则回上一页。 */
+    fun leaveAfterConfirm() {
+        val action = pendingLeave
+        pendingLeave = null
+        if (action != null) action() else onBack()
     }
 
     /**
@@ -1121,13 +1155,21 @@ fun EditorScreen(
 
     // ---- 退到后台时落草稿：Activity 被重建 / 进程被回收后，`remember` 的路由栈与正文一起消失，
     // 草稿是编辑器侧唯一的兜底（上游根因是 AppRoot 的 remember 路由栈，不在本单元范围）。
-    val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) writeDraft()
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // ---- 外部导航门禁（第 4 项）：点「传输结果」通知 / 分享多文件选中 / 定位原文件这些入口
+    // 以前在 AppRoot 里直接改路由栈，把编辑器连同未保存正文一起销毁。现在它们只声明
+    // 「想跳到哪」，由这里先走 [leaveEditor] 的离开确认（保存 / 明确丢弃之后才放行）。
+    DisposableEffect(Unit) {
+        val gate: (() -> Unit) -> Unit = { action -> leaveEditor(action) }
+        container.editorLeaveGuard.register(gate)
+        onDispose { container.editorLeaveGuard.unregister(gate) }
     }
 
     // ---- 打开文件：一律整篇进编辑器（> 16 MB 先确认、> 64 MB 拒绝；> 2 MB 自动开流畅模式）
@@ -1520,10 +1562,12 @@ fun EditorScreen(
             fileName = meta?.name ?: uri.name,
             // 只读挂载（压缩包内条目）没有「保存」这条路：按钮直接不出现，别挖一个必失败的路
             canSave = !readOnly,
-            onSaveAndLeave = { confirmDiscard = false; requestSave { onBack() } },
+            // 第 4 项：保存 / 放弃之后执行的是「离开确认记下的那个导航」（可能是通知带来的换页），
+            // 不再一律 onBack() —— 否则外部入口的导航意图会被悄悄改成「回上一页」。
+            onSaveAndLeave = { confirmDiscard = false; requestSave { leaveAfterConfirm() } },
             // 明确「放弃修改」= 这些内容不要了：连草稿一起删，否则下次打开又会问「要不要恢复」
-            onDiscard = { confirmDiscard = false; discardDraft(); onBack() },
-            onDismiss = { confirmDiscard = false },
+            onDiscard = { confirmDiscard = false; discardDraft(); leaveAfterConfirm() },
+            onDismiss = { confirmDiscard = false; pendingLeave = null },
         )
     }
 

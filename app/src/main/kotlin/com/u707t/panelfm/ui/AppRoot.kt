@@ -245,8 +245,15 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
     // 热启动（进程还活着时点通知）不会触发重组，点了没反应。冷启动 / 热启动现在同一入口。
     val pendingOpenTasks by container.pendingOpenTasks.collectAsState()
     LaunchedEffect(pendingOpenTasks) {
-        if (pendingOpenTasks && container.consumeOpenTasks()) {
-            stack = stack + Screen.Tasks
+        if (pendingOpenTasks) {
+            // 第 4 项：通知点进来时屏上可能是编辑器 —— 先走编辑器的「离开确认」，
+            // 保存 / 明确丢弃之后才换页，不再直接压栈销毁未保存的正文。
+            // 复核第 3 项：消费挪进「确实换页」的回调里 —— 编辑器忙时早退（leaveEditor 的
+            // `documentOperations.inProgress`）或用户在确认框里点取消时，请求保持未消费，
+            // 下次进入这个入口仍能到达，而不是点一次通知就被静默吃掉。
+            container.editorLeaveGuard.leaveThen {
+                if (container.consumeOpenTasks()) stack = stack + Screen.Tasks
+            }
         }
     }
 
@@ -365,80 +372,105 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
             // 与 Ready 同样要先保护「当前预览里可能有未保存修改」——定位会切走窗格，
             // 但不离开预览页，所以只需在预览页时让用户确认。
             is IncomingState.Located -> {
-                if (approvedLoc == null && stack.lastOrNull() is Screen.Preview) {
+                // 复核第 2 项：屏上已有编辑器时跳过「预览页确认」—— 由 EditorScreen 的
+                // 「保存 / 放弃 / 取消」统一确认一次（它才是真正知道有无未保存修改的那层），
+                // 否则确认完预览页又弹一次编辑器确认框（同一件事问两遍）。
+                if (approvedLoc == null && stack.lastOrNull() is Screen.Preview &&
+                    !container.editorLeaveGuard.isArmed
+                ) {
                     pendingLocate = s
                     return@LaunchedEffect
                 }
                 pendingLocate = null
-                container.incoming.consume()
-                stack = listOf(Screen.Browser)
-                locateInBrowser(s.uri, s.name)
+                // 第 4 项：清栈会销毁编辑器，先过离开确认（有未保存修改时弹「保存 / 放弃 / 取消」）
+                // 复核第 3 项：消费放进「真的导航」里 —— 编辑器忙早退或用户点「取消」时
+                // 这份请求保持未消费，不再点一次就被静默吃掉。
+                container.editorLeaveGuard.leaveThen {
+                    container.incoming.consume()
+                    stack = listOf(Screen.Browser)
+                    locateInBrowser(s.uri, s.name)
+                }
             }
             is IncomingState.Batch -> {
-                container.incoming.consume()
                 if (s.items.size == 1 && s.failed.isEmpty()) {
                     val only = s.items.first()
                     // 与 Located 同口径：预览页里可能有未保存修改，不能直接 stack = listOf(Browser)。
-                    if (approved == null && stack.lastOrNull() is Screen.Preview) {
+                    // 复核第 2 项：有编辑器时同样只让编辑器确认一次。
+                    if (approved == null && stack.lastOrNull() is Screen.Preview &&
+                        !container.editorLeaveGuard.isArmed
+                    ) {
                         pendingLocate = IncomingState.Located(only.uri, only.name, only.mime, only.size)
                         return@LaunchedEffect
                     }
-                    stack = listOf(Screen.Browser)
-                    locateInBrowser(only.uri, only.name)
-                    if (!only.isCopy) {
-                        container.browser.showStatus("已定位到「${only.name}」（原文件）")
+                    container.editorLeaveGuard.leaveThen {
+                        container.incoming.consume()
+                        stack = listOf(Screen.Browser)
+                        locateInBrowser(only.uri, only.name)
+                        if (!only.isCopy) {
+                            container.browser.showStatus("已定位到「${only.name}」（原文件）")
+                        }
                     }
                 } else {
+                    // 复核第 3 项：多文件由 picker 决定，消费挪到 picker 的各个出口
+                    // （点选 / 关闭 / 点外部关闭），编辑器确认被取消时清单还在。
                     batchPicker = s
                 }
             }
             is IncomingState.Ready -> {
-                if (approved == null && stack.lastOrNull() is Screen.Preview) {
+                // 复核第 2 项：屏上已有编辑器时不再先弹一次「打开新收到的文件？」——
+                // 统一由 EditorScreen 的「保存 / 放弃 / 取消」确认一次，避免连弹两个框。
+                if (approved == null && stack.lastOrNull() is Screen.Preview &&
+                    !container.editorLeaveGuard.isArmed
+                ) {
                     pendingIncoming = s
                     return@LaunchedEffect
                 }
                 pendingIncoming = null
-                container.incoming.consume()
-                container.browser.showStatus("已接收「${s.name}」到缓存（编辑只改副本）")
-                val ext = s.name.substringAfterLast('.', "").lowercase()
-                val kind = com.u707t.panelfm.core.common.MimeTypes.kindOf(ext)
-                when {
-                    // EPUB 本质是 zip，但用户「打开」它通常是想读，不是看包结构。
-                    ext == "epub" -> push(
-                        Screen.Preview(
-                            com.u707t.panelfm.ui.preview.PreviewRequest(
-                                s.uri,
-                                com.u707t.panelfm.ui.preview.PreviewMode.EPUB,
-                            ),
-                        ),
-                    )
-                    // 压缩包不在 PreviewScreen 里看（那里只能提示「返回列表」）：
-                    // 回到双窗格，复用 MT 的「进入压缩包」链路。
-                    kind == com.u707t.panelfm.core.common.MimeTypes.Kind.ARCHIVE -> {
-                        stack = listOf(Screen.Browser)
-                        runCatching {
-                            container.browser.openArchiveInPane(
-                                container.browser.state.value.focused,
-                                com.u707t.panelfm.core.vfs.FileMetadata(
-                                    uri = s.uri,
-                                    name = s.name,
-                                    isDirectory = false,
-                                    size = s.size,
-                                    mimeType = s.mime,
+                // 第 4 项：下面这些分支都会把编辑器（连同未保存正文）销毁 / 覆盖，统一先过离开确认。
+                // 复核第 3 项：消费放在确认通过之后 —— 编辑器忙早退或用户点「取消」时请求保留。
+                container.editorLeaveGuard.leaveThen {
+                    container.incoming.consume()
+                    container.browser.showStatus("已接收「${s.name}」到缓存（编辑只改副本）")
+                    val ext = s.name.substringAfterLast('.', "").lowercase()
+                    val kind = com.u707t.panelfm.core.common.MimeTypes.kindOf(ext)
+                    when {
+                        // EPUB 本质是 zip，但用户「打开」它通常是想读，不是看包结构。
+                        ext == "epub" -> push(
+                            Screen.Preview(
+                                com.u707t.panelfm.ui.preview.PreviewRequest(
+                                    s.uri,
+                                    com.u707t.panelfm.ui.preview.PreviewMode.EPUB,
                                 ),
-                            )
-                        }.onFailure {
-                            container.browser.showStatus("打开压缩包失败：${it.message ?: "未知错误"}")
-                        }
-                    }
-                    else -> push(
-                        Screen.Preview(
-                            com.u707t.panelfm.ui.preview.PreviewRequest(
-                                s.uri,
-                                com.u707t.panelfm.ui.preview.PreviewMode.AUTO,
                             ),
-                        ),
-                    )
+                        )
+                        // 压缩包不在 PreviewScreen 里看（那里只能提示「返回列表」）：
+                        // 回到双窗格，复用 MT 的「进入压缩包」链路。
+                        kind == com.u707t.panelfm.core.common.MimeTypes.Kind.ARCHIVE -> {
+                            stack = listOf(Screen.Browser)
+                            runCatching {
+                                container.browser.openArchiveInPane(
+                                    container.browser.state.value.focused,
+                                    com.u707t.panelfm.core.vfs.FileMetadata(
+                                        uri = s.uri,
+                                        name = s.name,
+                                        isDirectory = false,
+                                        size = s.size,
+                                        mimeType = s.mime,
+                                    ),
+                                )
+                            }.onFailure {
+                                container.browser.showStatus("打开压缩包失败：${it.message ?: "未知错误"}")
+                            }
+                        }
+                        else -> push(
+                            Screen.Preview(
+                                com.u707t.panelfm.ui.preview.PreviewRequest(
+                                    s.uri,
+                                    com.u707t.panelfm.ui.preview.PreviewMode.AUTO,
+                                ),
+                            ),
+                        )
+                    }
                 }
             }
             is IncomingState.Error -> {
@@ -499,6 +531,8 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
         AlertDialog(
             onDismissRequest = {
                 batchPicker = null
+                // 复核第 3 项：picker 是这批接收请求的终点，关闭时才消费（点选路径在导航回调里消费）
+                container.incoming.consume()
                 container.browser.showStatus("已收到 ${batch.items.size} 个文件")
             },
             title = { Text("收到 ${batch.items.size} 个文件") },
@@ -512,8 +546,13 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
                                 .fillMaxWidth()
                                 .clickable {
                                     batchPicker = null
-                                    stack = listOf(Screen.Browser)
-                                    locateInBrowser(item.uri, item.name)
+                                    // 第 4 项：多文件分享点选会清栈（销毁编辑器），先过离开确认
+                                    container.editorLeaveGuard.leaveThen {
+                                        // 复核第 3 项：真的导航时才消费；编辑器确认被取消则清单保留
+                                        container.incoming.consume()
+                                        stack = listOf(Screen.Browser)
+                                        locateInBrowser(item.uri, item.name)
+                                    }
                                 }
                                 .padding(vertical = 10.dp),
                         )
@@ -529,7 +568,10 @@ fun AppRoot(container: AppContainer, suppressAutoResume: Boolean = false) {
                 }
             },
             confirmButton = {
-                TextButton(onClick = { batchPicker = null }) { Text("关闭") }
+                TextButton(onClick = {
+                    batchPicker = null
+                    container.incoming.consume()
+                }) { Text("关闭") }
             },
         )
     }

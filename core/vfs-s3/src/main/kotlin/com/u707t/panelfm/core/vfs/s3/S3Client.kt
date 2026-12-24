@@ -199,6 +199,141 @@ class S3Client(private val cfg: S3Config) {
             key?.takeIf { it.isNotEmpty() }?.let { "/$it" } ?: "/",
         )
 
+    // ------------------------------------------------------------------ 「HTTP 200 也可能失败」的结果体
+
+    /**
+     * 200 响应体的解析结果（`CopyObject` / `CompleteMultipartUpload` / `DeleteObjects` 共用）。
+     *
+     * S3 的这三类写操作都是「状态码 200 也可能是失败」：
+     *  - 复制 / 合并出错时错误放在响应体根 `<Error>` 里；
+     *  - `DeleteObjects` 的部分失败放在 `<DeleteResult>` 的子 `<Error>` 里。
+     *
+     * 旧实现只做 `text.contains("<Error>")` 字面匹配，并且把响应体**读取异常**用
+     * `runCatching { … }.getOrDefault("")` 折成空串 —— 响应体读到一半断链时 `<Error>` 自然
+     * 不存在，于是被判成功，`S3Vfs.rename` 紧接着删掉源对象（数据丢失）。
+     */
+    private data class ResultBody(
+        /** 根元素本地名（小写、去命名空间前缀）；空响应体 / 解析失败 → `null` */
+        val root: String?,
+        val errorCode: String?,
+        val errorMessage: String?,
+    ) {
+        val hasError: Boolean get() = errorCode != null || root == "error"
+
+        /** 错误摘要（`Code` / `Message`），供文案引用 */
+        val detail: String
+            get() = listOfNotNull(errorCode, errorMessage).joinToString(" / ").ifEmpty { "服务端未给出错误码" }
+
+        /** 「没拿到预期结果」时的自述，供复核失败文案引用 */
+        val summary: String
+            get() = if (root == null) "响应体为空或无法解析" else "根元素 <$root>"
+    }
+
+    /**
+     * 解析 200 结果体：根元素 + `<Error>` 节点（容忍命名空间前缀、缩进、空响应体）。
+     *
+     * 解析器来自 [parserFactory]（生产 = Android 内置实现，单测 = kxml2）；取不到解析器或解析
+     * 中途失败时返回 `root = null`，由调用方按「未确认」处理 —— **绝不把解析不了当成成功**。
+     */
+    private fun parseResultBody(text: String): ResultBody {
+        if (text.isBlank()) return ResultBody(null, null, null)
+        var root: String? = null
+        var errorCode: String? = null
+        var errorMessage: String? = null
+        var depth = 0
+        var inError = false
+        var capture: String? = null
+        val captured = StringBuilder()
+        try {
+            val parser = parserFactory().apply {
+                setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+                setInput(java.io.StringReader(text))
+            }
+            var event = parser.eventType
+            while (event != XmlPullParser.END_DOCUMENT) {
+                when (event) {
+                    XmlPullParser.START_TAG -> {
+                        depth++
+                        val name = localXmlName(parser.name)
+                        if (depth == 1) root = name
+                        if (name == "error") inError = true
+                        if (inError && (name == "code" || name == "message")) {
+                            capture = name
+                            captured.setLength(0)
+                        }
+                    }
+                    XmlPullParser.TEXT -> if (capture != null) captured.append(parser.text)
+                    XmlPullParser.END_TAG -> {
+                        val name = localXmlName(parser.name)
+                        if (capture != null && capture == name) {
+                            val value = captured.toString().trim()
+                            when (name) {
+                                "code" -> if (errorCode == null) errorCode = value
+                                "message" -> if (errorMessage == null) errorMessage = value
+                            }
+                            capture = null
+                        }
+                        if (name == "error") inError = false
+                        if (depth > 0) depth--
+                    }
+                }
+                event = parser.next()
+            }
+        } catch (e: Exception) {
+            // 解析器的实现差异只影响「能否解析」，不影响「是否成功」：解析不出就交给调用方复核。
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            return ResultBody(null, errorCode, errorMessage)
+        }
+        return ResultBody(root, errorCode, errorMessage)
+    }
+
+    private fun localXmlName(raw: String?): String =
+        (raw ?: "").substringAfterLast(':').trim().lowercase()
+
+    /**
+     * 读 200 响应体。
+     *
+     * **读取失败一律抛**：读不到响应体就无法确认服务端结果，绝不能折成空串（「没有 `<Error>`
+     * 所以成功」）。抛 [VfsException.ProtocolError] 让上层（`S3Vfs`）保留源文件。
+     */
+    private fun readResultBody(resp: Response, what: String, bucket: String?, key: String?): ResultBody {
+        val text = try {
+            resp.body.string()
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            val reason = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            throw VfsException.ProtocolError(
+                "$what 响应体读取失败（$reason）：无法确认 ${s3Uri(bucket, key)} 的服务端结果，按失败处理",
+                e,
+            )
+        }
+        return parseResultBody(text)
+    }
+
+    /**
+     * 「200 但不是预期结果」时的兜底复核：HEAD 目标 key 是否真实存在。
+     *
+     * 部分兼容实现复制成功却不返回 `<CopyObjectResult>`（空体 / 别的根元素）；此时既不能只凭
+     * 状态码当成成功，也不该一律判失败 —— 用一次 HEAD 让服务端给答案。不存在 / 查不了 → 抛。
+     */
+    private suspend fun requireObjectExists(bucket: String, key: String, what: String, result: ResultBody) {
+        val exists = try {
+            head(bucket, key) != null
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            val reason = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            throw VfsException.ProtocolError(
+                "$what 结果无法确认（${result.summary}）：复核 ${s3Uri(bucket, key)} 失败（$reason），按失败处理",
+                e,
+            )
+        }
+        if (!exists) {
+            throw VfsException.ProtocolError(
+                "$what 返回 200 但结果不是预期的（${result.summary}），且 ${s3Uri(bucket, key)} 不存在：按失败处理",
+            )
+        }
+    }
+
     // ------------------------------------------------------------------ 操作
 
     suspend fun listBuckets(): List<String> {
@@ -349,8 +484,13 @@ class S3Client(private val cfg: S3Config) {
         )
         r.use { resp ->
             check(resp, bucket, toKey)
-            val text = runCatching { resp.body.string() }.getOrDefault("")
-            if (text.contains("<Error>")) throw VfsException.ProtocolError("CopyObject 失败：${text.take(200)}")
+            // 响应体读不到 / 根元素是 <Error> → 失败（调用方据此**不删源**）；
+            // 只有拿到 <CopyObjectResult>（或 HEAD 复核通过）才算复制成功。
+            val result = readResultBody(resp, "CopyObject", bucket, toKey)
+            if (result.hasError) {
+                throw VfsException.ProtocolError("CopyObject 失败：${s3Uri(bucket, toKey)}（服务端 ${result.detail}）")
+            }
+            if (result.root != "copyobjectresult") requireObjectExists(bucket, toKey, "CopyObject", result)
         }
     }
 
@@ -379,9 +519,17 @@ class S3Client(private val cfg: S3Config) {
         )
         r.use { resp ->
             check(resp, bucket, null)
-            // Quiet 模式下正常响应为空 <DeleteResult/>；出现 <Error> 即部分删除失败
-            val text = runCatching { resp.body.string() }.getOrDefault("")
-            if (text.contains("<Error>")) throw VfsException.ProtocolError("批量删除部分失败：${text.take(300)}")
+            // Quiet 模式下正常响应是空 <DeleteResult/>；出现 <Error> 即部分删除失败。
+            // 响应体读取失败一律抛：删源的结果确认不了就不能报成功（旧实现折成空串 = 静默成功）。
+            val result = readResultBody(resp, "DeleteObjects", bucket, null)
+            if (result.hasError) {
+                throw VfsException.ProtocolError("批量删除失败：服务端 ${result.detail}（${keys.size} 个 key）")
+            }
+            if (result.root != "deleteresult" && head(bucket, keys.first()) != null) {
+                throw VfsException.ProtocolError(
+                    "批量删除结果无法确认（${result.summary}），${s3Uri(bucket, keys.first())} 仍存在：按失败处理",
+                )
+            }
         }
     }
 
@@ -433,8 +581,15 @@ class S3Client(private val cfg: S3Config) {
         )
         r.use { resp ->
             check(resp, bucket, key)
-            val text = runCatching { resp.body.string() }.getOrDefault("")
-            if (text.contains("<Error>")) throw VfsException.ProtocolError("合并分片失败：${text.take(200)}")
+            // 合并分片同样可能「200 + <Error>」（AWS 明确允许这种响应）；空体 / 非预期根元素时
+            // HEAD 复核目标对象，确认不了就按失败处理，不能把「读不到」当成功。
+            val result = readResultBody(resp, "CompleteMultipartUpload", bucket, key)
+            if (result.hasError) {
+                throw VfsException.ProtocolError("合并分片失败：${s3Uri(bucket, key)}（服务端 ${result.detail}）")
+            }
+            if (result.root != "completemultipartuploadresult") {
+                requireObjectExists(bucket, key, "CompleteMultipartUpload", result)
+            }
         }
     }
 
