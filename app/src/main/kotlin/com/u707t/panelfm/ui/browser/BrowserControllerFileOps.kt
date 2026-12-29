@@ -116,7 +116,7 @@ fun BrowserController.swapSelectedNames(side: PaneSide) {
             }
             showStatus("已交换「${a.name}」与「${b.name}」")
             clearSelection(side)
-            load(side)
+            refresh(side)
         } catch (e: Exception) {
             showStatus((e as? VfsException)?.userMessage ?: "交换失败：${e.message}（若出现 .panelfm.swap.* 文件，改回原名即可）")
         }
@@ -207,7 +207,7 @@ fun BrowserController.deleteSelected(
             if (remoteFailed > 0) {
                 // 部分成功：刷新列表（已删掉的不该继续显示），并给出计数与首个原因
                 clearSelection(side)
-                load(side)
+                refresh(side)
                 showStatus("已删除 ${trashed + remoteDeleted} 项，$remoteFailed 项失败：${firstRemoteError.orEmpty()}")
                 return@launchBusy
             }
@@ -225,14 +225,14 @@ fun BrowserController.deleteSelected(
                 ),
             )
             clearSelection(side)
-            load(side)
+            refresh(side)
         } catch (e: CancellationException) {
             // 用户取消不是失败（与 launchBusy 同口径）：已经处理掉的部分要如实反映到列表上
-            load(side)
+            refresh(side)
             throw e
         } catch (e: Exception) {
             // 部分项可能已删除：失败后也要刷新，避免列表里留着已经不存在的项
-            load(side)
+            refresh(side)
             showStatus((e as? VfsException)?.userMessage ?: "删除失败：${e.message}")
         }
     }
@@ -266,7 +266,7 @@ fun BrowserController.rename(uri: VfsUri, newName: String, side: PaneSide) {
             val ok = withContext(container.dispatchers.vfs) { vfs.rename(uri, target) }
             if (!ok) throw VfsException.ProtocolError("服务器拒绝重命名（可能需要服务端复制）")
             showStatus("已重命名为 $newName")
-            load(side)
+            refresh(side)
         } catch (e: Exception) {
             showStatus((e as? VfsException)?.userMessage ?: "重命名失败：${e.message}")
         }
@@ -377,7 +377,7 @@ fun BrowserController.resolveRenameConflict(action: String) {
                     showStatus("原文件已备份为 .bak")
                 }
             }
-            load(side)
+            refresh(side)
         } catch (e: Exception) {
             showStatus((e as? VfsException)?.userMessage ?: "重命名失败：${e.message}")
         }
@@ -570,7 +570,7 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
                 }
             }
             if (retained.isNotEmpty()) showStatus("部分内容保留在临时名，未覆盖任何已完成项：${retained.joinToString { it.displayPath }}")
-            load(side)
+            refresh(side)
             if (e is CancellationException) throw e
             // 回滚也失败时如实说明：用户至少知道哪些项还挂在临时名上
             throw if (pending > 0) {
@@ -580,7 +580,7 @@ internal fun BrowserController.renameBatch(side: PaneSide, plan: BatchRename.Pla
             }
         }
         clearSelection(side)
-        load(side)
+        refresh(side)
     }
 }
 
@@ -604,7 +604,7 @@ fun BrowserController.createFolder(side: PaneSide, name: String) {
             val vfs = container.locator.find(dir) ?: throw VfsException.Unsupported("会话不可用")
             withContext(container.dispatchers.vfs) { vfs.mkdir(dir.child(name), parents = true) }
             showStatus("已创建文件夹 $name")
-            load(side)
+            refresh(side)
         } catch (e: Exception) {
             showStatus((e as? VfsException)?.userMessage ?: "创建失败：${e.message}")
         }
@@ -629,7 +629,7 @@ fun BrowserController.createFile(side: PaneSide, name: String) {
                 vfs.touch(target)
             }
             showStatus("已创建文件 $name")
-            load(side)
+            refresh(side)
         } catch (e: Exception) {
             showStatus((e as? VfsException)?.userMessage ?: "创建失败：${e.message}")
         }
@@ -762,4 +762,3 @@ suspend fun BrowserController.checksumNow(
 /** 递归 chmod 的安全上限（防超大目录把界面拖死） */
 private const val MAX_CHMOD_ITEMS = 20_000
 private const val MAX_CHMOD_DEPTH = 32
-

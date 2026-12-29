@@ -62,6 +62,22 @@ class VfsUriTest {
     }
 
     @Test
+    fun `压缩包内父级保留宿主边界`() {
+        val host = VfsUri.parse("local://emulated/Download/a.zip")
+        val root = VfsUri("archive", "zip", "/" + VfsUri.encodeHost(host.toString()) + "!/")
+        val dir = root.child("dir")
+        val sub = dir.child("sub")
+        val file = sub.child("file.txt")
+
+        assertNull(root.parent)
+        assertEquals(root, dir.parent)
+        assertEquals(dir, sub.parent)
+        assertEquals(sub, file.parent)
+        // 旧实现会截成 `/encoded-host`，丢掉 `!/`，再返回时被当成“未连接”的压缩包。
+        assertTrue(requireNotNull(dir.parent).path.endsWith("!/"))
+    }
+
+    @Test
     fun `同挂载点判断`() {
         assertTrue(VfsUri.parse("s3://photos/a").sameMount(VfsUri.parse("s3://photos/b/c")))
         assertTrue(!VfsUri.parse("s3://photos/a").sameMount(VfsUri.parse("s3://other/a")))

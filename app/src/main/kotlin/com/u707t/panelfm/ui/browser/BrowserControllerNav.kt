@@ -171,12 +171,28 @@ fun BrowserController.cancelLoad(side: PaneSide) {
 }
 
 /**
- * 刷新当前目录。
+ * 刷新当前目录；若另一窗格也停在**同一目录**，一起刷新。
+ *
+ * 删除 / 重命名 / 新建 / 压缩等直接操作以前只 `load(side)`：两侧同步到同一目录时，
+ * 另一侧会一直保留已被删掉的条目，直到用户手动刷新或切目录。这里统一把同目录的另一侧
+ * 带上；两侧目录不同则仍然只刷新发起侧，避免慢远端上多一次无意义的目录往返。
  *
  * **保持滚动位置**（与「列表别跳回顶部重新加载」一致）：刷新只换内容，
  * 位置由 PaneView 的恢复逻辑按记忆位置还原；若目录变短了会自动夹到有效范围。
  */
-fun BrowserController.refresh(side: PaneSide) = load(side)
+fun BrowserController.refresh(side: PaneSide) {
+    load(side)
+    val other = side.other
+    val mine = pane(side).uri
+    val sibling = pane(other).uri
+    if (samePaneDirectory(
+            mine.scheme, mine.authority, mine.path, VfsUris.connectionId(mine),
+            sibling.scheme, sibling.authority, sibling.path, VfsUris.connectionId(sibling),
+        )
+    ) {
+        load(other)
+    }
+}
 
 fun BrowserController.refreshAll() {
     load(PaneSide.LEFT)
@@ -469,7 +485,9 @@ fun BrowserController.up(side: PaneSide) {
             val host = encoded?.let { runCatching { VfsUri.parse(VfsUri.decodeHost(it)) }.getOrNull() }
             val parent = host?.parent
             if (parent != null) {
-                open(side, parent, label = container.connectionForUri(parent)?.name)
+                // 退出压缩包后标签页要恢复成宿主存储名；本地宿主没有 ConnectionConfig，
+                // 旧实现传 null 导致标签一直停在「a.zip · ZIP」，看起来还像在压缩包里。
+                open(side, parent, label = locationLabel(parent))
                 return
             }
         }
@@ -653,7 +671,7 @@ fun BrowserController.syncPath() {
     }
     val connId = if (target.scheme == "local") null else from.tab.connectionId
     if (target.scheme == "local") {
-        open(toSide, target, null, "内部存储")
+        open(toSide, target, null, locationLabel(target))
         showStatus("已同步路径 → ${target.displayPath}")
         return
     }
@@ -665,9 +683,17 @@ fun BrowserController.syncPath() {
             showStatus("对侧没有相同协议的存储，无法同步到 ${target.displayPath}")
             return@launch
         }
-        open(toSide, target, connId, from.tab.label)
+        open(toSide, target, connId, locationLabel(target))
         showStatus("已同步路径 → ${target.displayPath}")
     }
+}
+
+/** 本地取卷名（内部存储 / 外置卡 / 根目录…），网络取连接名；用于跨存储导航后恢复标签页标题。 */
+private fun BrowserController.locationLabel(uri: VfsUri): String = if (uri.scheme == "local") {
+    val volumes = com.u707t.panelfm.core.vfs.local.LocalVolumes.volumes(container.app)
+    PathInput.localLabel(uri.authority, volumes) ?: "本地存储"
+} else {
+    container.connectionForUri(uri)?.name ?: uri.authority
 }
 
 private fun BrowserController.parseArchiveHost(uri: VfsUri): VfsUri? {

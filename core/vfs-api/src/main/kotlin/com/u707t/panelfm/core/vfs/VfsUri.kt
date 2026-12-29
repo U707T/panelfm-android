@@ -23,7 +23,21 @@ data class VfsUri(
     val isRoot: Boolean get() = path.isEmpty() || path == "/"
 
     val parent: VfsUri?
-        get() = if (isRoot) null else copy(path = path.trimEnd('/').substringBeforeLast('/', "").ifEmpty { "/" })
+        get() {
+            if (isRoot) return null
+            // 压缩包路径的 `!/` 是宿主与包内路径的边界，不能按普通路径截断：
+            // `archive://zip/<encoded host>!/dir` 的上一级是包内根（仍带 `!/`），
+            // 而不是 `/encoded host`（那会丢掉分隔符，把宿主 URI 变成非法路径）。
+            if (scheme == "archive") {
+                val marker = path.indexOf("!/")
+                if (marker < 0) return null
+                val inner = path.substring(marker + 2).trimEnd('/')
+                if (inner.isEmpty()) return null
+                val parentInner = inner.substringBeforeLast('/', "")
+                return copy(path = path.substring(0, marker + 2) + parentInner)
+            }
+            return copy(path = path.trimEnd('/').substringBeforeLast('/', "").ifEmpty { "/" })
+        }
 
     fun child(childName: String): VfsUri =
         copy(path = path.trimEnd('/') + "/" + childName)

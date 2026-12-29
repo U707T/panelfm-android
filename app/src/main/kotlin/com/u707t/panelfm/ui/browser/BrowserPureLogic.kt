@@ -38,6 +38,29 @@ internal fun archiveEncodedHostOf(path: String): String? {
 }
 
 /**
+ * 两个窗格是否正在看**同一个目录**（同协议、同主机/桶、同路径、同连接身份）。
+ *
+ * 删除 / 重命名 / 新建这类直接改文件系统的操作只刷新发起侧时，另一侧会继续显示
+ * 已经不存在的条目；调用方据此决定是否把另一侧也重载。连接号一侧未知时按同目录处理，
+ * 与 [keepsListingOnLoadFailure] 的口径一致。
+ */
+internal fun samePaneDirectory(
+    schemeA: String,
+    authorityA: String,
+    pathA: String,
+    connectionA: Long?,
+    schemeB: String,
+    authorityB: String,
+    pathB: String,
+    connectionB: Long?,
+): Boolean {
+    if (schemeA != schemeB || authorityA != authorityB) return false
+    if (pathA.trimEnd('/') != pathB.trimEnd('/')) return false
+    if (connectionA != null && connectionB != null && connectionA != connectionB) return false
+    return true
+}
+
+/**
  * 压缩包内写操作期间，窗格是否**仍停在发起时那个压缩包**上。
  *
  * 切出压缩包 / 切到另一个包 → false（写操作必须中止：继续按旧索引重写会把改动落到错的包上）。

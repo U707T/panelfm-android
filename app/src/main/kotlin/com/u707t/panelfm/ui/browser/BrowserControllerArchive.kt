@@ -145,7 +145,7 @@ fun BrowserController.compressToOther(
     }
     launchBusy("压缩 ${sources.size} 项 → $name") { report ->
         compressInto(report, sources, dest, name, format, level, password)
-        load(side.other)
+        refresh(side.other)
     }
 }
 
@@ -466,7 +466,7 @@ internal suspend fun BrowserController.refreshArchive(side: PaneSide) {
         runCatching { container.openArchive(host, password = password) }
             .onFailure { showStatus("重新打开压缩包失败：${it.message}") }
     }
-    load(side)
+    refresh(side)
 }
 
 /** 删除压缩包内条目（整包重写）。第 5 批 🟡5：U4 接法 —— 进度 + 取消（取消不 commit 半成品）。 */
@@ -658,8 +658,6 @@ fun BrowserController.compressHere(
     launchBusy("压缩 ${sources.size} 项 → $name") { report ->
         compressInto(report, sources, dest, name, format, level, password)
         clearSelection(side)
-        load(side)
+        refresh(side)
     }
 }
-
-

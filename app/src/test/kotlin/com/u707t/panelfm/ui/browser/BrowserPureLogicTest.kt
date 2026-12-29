@@ -89,6 +89,46 @@ class BrowserPureLogicTest {
     }
 
     @Test
+    fun `同目录判断覆盖本机、网络、压缩包与连接身份`() {
+        assertTrue(
+            samePaneDirectory(
+                "local", "emulated", "/Download", null,
+                "local", "emulated", "/Download/", null,
+            )
+        )
+        assertTrue(
+            samePaneDirectory(
+                "sftp", "nas:22", "/home/u", 3L,
+                "sftp", "nas:22", "/home/u/", null,
+            )
+        )
+        assertTrue(
+            samePaneDirectory(
+                "archive", "zip", archivePath("dir"), null,
+                "archive", "zip", archivePath("dir/"), null,
+            )
+        )
+        assertFalse(
+            samePaneDirectory(
+                "sftp", "nas:22", "/home/u", 3L,
+                "sftp", "nas:22", "/home/u", 7L,
+            )
+        )
+        assertFalse(
+            samePaneDirectory(
+                "local", "emulated", "/Download", null,
+                "local", "emulated", "/Music", null,
+            )
+        )
+        assertFalse(
+            samePaneDirectory(
+                "archive", "zip", archivePath("a"), null,
+                "archive", "zip", archivePath("b"), null,
+            )
+        )
+    }
+
+    @Test
     fun `切到另一个包或切出压缩包都不再是同一个包`() {
         val otherHost = "/local%3A%2F%2Femulated%2F%2FDownload%2Fy.zip"
         assertFalse(
